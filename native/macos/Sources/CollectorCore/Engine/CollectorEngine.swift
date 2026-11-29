@@ -94,7 +94,8 @@ public final class CollectorEngine {
             if recovery.reaped {
                 consider(recovery.due)
             } else {
-                consider(min(recovery.started + ReadRecoveryController.reapTimeoutMs, max(clock.monotonicMs + 25, recovery.due)))
+                // Retry waitpid every 25ms while awaiting child exit, bounded by the 1s reap cutoff.
+                consider(min(recovery.started + ReadRecoveryController.reapTimeoutMs, clock.monotonicMs + 25))
             }
         }
         if let ticket = outstanding {
@@ -109,7 +110,7 @@ public final class CollectorEngine {
         }
         if lifecycle.isRunning, desktop == .unlocked,
            outstanding == nil, menuTrackingUntilMs == nil, let due = nextRead,
-           policy?.enabled == true {
+           policy?.enabled == true, environment.readyForRead() {
             consider(due)
         }
         return next
@@ -264,8 +265,14 @@ public final class CollectorEngine {
         guard hasStarted, policy?.inputActivity == true, !shouldExit else { return }
         let fixed = ["input-monitoring-required", "input-monitoring-unavailable", "input-monitoring-disabled"].contains(reason)
             ? reason : "input-monitoring-unavailable"
+        let preservedPrimary: String?
+        if case .paused(.latched(let primary)) = lifecycle {
+            preservedPrimary = primary
+        } else {
+            preservedPrimary = nil
+        }
         cancelReadRecovery(fixed == "input-monitoring-required" ? "input-permission" : "input-listener")
-        lifecycle = .paused(.latched(primaryReason: nil))
+        lifecycle = .paused(.latched(primaryReason: preservedPrimary))
         boundary("policy-boundary")
         stateMessage("input", fixed)
     }
@@ -851,6 +858,18 @@ public final class CollectorEngine {
         if !negativeApplication { deduplicator.clearUnavailable() }
 
         let fresh = environment.validateBeforeAccept()
+        // Re-check lifecycle/epoch before acting on `fresh` so synchronous
+        // re-entrancy inside `validateBeforeAccept()` can never resurrect a
+        // stopped engine or overwrite an explicit pause via `expireRead`.
+        guard !shouldExit, lifecycle.isRunning,
+              ticket.captureEpoch == captureEpoch,
+              ticket.policyRevision == policyRevision else {
+            if !shouldExit {
+                nextReadFastOnly = false; pendingSubmitFastRead = false
+                deduplicator.clearSnapshots(); gap("stale", diagnostic: ReadDiagnostic(code: .captureAuthorityChanged))
+            }
+            return
+        }
         if fresh.accessibility, environment.secureInputBlocked {
             guard clock.monotonicMs < ticket.deadlineMonotonicMs else { expireRead(ticket, reason: "stale"); return }
             desktop = fresh.desktop; secureInputDetected(); return
@@ -1011,7 +1030,11 @@ public final class CollectorEngine {
             deduplicator.clearTextChannel()
             return
         }
+        let monotonicNow = clock.monotonicMs
+        let nextSeq = seq + 1
         let shouldEmit = deduplicator.shouldEmitText(
+            instanceId: instanceId,
+            nextSeq: nextSeq,
             target: target,
             stamp: currentStamp,
             nodeId: nodeId,
@@ -1019,8 +1042,28 @@ public final class CollectorEngine {
             read: read,
             captureStartMs: result.captureStartMs,
             captureEndMs: result.captureEndMs,
-            monotonicMs: clock.monotonicMs,
-            gate: gate
+            monotonicMs: monotonicNow,
+            gate: gate,
+            buildExactMessage: {
+                let payload = WireEnvelopeBuilder.textSnapshotPayload(
+                    snapshotSerial: self.snapshotSerial,
+                    nodeId: nodeId,
+                    fixture: self.fixture,
+                    read: read,
+                    captureStartMs: result.captureStartMs,
+                    captureEndMs: result.captureEndMs,
+                    gate: gate
+                )
+                return WireEnvelopeBuilder.observationMessage(
+                    instanceId: self.instanceId,
+                    seq: nextSeq,
+                    eventTimeMs: result.captureEndMs,
+                    monotonicMs: monotonicNow,
+                    target: self.target.json,
+                    stamp: self.currentStamp.json,
+                    payload: payload
+                )
+            }
         )
         if shouldEmit {
             let payload = WireEnvelopeBuilder.textSnapshotPayload(
@@ -1041,7 +1084,11 @@ public final class CollectorEngine {
             if !isFastOnly { deduplicator.clearSurfaceChannel() }
             return
         }
+        let monotonicNow = clock.monotonicMs
+        let nextSeq = seq + 1
         switch deduplicator.decideSurface(
+            instanceId: instanceId,
+            nextSeq: nextSeq,
             target: target,
             stamp: currentStamp,
             focusAbsent: result.focusAbsent == true,
@@ -1049,8 +1096,27 @@ public final class CollectorEngine {
             surface: surface,
             captureStartMs: result.captureStartMs,
             captureEndMs: result.captureEndMs,
-            monotonicMs: clock.monotonicMs,
-            gate: gate
+            monotonicMs: monotonicNow,
+            gate: gate,
+            buildExactMessage: {
+                let payload = WireEnvelopeBuilder.surfaceSnapshotPayload(
+                    surface: surface,
+                    fixture: self.fixture,
+                    captureStartMs: result.captureStartMs,
+                    captureEndMs: result.captureEndMs,
+                    gate: gate,
+                    rebaseDiffToFull: false
+                )
+                return WireEnvelopeBuilder.observationMessage(
+                    instanceId: self.instanceId,
+                    seq: nextSeq,
+                    eventTimeMs: result.captureEndMs,
+                    monotonicMs: monotonicNow,
+                    target: self.target.json,
+                    stamp: self.currentStamp.json,
+                    payload: payload
+                )
+            }
         ) {
         case .skip:
             break
@@ -1075,7 +1141,11 @@ public final class CollectorEngine {
             if !isFastOnly { deduplicator.clearSelectionChannel() }
             return
         }
+        let monotonicNow = clock.monotonicMs
+        let nextSeq = seq + 1
         let shouldEmit = deduplicator.shouldEmitSelection(
+            instanceId: instanceId,
+            nextSeq: nextSeq,
             target: target,
             stamp: currentStamp,
             surfaceId: identity.surfaceId,
@@ -1083,8 +1153,27 @@ public final class CollectorEngine {
             selection: selection,
             captureStartMs: result.captureStartMs,
             captureEndMs: result.captureEndMs,
-            monotonicMs: clock.monotonicMs,
-            gate: gate
+            monotonicMs: monotonicNow,
+            gate: gate,
+            buildExactMessage: {
+                let payload = WireEnvelopeBuilder.selectionSnapshotPayload(
+                    surfaceId: identity.surfaceId,
+                    fixture: self.fixture,
+                    selection: selection,
+                    captureStartMs: result.captureStartMs,
+                    captureEndMs: result.captureEndMs,
+                    gate: gate
+                )
+                return WireEnvelopeBuilder.observationMessage(
+                    instanceId: self.instanceId,
+                    seq: nextSeq,
+                    eventTimeMs: result.captureEndMs,
+                    monotonicMs: monotonicNow,
+                    target: self.target.json,
+                    stamp: self.currentStamp.json,
+                    payload: payload
+                )
+            }
         )
         if shouldEmit {
             let payload = WireEnvelopeBuilder.selectionSnapshotPayload(

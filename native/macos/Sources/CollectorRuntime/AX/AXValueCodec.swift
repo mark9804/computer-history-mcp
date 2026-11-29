@@ -92,4 +92,24 @@ enum AXValueCodec {
               let ptr = CFArrayGetValueAtIndex(array, index) else { return nil }
         return Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
     }
+
+    /// Type-checked decoder for `[AXUIElement]`. Unlike Swift's `as? [AXUIElement]`
+    /// (which accepts arbitrary `__NSCFType` objects such as `CFString` or `CFNull`),
+    /// this checks `CFArrayGetTypeID()` and validates `AXUIElementGetTypeID()` on
+    /// every single element, rejecting the whole array on any mismatch or overflow.
+    static func elements(_ value: CFTypeRef?, maxCount: Int) -> [AXUIElement]? {
+        guard maxCount >= 0, let cfArray = array(value) else { return nil }
+        let count = CFArrayGetCount(cfArray)
+        guard count >= 0, count <= maxCount else { return nil }
+        var result: [AXUIElement] = []
+        result.reserveCapacity(count)
+        for index in 0..<count {
+            guard let raw = arrayElement(cfArray, at: index),
+                  let element = element(raw) else {
+                return nil
+            }
+            result.append(element)
+        }
+        return result
+    }
 }

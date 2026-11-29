@@ -84,6 +84,30 @@ public struct ReadBudget: Equatable {
     public mutating func beginFinalValidation() {
         isFinalValidation = true
     }
+
+    /// Charges calls spent in a scoped child budget (such as surface traversal)
+    /// back into the owning window-sampling budget without resetting totals.
+    public mutating func recordExternalCalls(_ count: Int) {
+        guard count > 0 else { return }
+        calls = min(maxCalls, calls + count)
+    }
+
+    /// Transitions an active budget into hard final validation with a fresh
+    /// hard deadline while preserving cumulative calls and text accounting.
+    public func transitioningToFinalValidation(hardDeadlineMs: Int64) -> ReadBudget {
+        var next = ReadBudget(
+            deadlineMs: hardDeadlineMs,
+            finalValidationReserveMs: 0,
+            maxCalls: maxCalls,
+            validationReserveCalls: 0,
+            maxTextUnits: maxTextUnits
+        )
+        next.calls = calls
+        next.textUnits = textUnits
+        next.textViolated = textViolated
+        next.isFinalValidation = true
+        return next
+    }
 }
 
 public enum AXActivationMode: String, Codable, Equatable, Sendable {

@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CollectorCore
 import HistoryContract
 
 /// Nonblocking stdout, bounded in frames/bytes/time. Never use FileHandle.write
@@ -8,7 +9,8 @@ final class BoundedOutput {
     private struct Item { var data: Data; var offset: Int; var observation: Bool }
     private var items: [Item] = []
     private let validator: ContractValidator
-    private var blockedSinceNanos: UInt64?
+    private let clock: CollectorClock
+    private var blockedSinceMs: Int64?
     private let outputFD: Int32
     var maxPending = 8
     private(set) var failed = false
@@ -16,15 +18,16 @@ final class BoundedOutput {
     var onPendingStateChanged: (() -> Void)?
 
     /// Monotonic millisecond deadline when an `EAGAIN`-stalled write will trip
-    /// the 250ms stdout backpressure cutoff.
+    /// the 250ms stdout backpressure cutoff, aligned to the same `CollectorClock`.
     var backpressureDeadlineMs: Int64? {
-        guard !failed, !items.isEmpty, let since = blockedSinceNanos else { return nil }
-        return Int64((since + 250_000_000) / 1_000_000)
+        guard !failed, !items.isEmpty, let since = blockedSinceMs else { return nil }
+        return since + 250
     }
 
-    init(validator: ContractValidator, outputFD: Int32 = STDOUT_FILENO) {
+    init(validator: ContractValidator, outputFD: Int32 = STDOUT_FILENO, clock: CollectorClock = SystemCollectorClock()) {
         self.validator = validator
         self.outputFD = outputFD
+        self.clock = clock
         let flags = fcntl(outputFD, F_GETFL)
         if flags >= 0 { _ = fcntl(outputFD, F_SETFL, flags | O_NONBLOCK) }
         signal(SIGPIPE, SIG_IGN)
@@ -52,20 +55,20 @@ final class BoundedOutput {
         guard !failed else { return }
         defer { onPendingStateChanged?() }
         for _ in 0..<8 {
-            guard let first = items.first else { blockedSinceNanos = nil; return }
+            guard let first = items.first else { blockedSinceMs = nil; return }
             let (written, writeError): (Int, Int32) = first.data.withUnsafeBytes { bytes in
                 guard let base = bytes.baseAddress, first.offset < bytes.count else { return (0, 0) }
                 let n = Darwin.write(outputFD, base.advanced(by: first.offset), bytes.count - first.offset)
                 return (n, errno)
             }
             if written > 0 {
-                blockedSinceNanos = nil; items[0].offset += written
+                blockedSinceMs = nil; items[0].offset += written
                 if items[0].offset == items[0].data.count { items.removeFirst() }
             } else if written < 0 && writeError == EINTR { continue }
             else if written < 0 && (writeError == EAGAIN || writeError == EWOULDBLOCK) {
-                let now = DispatchTime.now().uptimeNanoseconds
-                if let since = blockedSinceNanos, now - since >= 250_000_000 { failed = true }
-                else if blockedSinceNanos == nil { blockedSinceNanos = now }
+                let now = clock.monotonicMs
+                if let since = blockedSinceMs, now - since >= 250 { failed = true }
+                else if blockedSinceMs == nil { blockedSinceMs = now }
                 return
             } else { failed = true; return }
         }

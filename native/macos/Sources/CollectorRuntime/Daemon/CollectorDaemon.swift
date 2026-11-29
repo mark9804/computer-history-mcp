@@ -54,9 +54,9 @@ final class CollectorDaemon {
         self.outputFD = outputFD
         self.installSignalSources = installSignalSources
 
-        let output = BoundedOutput(validator: validator, outputFD: outputFD)
-        let worker = WorkerManager(executable: executable, fixture: options.fixture, scenario: options.scenario, eventQueue: eventQueue)
-        let environment = NativeEnvironment(fixture: options.fixture, scenario: options.scenario, worker: worker)
+        let output = BoundedOutput(validator: validator, outputFD: outputFD, clock: clock)
+        let worker = WorkerManager(executable: executable, fixture: options.fixture, scenario: options.scenario, eventQueue: eventQueue, clock: clock)
+        let environment = NativeEnvironment(fixture: options.fixture, scenario: options.scenario, worker: worker, clock: clock)
         let engine = CollectorEngine(
             ownerId: options.owner,
             instanceId: options.instance,
@@ -136,8 +136,12 @@ final class CollectorDaemon {
     /// Exposed for deterministic unit tests to drive parent-death and stdin
     /// short-circuit invariants without blocking on `CFRunLoopRun()`.
     func handleParentExitAndDrain(parentAlive: Bool) {
+        handleParentExitAndDrain(isParentAlive: { parentAlive })
+    }
+
+    func handleParentExitAndDrain(isParentAlive: () -> Bool) {
         if !engine.shouldExit {
-            guard parentAlive else {
+            guard isParentAlive() else {
                 engine.stop("parent-death")
                 cancelStdinSource()
                 finishStepAfterEngineMutation()
@@ -153,15 +157,30 @@ final class CollectorDaemon {
                     }
                     self.engine.receive(message)
                 case .invalid(let error):
+                    // If parent died mid-frame before EOF, suppress malformed-frame
+                    // errors and stop cleanly with `parent-death`.
+                    guard isParentAlive() else {
+                        self.engine.stop("parent-death")
+                        self.cancelStdinSource()
+                        return
+                    }
                     self.engine.failure(error.code)
                 }
             }
             if !alive && !engine.shouldExit {
-                engine.stop("owner-eof")
+                engine.stop(isParentAlive() ? "owner-eof" : "parent-death")
             }
-            engine.tick(parentAlive: parentAlive)
             if !engine.shouldExit {
-                environment.poll()
+                let liveNow = isParentAlive()
+                if !liveNow {
+                    engine.stop("parent-death")
+                    cancelStdinSource()
+                } else {
+                    engine.tick(parentAlive: true)
+                    if !engine.shouldExit {
+                        environment.poll()
+                    }
+                }
             }
         }
         finishStepAfterEngineMutation()
@@ -266,8 +285,7 @@ final class CollectorDaemon {
         repeat {
             pendingRestep = false
             wakeCount += 1
-            let parentAlive = getppid() == parentPid
-            handleParentExitAndDrain(parentAlive: parentAlive)
+            handleParentExitAndDrain(isParentAlive: { [parentPid] in getppid() == parentPid })
         } while pendingRestep && !stoppedRunLoop
     }
 

@@ -107,7 +107,21 @@ final class MenuActionMonitor {
             return
         }
         if type == .tapDisabledByTimeout {
-            if let tap, CGPreflightListenEventAccess(), !IsSecureEventInputEnabled(), tap.reenable() {
+            if IsSecureEventInputEnabled() {
+                suppressSecureInput()
+                return
+            }
+            if let tap, CGPreflightListenEventAccess(), tap.reenable() {
+                // Fence events timestamped during the disabled transition window,
+                // then re-verify Secure Input and TCC after re-enabling.
+                invalidate()
+                if IsSecureEventInputEnabled() {
+                    suppressSecureInput()
+                    return
+                }
+                if !CGPreflightListenEventAccess() {
+                    end()
+                }
                 return
             }
             end()

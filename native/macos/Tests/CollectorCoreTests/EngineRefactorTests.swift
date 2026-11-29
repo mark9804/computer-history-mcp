@@ -149,4 +149,208 @@ final class EngineRefactorTests: XCTestCase {
         XCTAssertFalse(badScope.hasValidTextSettings)
         XCTAssertTrue(badScope.usesSessionWorker)
     }
+
+    func testNextWakeDeadlineMsSkipsNextReadWhenWorkerNotReadyAndPollsUnreapedRecoveryAt25ms() throws {
+        // P1-1: While worker is not ready (e.g. retiring), nextWakeDeadlineMs must NOT
+        // return an expired `nextRead` (which would cause a 1000Hz timer spin).
+        let h = Harness()
+        h.configure(enabled: true)
+        h.control("start", lease: 10_000)
+        h.env.workerReady = false
+        h.clock.advance(100) // past nextRead (+50ms)
+        h.engine.tick()
+        XCTAssertEqual(h.engine.nextWakeDeadlineMs, h.clock.monotonicMs + 9_900,
+                       "Must not keep returning stale nextRead while workerReady is false")
+        h.env.workerReady = true
+        XCTAssertLessThanOrEqual(h.engine.nextWakeDeadlineMs ?? Int64.max, h.clock.monotonicMs,
+                                 "Once workerReady flips true, due nextRead becomes visible immediately")
+
+        // P1-2: Unreaped `.readRecovery` must wake every 25ms (capped at started + 1_000),
+        // never jumping straight to `started + 1_000` where cleanup immediately fails.
+        final class RecoveryEnv: CollectorEnvironment {
+            var launched: [ReadTicket] = []
+            var ready = true
+            func beginMonitoring() -> (desktop: DesktopStatus, accessibility: Bool) { (.unlocked, true) }
+            func validateBeforeAccept() -> (desktop: DesktopStatus, accessibility: Bool) { (.unlocked, true) }
+            func endMonitoring() {}
+            func inputMonitoringGranted() -> Bool { true }
+            func launch(_ ticket: ReadTicket) { launched.append(ticket) }
+            func cancelRead() {}
+            func abortTimedOutRead(_ ticket: ReadTicket) -> ReadTimeoutCleanup { ready = false; return .awaitingExit }
+            func timedOutReadCleanup() -> ReadTimeoutCleanup { .awaitingExit }
+            func readyForRead() -> Bool { ready }
+        }
+        final class FakeClock: CollectorClock {
+            var monotonicMs: Int64 = 1_000
+            var unixMs: Int64 = 10_000
+        }
+        let clock = FakeClock()
+        let env = RecoveryEnv()
+        let validator = try ContractValidator()
+        let engine = CollectorEngine(ownerId: "o", instanceId: "i", deviceId: "d", osSessionId: "s",
+                                     desktopId: "dk", fixture: false, environment: env, clock: clock, validator: validator)
+        engine.receive(.object([
+            "protocolVersion": .number(1), "type": .string("configure"), "requestId": .string("cfg"),
+            "ownerId": .string("o"), "instanceId": .string("i"), "policyRevision": .number(1),
+            "policy": .object([
+                "enabled": .bool(true), "allowedApplicationIds": .array([.string("test.allowed")]),
+                "inputText": .bool(true), "maxTextCodeUnits": .number(128), "maxPending": .number(8),
+                "debounceMs": .number(10), "maxWaitMs": .number(50), "readTimeoutMs": .number(200),
+            ]),
+        ]))
+        engine.receive(.object([
+            "protocolVersion": .number(1), "type": .string("control"), "requestId": .string("st"),
+            "ownerId": .string("o"), "instanceId": .string("i"), "policyRevision": .number(1),
+            "command": .string("start"), "leaseDurationMs": .number(30_000),
+        ]))
+        clock.monotonicMs += 50; engine.tick()
+        XCTAssertEqual(env.launched.count, 1)
+        clock.monotonicMs += 200; engine.tick() // timeout at t=1_250 -> awaitingExit
+        XCTAssertNotNil(engine.lifecycle.readRecovery)
+        XCTAssertEqual(engine.lifecycle.readRecovery?.reaped, false)
+        XCTAssertEqual(engine.nextWakeDeadlineMs, 1_250 + 25, "Unreaped recovery must retry waitpid after 25ms, not 1000ms")
+
+        clock.monotonicMs = 2_240 // 10ms left before 1_000ms reap cutoff at 2_250
+        XCTAssertEqual(engine.nextWakeDeadlineMs, 2_250, "25ms poll must still clamp to started + reapTimeoutMs")
+    }
+
+    func testSnapshotDeduplicatorEnforcesExactUTF16TargetMaxFrameBytesAndOuterEventId() {
+        var dedup = SnapshotDeduplicator()
+        let app = ApplicationIdentity(applicationId: "test.allowed", processId: 10, processStartTime: "birth-1")
+        let nfcTarget = WireTarget.resolved(deviceId: "d", osSessionId: "s", desktopId: "dk", application: app, windowId: "win-\u{00E9}", windowGeneration: 1)
+        let nfdTarget = WireTarget.resolved(deviceId: "d", osSessionId: "s", desktopId: "dk", application: app, windowId: "win-e\u{0301}", windowGeneration: 1)
+        XCTAssertNotEqual(nfcTarget, nfdTarget, "WireTarget must compare strings by exact UTF-16 code units")
+
+        let nfcId = WorkerSurfaceIdentity(sessionId: "s", windowId: "win-\u{00E9}", nodeId: "n", surfaceId: "sf", windowGeneration: 1, focusGeneration: 1)
+        let nfdId = WorkerSurfaceIdentity(sessionId: "s", windowId: "win-e\u{0301}", nodeId: "n", surfaceId: "sf", windowGeneration: 1, focusGeneration: 1)
+        XCTAssertNotEqual(nfcId, nfdId, "WorkerSurfaceIdentity must compare strings by exact UTF-16 code units")
+
+        let stamp = CaptureStamp(captureEpoch: 1, foregroundGeneration: 1, focusGeneration: 1, policyRevision: 1)
+        let gate = ContentGate(secure: "safe", privateState: "normal", policyRevision: 1)
+        let read = TextRead(text: "hello", source: "ax.value", totalLength: 5, selection: nil,
+                            rangeStart: 0, rangeBasis: "prefix", complete: true, truncated: false, missingReasons: [])
+
+        XCTAssertTrue(dedup.shouldEmitText(target: nfcTarget, stamp: stamp, nodeId: "n1", fixture: false, read: read,
+                                           captureStartMs: 100, captureEndMs: 100, monotonicMs: 10, gate: gate))
+        // NFD windowId differs by UTF-16 code units and MUST emit, not skip.
+        XCTAssertTrue(dedup.shouldEmitText(target: nfdTarget, stamp: stamp, nodeId: "n1", fixture: false, read: read,
+                                           captureStartMs: 100, captureEndMs: 100, monotonicMs: 20, gate: gate))
+
+        // P2-1: instanceId of length 128 causes eventId "\(instanceId):1" length 130 > 128 -> must NOT deduplicate/hide.
+        let longInstanceId = String(repeating: "a", count: 128)
+        let blankRead = TextRead(text: "", source: "ax.value", totalLength: 0, selection: nil,
+                                 rangeStart: 0, rangeBasis: "prefix", complete: true, truncated: false, missingReasons: [])
+        XCTAssertTrue(dedup.shouldEmitText(instanceId: longInstanceId, nextSeq: 1, target: nfcTarget, stamp: stamp,
+                                           nodeId: "n1", fixture: false, read: blankRead, captureStartMs: 100,
+                                           captureEndMs: 100, monotonicMs: 30, gate: gate),
+                      "Invalid outer eventId length > 128 must pass through unhidden")
+
+        // P1-3: Oversized surface diff frame (> 65,536 bytes) must NOT be deduplicated/skipped.
+        let cjkText = String(repeating: "\u{4E2D}", count: 85) // 85 UTF-16 units = 255 UTF-8 bytes
+        let nodes: [SurfaceNodeRead] = (0..<96).map { i in
+            let id = String(repeating: "\u{4E2D}", count: 80) + "-\(i)"
+            return SurfaceNodeRead(id: id, parentId: nil, role: "text", text: cjkText,
+                                   observedAtMs: 100, bounds: SurfaceBounds(x: 0, y: 0, width: 10, height: 10),
+                                   boundsObservedAtMs: 100, axRole: "AXStaticText", focused: i == 0)
+        }
+        let geo = SurfaceGeometry(windowSize: SurfaceWindowSize(width: 800, height: 600), observedAtMs: 100)
+        let fullSurface = SurfaceReadResult(surfaceId: "s1", revision: 1, scope: "window", mode: "full",
+                                            nodes: nodes, baseRevision: nil, added: [], updated: [], removed: [],
+                                            truncated: false, missingReasons: [], complete: true, geometry: geo)
+        let buildFull: () -> JSONValue = {
+            WireEnvelopeBuilder.observationMessage(
+                instanceId: "i", seq: 1, eventTimeMs: 100, monotonicMs: 40,
+                target: nfcTarget.json, stamp: stamp.json,
+                payload: WireEnvelopeBuilder.surfaceSnapshotPayload(surface: fullSurface, fixture: false, captureStartMs: 100, captureEndMs: 100, gate: gate, rebaseDiffToFull: false)
+            )
+        }
+        XCTAssertEqual(dedup.decideSurface(instanceId: "i", nextSeq: 1, target: nfcTarget, stamp: stamp, focusAbsent: false,
+                                           fixture: false, surface: fullSurface, captureStartMs: 100, captureEndMs: 100,
+                                           monotonicMs: 40, gate: gate, buildExactMessage: buildFull),
+                       .emit(rebaseDiffToFull: false))
+
+        let oversizedDiff = SurfaceReadResult(surfaceId: "s1", revision: 2, scope: "window", mode: "diff",
+                                              nodes: nodes, baseRevision: 1, added: [], updated: nodes.map(\.id), removed: [],
+                                              truncated: false, missingReasons: [], complete: true, geometry: geo)
+        let buildDiff: () -> JSONValue = {
+            WireEnvelopeBuilder.observationMessage(
+                instanceId: "i", seq: 2, eventTimeMs: 100, monotonicMs: 50,
+                target: nfcTarget.json, stamp: stamp.json,
+                payload: WireEnvelopeBuilder.surfaceSnapshotPayload(surface: oversizedDiff, fixture: false, captureStartMs: 100, captureEndMs: 100, gate: gate, rebaseDiffToFull: false)
+            )
+        }
+        XCTAssertGreaterThan((try! buildDiff().canonicalData().count) + 1, ContractLimits.maxFrameBytes)
+        XCTAssertEqual(dedup.decideSurface(instanceId: "i", nextSeq: 2, target: nfcTarget, stamp: stamp, focusAbsent: false,
+                                           fixture: false, surface: oversizedDiff, captureStartMs: 100, captureEndMs: 100,
+                                           monotonicMs: 50, gate: gate, buildExactMessage: buildDiff),
+                       .emit(rebaseDiffToFull: false),
+                       "Oversized >65536 byte diff frame must NOT be deduplicated/skipped")
+    }
+
+    func testInputActivityUnavailablePreservesLatchedPrimaryReasonAndReentryStopNeverResurrects() throws {
+        // P2-2: inputActivityUnavailable must preserve existing latched primary reason.
+        let h = Harness()
+        h.configure(enabled: true, inputActivity: true)
+        h.control("start", lease: 10_000)
+        h.control("pause", lease: 10_000)
+        XCTAssertEqual(h.engine.lifecycle, .paused(.latched(primaryReason: "user-paused")))
+        h.engine.inputActivityUnavailable("input-monitoring-disabled")
+        XCTAssertEqual(h.engine.lifecycle, .paused(.latched(primaryReason: "user-paused")),
+                       "Late inputActivityUnavailable must not clobber existing latched primaryReason")
+
+        // P2-3: Synchronous stop() inside validateBeforeAccept() must not let complete() resurrect .stopped.
+        final class ReentrantStopEnv: CollectorEnvironment {
+            var launched: [ReadTicket] = []
+            var onValidate: (() -> Void)?
+            var secureInputBlocked = true
+            func beginMonitoring() -> (desktop: DesktopStatus, accessibility: Bool) { (.unlocked, true) }
+            func validateBeforeAccept() -> (desktop: DesktopStatus, accessibility: Bool) {
+                onValidate?()
+                return (.unlocked, true)
+            }
+            func endMonitoring() {}
+            func inputMonitoringGranted() -> Bool { true }
+            func launch(_ ticket: ReadTicket) { launched.append(ticket) }
+            func cancelRead() {}
+        }
+        final class FakeClock: CollectorClock {
+            var monotonicMs: Int64 = 100
+            var unixMs: Int64 = 1_000
+        }
+        let clock = FakeClock()
+        let env = ReentrantStopEnv()
+        env.secureInputBlocked = false
+        let engine = CollectorEngine(ownerId: "o", instanceId: "i", deviceId: "d", osSessionId: "s",
+                                     desktopId: "dk", fixture: false, environment: env, clock: clock,
+                                     validator: try ContractValidator())
+        engine.receive(.object([
+            "protocolVersion": .number(1), "type": .string("configure"), "requestId": .string("cfg"),
+            "ownerId": .string("o"), "instanceId": .string("i"), "policyRevision": .number(1),
+            "policy": .object([
+                "enabled": .bool(true), "allowedApplicationIds": .array([.string("test.allowed")]),
+                "inputText": .bool(true), "maxTextCodeUnits": .number(128), "maxPending": .number(8),
+                "debounceMs": .number(10), "maxWaitMs": .number(50), "readTimeoutMs": .number(200),
+            ]),
+        ]))
+        engine.receive(.object([
+            "protocolVersion": .number(1), "type": .string("control"), "requestId": .string("st"),
+            "ownerId": .string("o"), "instanceId": .string("i"), "policyRevision": .number(1),
+            "command": .string("start"), "leaseDurationMs": .number(10_000),
+        ]))
+        clock.monotonicMs += 50; engine.tick()
+        let ticket = try XCTUnwrap(env.launched.last)
+        env.onValidate = {
+            env.secureInputBlocked = true
+            clock.monotonicMs = ticket.deadlineMonotonicMs + 10
+            engine.stop("owner")
+        }
+        let result = ReadResult(token: ticket.token,
+                                application: ApplicationIdentity(applicationId: "test.allowed", processId: 10, processStartTime: "b1"),
+                                text: TextRead(text: "hi", source: "ax.value", totalLength: 2, selection: nil,
+                                               rangeStart: 0, rangeBasis: "prefix", complete: true, truncated: false, missingReasons: []),
+                                captureStartMs: 1_000, captureEndMs: 1_000)
+        engine.complete(result)
+        XCTAssertEqual(engine.lifecycle, .stopped, "Synchronous stop() during validateBeforeAccept must never be resurrected to .paused")
+        XCTAssertTrue(engine.shouldExit)
+    }
 }

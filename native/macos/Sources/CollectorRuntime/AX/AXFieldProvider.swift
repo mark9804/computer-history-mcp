@@ -163,9 +163,16 @@ final class AXFieldProvider: TextFieldProvider {
     }
 
     func boundaryBeforeDeadline(deadlineMs: Int64? = nil) -> Bool {
-        let cutoff = deadlineMs.map { min(currentDeadlineMs, $0) } ?? currentDeadlineMs
-        if SystemCollectorClock().monotonicMs < cutoff { return true }
-        boundaryDiagnostic?.note(.boundaryIncomplete, deadlineExceeded: true)
+        let stageDeadline = currentDeadlineMs
+        let cutoff = deadlineMs.map { min(stageDeadline, $0) } ?? stageDeadline
+        let now = SystemCollectorClock().monotonicMs
+        if now < cutoff { return true }
+        // Only record a stage boundary timeout when the real stage deadline has
+        // expired; tighter optional caller sub-deadlines (e.g. 20ms geometry)
+        // must not pollute required boundary diagnostics.
+        if now >= stageDeadline {
+            boundaryDiagnostic?.note(.boundaryIncomplete, deadlineExceeded: true)
+        }
         return false
     }
 
@@ -206,9 +213,12 @@ final class AXFieldProvider: TextFieldProvider {
 
     func permitCall(_ attributeCost: Int = 1, deadlineMs: Int64? = nil) -> Bool {
         guard attributeCost > 0 else { return false }
+        let stageDeadline = currentDeadlineMs
         let now = SystemCollectorClock().monotonicMs
         guard boundaryBeforeDeadline(deadlineMs: deadlineMs) else {
-            if activeSurfaceSession?.activeSurfaceContext != nil || activeBudget != nil { noteSurfaceFailure(.timeBudget) }
+            if now >= stageDeadline, activeSurfaceSession?.activeSurfaceContext != nil || activeBudget != nil {
+                noteSurfaceFailure(.timeBudget)
+            }
             return false
         }
         if sampleTextBudget.textViolated { return false }
@@ -239,9 +249,10 @@ final class AXFieldProvider: TextFieldProvider {
     ) -> Bool {
         guard permitCall(attributeCost, deadlineMs: deadlineMs) else { onFailure?(nil); return false }
         let now = SystemCollectorClock().monotonicMs
-        let cutoff = deadlineMs.map { min(currentDeadlineMs, $0) } ?? currentDeadlineMs
+        let stageDeadline = currentDeadlineMs
+        let cutoff = deadlineMs.map { min(stageDeadline, $0) } ?? stageDeadline
         guard let seconds = AXPhaseBudget.messagingTimeout(configuredSeconds: timeout, nowMs: now, deadlineMs: cutoff) else {
-            if now >= cutoff { boundaryDiagnostic?.note(.boundaryIncomplete, deadlineExceeded: true) }
+            if now >= stageDeadline { boundaryDiagnostic?.note(.boundaryIncomplete, deadlineExceeded: true) }
             onFailure?(nil)
             return false
         }
@@ -723,6 +734,14 @@ final class AXFieldProvider: TextFieldProvider {
         activeBudget = nil
     }
 
+    /// Transitions window-sampling budget from the optional phase into hard
+    /// final validation so the reserved 350ms hard deadline applies while
+    /// preserving cumulative call accounting across anchor + surface reads.
+    func beginFinalWindowValidation(hardDeadlineMs: Int64) {
+        deadlineMonotonicMs = hardDeadlineMs
+        activeBudget = activeBudget?.transitioningToFinalValidation(hardDeadlineMs: hardDeadlineMs)
+    }
+
     private func validUnfocusedWindow(_ element: AXUIElement) -> Bool {
         inspectValidUnfocusedWindow(element).valid
     }
@@ -1060,6 +1079,10 @@ final class AXFieldProvider: TextFieldProvider {
             initialRoleFailure: initialRoleEvidence.failure
         )
         activeSurfaceSession = session
+        defer {
+            let spent = max(session.totalUsedCalls, session.activeSurfaceContext?.budget.calls ?? 0)
+            activeBudget?.recordExternalCalls(spent)
+        }
         let focusIndex = (scope == "window" ? focusedAnchor : nil).flatMap { session.internHandle($0) }
 
         let outcome = SurfaceCaptureRunner.run(

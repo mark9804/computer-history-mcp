@@ -176,6 +176,39 @@ private final class StdinRunLoopWakeup: @unchecked Sendable {
     }
 }
 
+/// Computes the bounded `CFRunLoopRunInMode` wait duration for the session worker,
+/// returning `nil` when queued unsolicited frames (including an already-due `dirty`
+/// flag) or buffered stdin frames require an immediate loop iteration without sleeping.
+func sessionWorkerRunLoopWaitSeconds(
+    retireAfterOutput: Bool,
+    secureInputDetected: Bool,
+    initial: Bool,
+    hasPendingMenuFrame: Bool,
+    submitDirty: Bool,
+    dirty: Bool,
+    nextDirtyMs: Int64,
+    hasBufferedInputFrame: Bool,
+    nowMonoMs: Int64,
+    idleUntilMs: Int64,
+    pollIntervalSeconds: TimeInterval
+) -> TimeInterval? {
+    if !retireAfterOutput, !secureInputDetected, !initial {
+        if hasPendingMenuFrame || submitDirty || (dirty && nowMonoMs >= nextDirtyMs) {
+            return nil
+        }
+    }
+    if hasBufferedInputFrame {
+        return nil
+    }
+    let idleRemainingSec = max(0.005, TimeInterval(max(5, idleUntilMs - nowMonoMs)) / 1_000.0)
+    var waitSeconds = min(idleRemainingSec, pollIntervalSeconds)
+    if dirty, nextDirtyMs > nowMonoMs {
+        waitSeconds = min(waitSeconds, max(0.005, TimeInterval(nextDirtyMs - nowMonoMs) / 1_000.0))
+    }
+    // Keep the run loop wait bounded well below the 5.5s idle watchdog ceiling.
+    return min(waitSeconds, 1.0)
+}
+
 func runSessionWorker(_ options: CLIOptions) -> Int32 {
     guard !options.fixture else { return 64 }
     WorkerProgress.attachFromEnvironment()
@@ -198,10 +231,6 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
 
     // On-demand single-shot watchdog timer armed strictly to the active deadline.
     let watchdogTimer = DispatchSource.makeTimerSource(queue: watchdogQueue)
-    func armWatchdog(for targetMs: Int64) {
-        let delayMs = max(1, targetMs - clock.monotonicMs)
-        watchdogTimer.schedule(deadline: .now() + .milliseconds(Int(min(delayMs, Int64(Int32.max)))), repeating: .never, leeway: .milliseconds(5))
-    }
     watchdogTimer.setEventHandler {
         if getppid() != parent { CollectorDebugTrace.record("session-parent-lost", stack: true); _exit(70) }
         if let expired = watchdogDeadline.onTimerFired(now: clock.monotonicMs) {
@@ -212,8 +241,10 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
             _exit(expired.inRequestDeadline ? sessionReadDeadlineExit : 70)
         }
     }
-    watchdogDeadline.attachRescheduler { targetMs in
-        armWatchdog(for: targetMs)
+    watchdogDeadline.attachRescheduler { [weak watchdogTimer] targetMs in
+        guard let watchdogTimer else { return }
+        let delayMs = max(1, targetMs - clock.monotonicMs)
+        watchdogTimer.schedule(deadline: .now() + .milliseconds(Int(min(delayMs, Int64(Int32.max)))), repeating: .never, leeway: .milliseconds(5))
     }
     watchdogTimer.resume()
     defer {
@@ -441,25 +472,25 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
             }
             continue
         }
-        if !retireAfterOutput, !session.secureInputDetected, !initial, session.hasPendingMenuFrame || session.submitDirty {
-            // Drain any remaining queued menu or submit frame immediately without sleeping.
-            continue
-        }
-        if bytes.contains(10) {
-            // Another framed command is already buffered; service it immediately.
-            continue
-        }
         // Own run loop is the only home of AXObserver and opt-in input callbacks.
         // Sleep until stdin becomes readable, an AXObserver/CGEventTap fires,
         // or the next bounded poll/dirty/idle deadline arrives.
         let nowMono = clock.monotonicMs
-        let idleRemainingSec = max(0.005, TimeInterval(max(5, idleUntil - nowMono)) / 1_000.0)
-        var waitSeconds = min(idleRemainingSec, session.nextPollIntervalSeconds(nowUnixMs: clock.unixMs))
-        if session.dirty, nextDirty > nowMono {
-            waitSeconds = min(waitSeconds, max(0.005, TimeInterval(nextDirty - nowMono) / 1_000.0))
+        guard let waitSeconds = sessionWorkerRunLoopWaitSeconds(
+            retireAfterOutput: retireAfterOutput,
+            secureInputDetected: session.secureInputDetected,
+            initial: initial,
+            hasPendingMenuFrame: session.hasPendingMenuFrame,
+            submitDirty: session.submitDirty,
+            dirty: session.dirty,
+            nextDirtyMs: nextDirty,
+            hasBufferedInputFrame: bytes.contains(10),
+            nowMonoMs: nowMono,
+            idleUntilMs: idleUntil,
+            pollIntervalSeconds: session.nextPollIntervalSeconds(nowUnixMs: clock.unixMs)
+        ) else {
+            continue
         }
-        // Keep the run loop wait bounded well below the 5.5s idle watchdog ceiling.
-        waitSeconds = min(waitSeconds, 1.0)
         WorkerProgress.stage(operation: .runLoopWait)
         watchdogDeadline.beginIdle(nowMono + 5_500, phase: 5)
         stdinWakeup.arm()

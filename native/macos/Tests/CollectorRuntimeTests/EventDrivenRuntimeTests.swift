@@ -318,4 +318,190 @@ final class EventDrivenRuntimeTests: XCTestCase {
         XCTAssertNotNil(expired)
         XCTAssertEqual(expired?.inRequestDeadline, true)
     }
+
+    func testSessionWorkerRunLoopWaitReturnsNilForAlreadyDueDirtyFrame() {
+        // P1-7: An already-due `dirty` flag (nowMono >= nextDirty) must NOT sleep 250ms-1000ms.
+        let dueNow = sessionWorkerRunLoopWaitSeconds(
+            retireAfterOutput: false,
+            secureInputDetected: false,
+            initial: false,
+            hasPendingMenuFrame: false,
+            submitDirty: false,
+            dirty: true,
+            nextDirtyMs: 1_000,
+            hasBufferedInputFrame: false,
+            nowMonoMs: 1_000,
+            idleUntilMs: 6_000,
+            pollIntervalSeconds: 1.0
+        )
+        XCTAssertNil(dueNow, "Already-due dirty frame must trigger immediate continue without sleeping")
+
+        // Future dirty debounce returns exact remaining seconds capped by poll interval.
+        let futureDirty = sessionWorkerRunLoopWaitSeconds(
+            retireAfterOutput: false,
+            secureInputDetected: false,
+            initial: false,
+            hasPendingMenuFrame: false,
+            submitDirty: false,
+            dirty: true,
+            nextDirtyMs: 1_040,
+            hasBufferedInputFrame: false,
+            nowMonoMs: 1_000,
+            idleUntilMs: 6_000,
+            pollIntervalSeconds: 1.0
+        )
+        XCTAssertEqual(futureDirty ?? -1, 0.04, accuracy: 0.001)
+
+        // During retirement or Secure Input, dirty must NOT force an immediate spin.
+        let retiringWait = sessionWorkerRunLoopWaitSeconds(
+            retireAfterOutput: true,
+            secureInputDetected: false,
+            initial: false,
+            hasPendingMenuFrame: false,
+            submitDirty: false,
+            dirty: true,
+            nextDirtyMs: 0,
+            hasBufferedInputFrame: false,
+            nowMonoMs: 1_000,
+            idleUntilMs: 6_000,
+            pollIntervalSeconds: 0.25
+        )
+        XCTAssertEqual(retiringWait ?? -1, 0.25, accuracy: 0.001)
+    }
+
+    func testAXValueCodecElementsRejectsNonAXUIElementCFArrayMembers() {
+        // P1-8: Swift `as? [AXUIElement]` falsely accepts CFString/CFNull; AXValueCodec.elements must reject them.
+        XCTAssertNil(AXValueCodec.elements(["hello" as NSString] as CFArray, maxCount: 8))
+        XCTAssertNil(AXValueCodec.elements([kCFNull!] as CFArray, maxCount: 8))
+        var pt = CGPoint(x: 1, y: 2)
+        let axVal = AXValueCreate(.cgPoint, &pt)!
+        XCTAssertNil(AXValueCodec.elements([axVal] as CFArray, maxCount: 8))
+
+        let sysWide = AXUIElementCreateSystemWide()
+        let mixed: [AnyObject] = [sysWide, "not-an-element" as NSString]
+        XCTAssertNil(AXValueCodec.elements(mixed as CFArray, maxCount: 8))
+
+        let valid = AXValueCodec.elements([sysWide, sysWide] as CFArray, maxCount: 2)
+        XCTAssertEqual(valid?.count, 2)
+        XCTAssertNil(AXValueCodec.elements([sysWide, sysWide] as CFArray, maxCount: 1), "maxCount overflow must return nil")
+    }
+
+    func testReadBudgetExternalCallsAndFinalValidationTransition() {
+        // P1-9: Window sampling transitions from optionalDeadline to hardDeadlineMs while preserving cumulative calls.
+        var budget = ReadBudget(deadlineMs: 1_500, finalValidationReserveMs: 0, maxCalls: 768, validationReserveCalls: 32, maxTextUnits: 8192)
+        XCTAssertTrue(budget.consumeCalls(10, nowMs: 1_000))
+        budget.recordExternalCalls(700)
+        XCTAssertEqual(budget.calls, 710)
+
+        let hardBudget = budget.transitioningToFinalValidation(hardDeadlineMs: 1_850)
+        XCTAssertEqual(hardBudget.activeDeadlineMs, 1_850)
+        XCTAssertEqual(hardBudget.calls, 710)
+        XCTAssertEqual(hardBudget.remainingCalls, 58)
+        // Allowed past optionalDeadline (1_500) using reserved 350ms hard deadline.
+        var mutableHard = hardBudget
+        XCTAssertTrue(mutableHard.consumeCalls(10, nowMs: 1_600))
+        // Still enforces cumulative 768-call ceiling (720 + 50 > 768).
+        XCTAssertFalse(mutableHard.consumeCalls(50, nowMs: 1_600))
+    }
+
+    func testBoundedOutputBackpressureAndParentDeathMidDrain() throws {
+        // P2-7: BoundedOutput backpressure deadline aligns with injected CollectorClock.
+        final class FakeClock: CollectorClock {
+            var monotonicMs: Int64 = 5_000
+            var unixMs: Int64 = 50_000
+        }
+        var pipeFds: [Int32] = [-1, -1]
+        XCTAssertEqual(pipe(&pipeFds), 0)
+        defer { for fd in pipeFds where fd >= 0 { close(fd) } }
+        let validator = try ContractValidator()
+        let clock = FakeClock()
+        let output = BoundedOutput(validator: validator, outputFD: pipeFds[1], clock: clock)
+        // Fill pipe buffer until nonblocking write hits EAGAIN.
+        let chunk = [UInt8](repeating: 0x20, count: 4096)
+        while Darwin.write(pipeFds[1], chunk, chunk.count) > 0 {}
+        output.enqueue(CollectorEngine.helloMessage(instanceId: "test-instance", fixture: true))
+        XCTAssertFalse(output.failed)
+        XCTAssertEqual(output.backpressureDeadlineMs, 5_250)
+        clock.monotonicMs = 5_249
+        output.flush()
+        XCTAssertFalse(output.failed)
+        clock.monotonicMs = 5_250
+        output.flush()
+        XCTAssertTrue(output.failed)
+
+        // P2-8: Parent dying mid-frame before malformed EOF suppresses error frame and exits with parent-death.
+        var inPipe: [Int32] = [-1, -1]
+        var outPipe: [Int32] = [-1, -1]
+        XCTAssertEqual(pipe(&inPipe), 0)
+        XCTAssertEqual(pipe(&outPipe), 0)
+        defer { for fd in inPipe + outPipe where fd >= 0 { close(fd) } }
+        let partial = Data("{\"broken".utf8)
+        _ = partial.withUnsafeBytes { Darwin.write(inPipe[1], $0.baseAddress, $0.count) }
+        close(inPipe[1]); inPipe[1] = -1
+
+        let daemon = CollectorDaemon(
+            options: makeOptions(),
+            executable: "/usr/bin/true",
+            osSessionId: "test-session",
+            validator: validator,
+            inputFD: inPipe[0],
+            outputFD: outPipe[1],
+            eventQueue: nil,
+            installSignalSources: false
+        )
+        var calls = 0
+        daemon.handleParentExitAndDrain(isParentAlive: {
+            calls += 1
+            return calls == 1 // Alive on entry, dead by the time EOF/invalid arrives.
+        })
+        XCTAssertTrue(daemon.engine.shouldExit)
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let n = Darwin.read(outPipe[0], &buf, buf.count)
+        let text = n > 0 ? String(decoding: buf.prefix(n), as: UTF8.self) : ""
+        XCTAssertFalse(text.contains("\"type\":\"error\""), "Mid-drain parent-death must not emit malformed error frame: \(text)")
+        XCTAssertTrue(text.contains("\"reason\":\"parent-death\""), "Expected parent-death state frame: \(text)")
+    }
+
+    func testEventDrivenWorkerManagerWithMainQueueReapsAndClosesFDsCleanly() throws {
+        // Exercises WorkerManager with eventQueue: .main (DispatchSourceRead/Write/Process + cancel-handler FD close).
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("chmcp-edw-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("echo-worker.sh")
+        let body = """
+        #!/bin/sh
+        IFS= read -r line || exit 0
+        token="$DSH_COLLECTOR_WORKER_TOKEN"
+        printf '{"token":"%s","reason":"focus-unavailable","captureStartMs":100,"captureEndMs":100}\\n' "$token"
+        """
+        try body.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+        let worker = WorkerManager(executable: script.path, fixture: false, scenario: "allowed", eventQueue: .main)
+        var received: ReadResult?
+        worker.onEvent = { [weak worker] in worker?.poll() }
+        worker.completed = { result in received = result }
+
+        let now = SystemCollectorClock().monotonicMs
+        let ticket = ReadTicket(
+            token: UUID().uuidString,
+            policyRevision: 1,
+            captureEpoch: 1,
+            policy: CapturePolicy(enabled: true),
+            deadlineMonotonicMs: now + 2_000,
+            deviceId: "test-device",
+            osSessionId: "test-session",
+            desktopId: "test-desktop"
+        )
+        worker.launch(ticket)
+        let deadline = Date().addingTimeInterval(2.0)
+        while received == nil && Date() < deadline {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+        }
+        XCTAssertEqual(received?.token, ticket.token)
+        XCTAssertEqual(received?.reason, "focus-unavailable")
+        worker.cancel()
+        // Pump main queue once so setCancelHandler { Darwin.close(fd) } executes cleanly.
+        _ = CFRunLoopRunInMode(.defaultMode, 0.02, false)
+    }
 }

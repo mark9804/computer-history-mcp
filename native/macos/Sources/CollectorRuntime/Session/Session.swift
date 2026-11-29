@@ -375,7 +375,7 @@ final class AXWorkerSession {
         }
         // The shared surface AX counter remains active through these hard-phase
         // checks; no reset/refund and no authorization from cached window metadata.
-        provider.deadlineMonotonicMs = ticket.deadlineMonotonicMs
+        provider.beginFinalWindowValidation(hardDeadlineMs: ticket.deadlineMonotonicMs)
         guard clock.monotonicMs < ticket.deadlineMonotonicMs else {
             // A delivered candidate cannot be retained without this final proof.
             provider.noteSurfaceFailure(.boundaryIncomplete); return failure("stale", .readDeadline)

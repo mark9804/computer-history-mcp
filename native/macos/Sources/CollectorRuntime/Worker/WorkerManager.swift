@@ -117,6 +117,7 @@ final class WorkerManager {
     private let executable: String
     private let fixture: Bool
     private let scenario: String
+    private let clock: CollectorClock
     private let retirementNow: () -> Int64
     var completed: (ReadResult) -> Void = { _ in }
 
@@ -125,13 +126,15 @@ final class WorkerManager {
         fixture: Bool,
         scenario: String,
         eventQueue: DispatchQueue? = nil,
-        retirementNow: @escaping () -> Int64 = { SystemCollectorClock().monotonicMs }
+        clock: CollectorClock = SystemCollectorClock(),
+        retirementNow: (() -> Int64)? = nil
     ) {
         self.executable = executable
         self.fixture = fixture
         self.scenario = scenario
         self.eventQueue = eventQueue
-        self.retirementNow = retirementNow
+        self.clock = clock
+        self.retirementNow = retirementNow ?? { clock.monotonicMs }
     }
 
     /// Next monotonic timestamp at which the daemon timer must wake to enforce
@@ -384,7 +387,15 @@ final class WorkerManager {
             reportAck(); faultInput(stage: "worker-retire-timeout"); return
         }
         var status: Int32 = 0
-        let reaped = waitpid(child, &status, WNOHANG), waitError = errno
+        var reaped: pid_t = 0
+        var waitError: Int32 = 0
+        // Bounded EINTR retry prevents a single signal interruption on a one-shot
+        // kqueue NOTE_EXIT notification from stranding retirement until timeout.
+        for _ in 0..<4 {
+            reaped = waitpid(child, &status, WNOHANG)
+            waitError = errno
+            if !(reaped < 0 && waitError == EINTR) { break }
+        }
         let now = retirementNow() // Observe the actual wait before diagnostics can delay this sample.
         reportAck()
         if reaped == child {
@@ -411,7 +422,7 @@ final class WorkerManager {
             if retirement.acknowledged { pollRetiredExit(retirement); return }
             if retirementNow() >= retirement.deadlineMs { faultInput(stage: "worker-retire-timeout"); return }
         }
-        let now = SystemCollectorClock().monotonicMs
+        let now = clock.monotonicMs
         if ticket == nil, idleUntil > 0, now >= idleUntil {
             if sessionPolicy?.inputText == true { faultInput(stage: "worker-idle-timeout") } else { cancel() }; return
         }
@@ -541,7 +552,7 @@ final class WorkerManager {
                 let responseTrace = readTrace
                 let responseChild = pid // The callback/retirement below can clear both.
                 if session {
-                    self.ticket = nil; readTrace = nil; idleUntil = SystemCollectorClock().monotonicMs + 60_000
+                    self.ticket = nil; readTrace = nil; idleUntil = clock.monotonicMs + 60_000
                     if response.reason == "session-app-changed" || response.reason == "application-excluded" {
                         if sessionPolicy?.inputText == true { retire() } else { cancel() }
                     }
@@ -569,7 +580,7 @@ final class WorkerManager {
         }
         if eof {
             if session, let ticket, ticket.policy.inputText == true,
-               SystemCollectorClock().monotonicMs >= ticket.deadlineMonotonicMs {
+               clock.monotonicMs >= ticket.deadlineMonotonicMs {
                 readDeadlineReached(ticket)
                 if pid == 0 { return } // Exact expired ticket was sealed in the callback.
             }
@@ -669,7 +680,7 @@ final class WorkerManager {
     }
 
     func abortTimedOutRead(_ ticket: ReadTicket) -> ReadTimeoutCleanup {
-        let now = SystemCollectorClock().monotonicMs
+        let now = clock.monotonicMs
         let isActiveTicket = self.ticket == ticket
         let isLateCompletion = self.completingTicket == ticket
         guard now >= ticket.deadlineMonotonicMs, (isActiveTicket || isLateCompletion), retirement == nil,
@@ -733,7 +744,7 @@ final class WorkerManager {
             // 70 was also used for unrelated errors. SessionTransport's
             // private deadline-only code is distinct from those exits.
             let knownDeadlineExit = (wait.termSignal == SIGKILL && child.forced) || wait.exitCode == sessionReadDeadlineExit
-            if SystemCollectorClock().monotonicMs - child.startedMs >= 1_000 {
+            if clock.monotonicMs - child.startedMs >= 1_000 {
                 // Owner must explicitly resume; we did eventually see the exact exit.
                 traceCleanup("unconfirmed", child, status: status); timeoutCleanup = .ineligible
             } else if !knownDeadlineExit {

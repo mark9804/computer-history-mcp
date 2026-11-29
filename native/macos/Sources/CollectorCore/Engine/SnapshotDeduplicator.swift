@@ -73,7 +73,7 @@ struct SnapshotDeduplicator {
         let unresolved: ExactUTF16String
         let reason: ExactUTF16String?
         let diagnostic: ReadDiagnostic?
-        let provider: ApplicationIdentity?
+        let provider: ExactApplicationIdentity?
         let enablement: AXEnablementResult?
         let privateState: ExactUTF16String?
         let observerStatus: ExactUTF16String?
@@ -125,6 +125,8 @@ struct SnapshotDeduplicator {
     // MARK: - Text & Selection Channels
 
     mutating func shouldEmitText(
+        instanceId: String = "instance",
+        nextSeq: Int64 = 1,
         target: WireTarget,
         stamp: CaptureStamp,
         nodeId: String,
@@ -133,12 +135,15 @@ struct SnapshotDeduplicator {
         captureStartMs: Int64,
         captureEndMs: Int64,
         monotonicMs: Int64,
-        gate: ContentGate
+        gate: ContentGate,
+        buildExactMessage: (() -> JSONValue)? = nil
     ) -> Bool {
         let source = fixture ? "fixture" : read.source
         let scope = read.complete ? "field" : "accessible-range"
         let fingerprint: TextFingerprint?
         if Self.isValidTextSnapshot(
+            instanceId: instanceId,
+            nextSeq: nextSeq,
             target: target,
             stamp: stamp,
             nodeId: nodeId,
@@ -148,7 +153,8 @@ struct SnapshotDeduplicator {
             captureStartMs: captureStartMs,
             captureEndMs: captureEndMs,
             monotonicMs: monotonicMs,
-            gate: gate
+            gate: gate,
+            buildExactMessage: buildExactMessage
         ) {
             fingerprint = TextFingerprint(
                 target: target,
@@ -183,6 +189,8 @@ struct SnapshotDeduplicator {
     }
 
     mutating func shouldEmitSelection(
+        instanceId: String = "instance",
+        nextSeq: Int64 = 1,
         target: WireTarget,
         stamp: CaptureStamp,
         surfaceId: String,
@@ -191,11 +199,14 @@ struct SnapshotDeduplicator {
         captureStartMs: Int64,
         captureEndMs: Int64,
         monotonicMs: Int64,
-        gate: ContentGate
+        gate: ContentGate,
+        buildExactMessage: (() -> JSONValue)? = nil
     ) -> Bool {
         let source = fixture ? "fixture" : selection.source
         let fingerprint: SelectionFingerprint?
         if Self.isValidSelectionSnapshot(
+            instanceId: instanceId,
+            nextSeq: nextSeq,
             target: target,
             stamp: stamp,
             surfaceId: surfaceId,
@@ -204,7 +215,8 @@ struct SnapshotDeduplicator {
             captureStartMs: captureStartMs,
             captureEndMs: captureEndMs,
             monotonicMs: monotonicMs,
-            gate: gate
+            gate: gate,
+            buildExactMessage: buildExactMessage
         ) {
             fingerprint = SelectionFingerprint(
                 target: target,
@@ -262,6 +274,8 @@ struct SnapshotDeduplicator {
     // MARK: - Surface Channel
 
     mutating func decideSurface(
+        instanceId: String = "instance",
+        nextSeq: Int64 = 1,
         target: WireTarget,
         stamp: CaptureStamp,
         focusAbsent: Bool,
@@ -270,11 +284,14 @@ struct SnapshotDeduplicator {
         captureStartMs: Int64,
         captureEndMs: Int64,
         monotonicMs: Int64,
-        gate: ContentGate
+        gate: ContentGate,
+        buildExactMessage: (() -> JSONValue)? = nil
     ) -> SurfaceDecision {
         let source = fixture ? "fixture" : "ax.tree"
         let current: SurfaceFingerprint?
         if Self.isValidSurfaceSnapshot(
+            instanceId: instanceId,
+            nextSeq: nextSeq,
             target: target,
             stamp: stamp,
             source: source,
@@ -282,7 +299,8 @@ struct SnapshotDeduplicator {
             captureStartMs: captureStartMs,
             captureEndMs: captureEndMs,
             monotonicMs: monotonicMs,
-            gate: gate
+            gate: gate,
+            buildExactMessage: buildExactMessage
         ) {
             current = SurfaceFingerprint(
                 target: target,
@@ -385,7 +403,7 @@ struct SnapshotDeduplicator {
             unresolved: ExactUTF16String(unresolved),
             reason: result.reason.map(ExactUTF16String.init),
             diagnostic: result.diagnostic,
-            provider: provider,
+            provider: provider.map(ExactApplicationIdentity.init),
             enablement: result.enablement,
             privateState: result.privateState.map(ExactUTF16String.init),
             observerStatus: result.observerStatus.map(ExactUTF16String.init),
@@ -405,6 +423,72 @@ struct SnapshotDeduplicator {
         return count >= minUnits && count <= maxUnits
     }
 
+    private static func decimalDigitCount(_ value: Int64) -> Int {
+        var n = value
+        var digits = 1
+        while n >= 10 {
+            n /= 10
+            digits += 1
+        }
+        return digits
+    }
+
+    /// Exact UTF-8 JSON string byte length under `JSONEncoder` (`.withoutEscapingSlashes`),
+    /// computed in O(N) with zero heap allocations.
+    private static func encodedJSONStringByteCount(_ value: String) -> Int {
+        var bytes = 2 // opening and closing quotes
+        for b in value.utf8 {
+            switch b {
+            case 0x22, 0x5C, 0x08, 0x0C, 0x0A, 0x0D, 0x09:
+                bytes += 2
+            case 0x00..<0x20:
+                bytes += 6 // \u00xx
+            default:
+                bytes += 1
+            }
+        }
+        return bytes
+    }
+
+    /// Conservative O(N) encoded byte upper bound for the outer Observation
+    /// envelope, TargetRef, Stamp, and ContentGate.
+    private static func resolvedEnvelopeUpperBoundBytes(
+        instanceId: String,
+        target: WireTarget,
+        gate: ContentGate
+    ) -> Int {
+        var bytes = 640 // keys, punctuation, numeric fields, newline
+        bytes += encodedJSONStringByteCount(instanceId) * 2 // instanceId + eventId prefix
+        if case let .resolved(deviceId, osSessionId, desktopId, app, windowId, _) = target {
+            bytes += encodedJSONStringByteCount(deviceId)
+            bytes += encodedJSONStringByteCount(osSessionId)
+            bytes += encodedJSONStringByteCount(desktopId)
+            bytes += encodedJSONStringByteCount(app.applicationId)
+            bytes += encodedJSONStringByteCount(app.processStartTime)
+            bytes += encodedJSONStringByteCount(windowId)
+        }
+        bytes += encodedJSONStringByteCount(gate.secure.value)
+        bytes += encodedJSONStringByteCount(gate.privateState.value)
+        return bytes
+    }
+
+    /// Enforces `ContractLimits.maxFrameBytes` (65,536 bytes including trailing `\n`).
+    /// Small frames pass in zero-alloc O(N); only frames whose conservative upper
+    /// bound exceeds 65,536 bytes fall back to exact canonical byte measurement.
+    private static func fitsMaxFrameBytes(
+        conservativeUpperBound: Int,
+        buildExactMessage: (() -> JSONValue)?
+    ) -> Bool {
+        if conservativeUpperBound <= ContractLimits.maxFrameBytes {
+            return true
+        }
+        guard let buildExactMessage,
+              let canonical = try? buildExactMessage().canonicalData() else {
+            return false
+        }
+        return canonical.count + 1 <= ContractLimits.maxFrameBytes
+    }
+
     private static func isValidAXRole(_ role: String) -> Bool {
         let utf8 = role.utf8
         guard utf8.count >= 3, utf8.count <= 64 else { return false }
@@ -420,6 +504,8 @@ struct SnapshotDeduplicator {
     }
 
     private static func isValidResolvedEnvelope(
+        instanceId: String,
+        nextSeq: Int64,
         target: WireTarget,
         stamp: CaptureStamp,
         captureStartMs: Int64,
@@ -430,7 +516,10 @@ struct SnapshotDeduplicator {
         guard case let .resolved(deviceId, osSessionId, desktopId, app, windowId, windowGeneration) = target else {
             return false
         }
-        guard isValidString(deviceId), isValidString(osSessionId), isValidString(desktopId),
+        guard isValidString(instanceId),
+              isSafeInt(nextSeq, min: 1),
+              instanceId.utf16.count + 1 + decimalDigitCount(nextSeq) <= 128,
+              isValidString(deviceId), isValidString(osSessionId), isValidString(desktopId),
               isValidString(app.processStartTime), isValidString(app.applicationId, maxUnits: 256),
               isValidString(windowId), app.processId >= 1,
               isSafeInt(windowGeneration),
@@ -456,6 +545,8 @@ struct SnapshotDeduplicator {
     }
 
     private static func isValidTextSnapshot(
+        instanceId: String,
+        nextSeq: Int64,
         target: WireTarget,
         stamp: CaptureStamp,
         nodeId: String,
@@ -465,9 +556,10 @@ struct SnapshotDeduplicator {
         captureStartMs: Int64,
         captureEndMs: Int64,
         monotonicMs: Int64,
-        gate: ContentGate
+        gate: ContentGate,
+        buildExactMessage: (() -> JSONValue)?
     ) -> Bool {
-        guard isValidResolvedEnvelope(target: target, stamp: stamp, captureStartMs: captureStartMs, captureEndMs: captureEndMs, monotonicMs: monotonicMs, gate: gate),
+        guard isValidResolvedEnvelope(instanceId: instanceId, nextSeq: nextSeq, target: target, stamp: stamp, captureStartMs: captureStartMs, captureEndMs: captureEndMs, monotonicMs: monotonicMs, gate: gate),
               isValidString(nodeId),
               ["fixture", "ax.value", "ax.range", "ax.marker", "uia.value", "uia.text"].contains(source),
               ["field", "accessible-range"].contains(scope),
@@ -514,10 +606,15 @@ struct SnapshotDeduplicator {
         } else {
             return false
         }
-        return true
+        var upperBytes = resolvedEnvelopeUpperBoundBytes(instanceId: instanceId, target: target, gate: gate)
+        upperBytes += 384 + encodedJSONStringByteCount(nodeId) + encodedJSONStringByteCount(read.text)
+        for reason in read.missingReasons { upperBytes += 4 + encodedJSONStringByteCount(reason) }
+        return fitsMaxFrameBytes(conservativeUpperBound: upperBytes, buildExactMessage: buildExactMessage)
     }
 
     private static func isValidSelectionSnapshot(
+        instanceId: String,
+        nextSeq: Int64,
         target: WireTarget,
         stamp: CaptureStamp,
         surfaceId: String,
@@ -526,10 +623,11 @@ struct SnapshotDeduplicator {
         captureStartMs: Int64,
         captureEndMs: Int64,
         monotonicMs: Int64,
-        gate: ContentGate
+        gate: ContentGate,
+        buildExactMessage: (() -> JSONValue)?
     ) -> Bool {
         let textUnits = selection.text.utf16.count
-        guard isValidResolvedEnvelope(target: target, stamp: stamp, captureStartMs: captureStartMs, captureEndMs: captureEndMs, monotonicMs: monotonicMs, gate: gate),
+        guard isValidResolvedEnvelope(instanceId: instanceId, nextSeq: nextSeq, target: target, stamp: stamp, captureStartMs: captureStartMs, captureEndMs: captureEndMs, monotonicMs: monotonicMs, gate: gate),
               isValidString(surfaceId),
               ["ax.range", "ax.marker", "uia.text", "fixture"].contains(source),
               textUnits <= 8_192,
@@ -539,10 +637,15 @@ struct SnapshotDeduplicator {
               selection.missingReasons.contains("selection-only") else {
             return false
         }
-        return true
+        var upperBytes = resolvedEnvelopeUpperBoundBytes(instanceId: instanceId, target: target, gate: gate)
+        upperBytes += 320 + encodedJSONStringByteCount(surfaceId) + encodedJSONStringByteCount(selection.text)
+        for reason in selection.missingReasons { upperBytes += 4 + encodedJSONStringByteCount(reason) }
+        return fitsMaxFrameBytes(conservativeUpperBound: upperBytes, buildExactMessage: buildExactMessage)
     }
 
     private static func isValidSurfaceSnapshot(
+        instanceId: String,
+        nextSeq: Int64,
         target: WireTarget,
         stamp: CaptureStamp,
         source: String,
@@ -550,9 +653,10 @@ struct SnapshotDeduplicator {
         captureStartMs: Int64,
         captureEndMs: Int64,
         monotonicMs: Int64,
-        gate: ContentGate
+        gate: ContentGate,
+        buildExactMessage: (() -> JSONValue)?
     ) -> Bool {
-        guard isValidResolvedEnvelope(target: target, stamp: stamp, captureStartMs: captureStartMs, captureEndMs: captureEndMs, monotonicMs: monotonicMs, gate: gate),
+        guard isValidResolvedEnvelope(instanceId: instanceId, nextSeq: nextSeq, target: target, stamp: stamp, captureStartMs: captureStartMs, captureEndMs: captureEndMs, monotonicMs: monotonicMs, gate: gate),
               isValidString(surface.surfaceId),
               isSafeInt(surface.revision, min: 1),
               ["ax.tree", "uia.tree", "fixture"].contains(source),
@@ -568,6 +672,9 @@ struct SnapshotDeduplicator {
                   geometry.observedAtMs >= captureStartMs,
                   geometry.observedAtMs <= captureEndMs else { return false }
         }
+        var upperBytes = resolvedEnvelopeUpperBoundBytes(instanceId: instanceId, target: target, gate: gate)
+        upperBytes += 512 + encodedJSONStringByteCount(surface.surfaceId)
+        for reason in surface.missingReasons { upperBytes += 4 + encodedJSONStringByteCount(reason) }
         var focusedCount = 0
         var byID: [[UInt16]: SurfaceNodeRead] = [:]
         byID.reserveCapacity(surface.nodes.count)
@@ -600,6 +707,10 @@ struct SnapshotDeduplicator {
             let key = Array(node.id.utf16)
             guard byID[key] == nil else { return false }
             byID[key] = node
+            upperBytes += 280 + encodedJSONStringByteCount(node.id)
+            if let parentId = node.parentId { upperBytes += encodedJSONStringByteCount(parentId) }
+            if let axRole = node.axRole { upperBytes += encodedJSONStringByteCount(axRole) }
+            if let text = node.text { upperBytes += encodedJSONStringByteCount(text) }
         }
         for node in surface.nodes {
             var seen: Set<[UInt16]> = [Array(node.id.utf16)]
@@ -623,19 +734,22 @@ struct SnapshotDeduplicator {
                 guard isValidString(id, maxUnits: 96) else { return false }
                 let key = Array(id.utf16)
                 guard changeKeys.insert(key).inserted, byID[key] != nil else { return false }
+                upperBytes += 4 + encodedJSONStringByteCount(id)
             }
             for id in surface.updated {
                 guard isValidString(id, maxUnits: 96) else { return false }
                 let key = Array(id.utf16)
                 guard changeKeys.insert(key).inserted, byID[key] != nil else { return false }
+                upperBytes += 4 + encodedJSONStringByteCount(id)
             }
             for id in surface.removed {
                 guard isValidString(id, maxUnits: 96) else { return false }
                 let key = Array(id.utf16)
                 guard changeKeys.insert(key).inserted, byID[key] == nil else { return false }
+                upperBytes += 4 + encodedJSONStringByteCount(id)
             }
             guard surface.complete || surface.removed.isEmpty else { return false }
         }
-        return true
+        return fitsMaxFrameBytes(conservativeUpperBound: upperBytes, buildExactMessage: buildExactMessage)
     }
 }

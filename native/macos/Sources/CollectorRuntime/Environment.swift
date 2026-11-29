@@ -12,6 +12,7 @@ final class NativeEnvironment: CollectorEnvironment {
     private let fixture: Bool
     private let scenario: String
     private let worker: WorkerManager
+    private let clock: CollectorClock
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var active = false
     private var nextCheck: Int64 = 0
@@ -38,8 +39,8 @@ final class NativeEnvironment: CollectorEnvironment {
     /// after an async notification or event-tap callback mutates engine state.
     var onWakeup: () -> Void = {}
 
-    init(fixture: Bool, scenario: String, worker: WorkerManager) {
-        self.fixture = fixture; self.scenario = scenario; self.worker = worker
+    init(fixture: Bool, scenario: String, worker: WorkerManager, clock: CollectorClock = SystemCollectorClock()) {
+        self.fixture = fixture; self.scenario = scenario; self.worker = worker; self.clock = clock
     }
 
     /// Next monotonic millisecond deadline at which the event-driven daemon must
@@ -53,7 +54,6 @@ final class NativeEnvironment: CollectorEnvironment {
             consider(nextCheck)
         }
         if fixtureInput && active {
-            let clock = SystemCollectorClock()
             let remainingUnixMs = max(1, nextFixtureInput - clock.unixMs)
             consider(clock.monotonicMs + remainingUnixMs)
         }
@@ -74,7 +74,7 @@ final class NativeEnvironment: CollectorEnvironment {
             let token = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
                 dispatchPrecondition(condition: .onQueue(.main))
                 guard let self = weakEnv.value, self.active else { return }
-                let when = SystemCollectorClock().unixMs
+                let when = self.clock.unixMs
                 let application: (application: NSRunningApplication, applicationId: String)
                 switch ApplicationAvailability.application(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                     bundleIdentifier: { $0.bundleIdentifier }) {
@@ -125,7 +125,7 @@ final class NativeEnvironment: CollectorEnvironment {
             }
             observers.append((distributed, lock))
         }
-        nextCheck = SystemCollectorClock().monotonicMs + 250
+        nextCheck = clock.monotonicMs + 250
         boundary.resetForUserAction() // beginMonitoring requires user start/resume.
         return validateBeforeAccept()
     }
@@ -133,12 +133,12 @@ final class NativeEnvironment: CollectorEnvironment {
     func poll() {
         // DEBUG timestamps surround existing work only. Emit after all original
         // checks, never before reading a ready Worker response or a safety gate.
-        let started = CollectorDebugTrace.enabled ? SystemCollectorClock().monotonicMs : 0
+        let started = CollectorDebugTrace.enabled ? clock.monotonicMs : 0
         var workerMs: Int64 = 0, activityMs: Int64 = 0, desktopMs: Int64 = 0
         var phaseAt = started
         defer {
             if CollectorDebugTrace.enabled {
-                let elapsed = SystemCollectorClock().monotonicMs - started
+                let elapsed = clock.monotonicMs - started
                 if elapsed >= 50 {
                     CollectorDebugTrace.record("collector-poll-summary", numbers: [
                         "elapsedMs": elapsed, "workerMs": workerMs, "activityMs": activityMs, "desktopMs": desktopMs,
@@ -148,14 +148,14 @@ final class NativeEnvironment: CollectorEnvironment {
         }
         worker.poll()
         if CollectorDebugTrace.enabled {
-            let end = SystemCollectorClock().monotonicMs; workerMs = end - phaseAt; phaseAt = end
+            let end = clock.monotonicMs; workerMs = end - phaseAt; phaseAt = end
         }
         inputMonitor?.poll()
         if CollectorDebugTrace.enabled {
-            let end = SystemCollectorClock().monotonicMs; activityMs = end - phaseAt; phaseAt = end
+            let end = clock.monotonicMs; activityMs = end - phaseAt; phaseAt = end
         }
         if fixtureInput, active {
-            let now = SystemCollectorClock().unixMs
+            let now = clock.unixMs
             if now >= nextFixtureInput {
                 nextFixtureInput = (now / 1_000 + 1) * 1_000
                 inputActivityEvent(InputActivitySample(application: ApplicationIdentity(applicationId: "test.allowed", processId: 4242, processStartTime: "fixture-birth-1"),
@@ -163,13 +163,14 @@ final class NativeEnvironment: CollectorEnvironment {
             }
         }
         guard active, !fixture else { return }
-        let now = SystemCollectorClock().monotonicMs
-        guard now >= nextCheck else { return }
-        nextCheck = now + 250
+        guard clock.monotonicMs >= nextCheck else { return }
         let fresh = validateBeforeAccept()
+        // Advance `nextCheck` AFTER `validateBeforeAccept()` returns so a slow
+        // WindowServer/AX probe (>= 250ms) never schedules an immediate 1ms retry.
+        nextCheck = clock.monotonicMs + 250
         desktopEvent(fresh.desktop, fresh.accessibility)
         // Includes the desktopEvent callback; not isolated OS-query latency.
-        if CollectorDebugTrace.enabled { desktopMs = SystemCollectorClock().monotonicMs - phaseAt }
+        if CollectorDebugTrace.enabled { desktopMs = clock.monotonicMs - phaseAt }
     }
 
     func validateBeforeAccept() -> (desktop: DesktopStatus, accessibility: Bool) {
@@ -230,6 +231,7 @@ final class NativeEnvironment: CollectorEnvironment {
             let fresh = self.validateBeforeAccept()
             if !self.inputActivityStarting && (fresh.desktop != .unlocked || !fresh.accessibility || self.secureInputBlocked) {
                 self.desktopEvent(fresh.desktop, fresh.accessibility)
+                self.onWakeup()
             }
             return fresh.desktop == .unlocked && fresh.accessibility && !self.secureInputBlocked
         })

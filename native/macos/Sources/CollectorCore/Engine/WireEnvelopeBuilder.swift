@@ -52,7 +52,22 @@ struct ContentGate: Equatable {
     }
 }
 
+/// Exact UTF-16 equality wrapper for `ApplicationIdentity` used in deduplication.
+struct ExactApplicationIdentity: Equatable {
+    let applicationId: ExactUTF16String
+    let processId: Int32
+    let processStartTime: ExactUTF16String
+
+    init(_ identity: ApplicationIdentity) {
+        self.applicationId = ExactUTF16String(identity.applicationId)
+        self.processId = identity.processId
+        self.processStartTime = ExactUTF16String(identity.processStartTime)
+    }
+}
+
 /// Typed representation of the Wire v1 `TargetRef` union.
+/// Uses exact UTF-16 code-unit equality for all string fields so NFC/NFD
+/// differences are never collapsed during deduplication.
 enum WireTarget: Equatable {
     case unresolved(reason: String)
     case application(
@@ -69,6 +84,27 @@ enum WireTarget: Equatable {
         windowId: String,
         windowGeneration: Int64
     )
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.unresolved(let a), .unresolved(let b)):
+            return a.utf16.elementsEqual(b.utf16)
+        case let (.application(ad, ao, adk, aa), .application(bd, bo, bdk, ba)):
+            return ad.utf16.elementsEqual(bd.utf16)
+                && ao.utf16.elementsEqual(bo.utf16)
+                && adk.utf16.elementsEqual(bdk.utf16)
+                && ExactApplicationIdentity(aa) == ExactApplicationIdentity(ba)
+        case let (.resolved(ad, ao, adk, aa, aw, ag), .resolved(bd, bo, bdk, ba, bw, bg)):
+            return ad.utf16.elementsEqual(bd.utf16)
+                && ao.utf16.elementsEqual(bo.utf16)
+                && adk.utf16.elementsEqual(bdk.utf16)
+                && ExactApplicationIdentity(aa) == ExactApplicationIdentity(ba)
+                && aw.utf16.elementsEqual(bw.utf16)
+                && ag == bg
+        default:
+            return false
+        }
+    }
 
     var unresolvedReason: String? {
         if case .unresolved(let reason) = self { return reason }

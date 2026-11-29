@@ -208,15 +208,31 @@ final class InputActivityMonitor {
             invalidateEpoch()
             invalidated()
             guard CGPreflightListenEventAccess() else { fail("input-monitoring-required"); return }
-            guard !secureInputActive() else { return }
-            guard timeoutRecoveryBudget.allowRecovery(nowNanoseconds: nowNanos),
-                  desktopUnlocked(),
-                  active,
+            // macOS already disabled the tap; fail closed once rather than leaving
+            // `active == true && !tap.isValidAndEnabled` for `poll()` to clobber.
+            guard !IsSecureEventInputEnabled() else { fail("input-monitoring-disabled"); return }
+            guard timeoutRecoveryBudget.allowRecovery(nowNanoseconds: nowNanos) else {
+                fail("input-monitoring-disabled")
+                return
+            }
+            let unlocked = desktopUnlocked()
+            // `desktopUnlocked()` may synchronously fire `desktopEvent` (screen lock
+            // or AX revocation) which already ends this monitor and latches the true
+            // pause reason; never overwrite that reason with `input-monitoring-disabled`.
+            guard active else { return }
+            guard unlocked,
+                  !IsSecureEventInputEnabled(),
                   let tap,
                   tap.reenable() else {
                 fail("input-monitoring-disabled")
                 return
             }
+            // Refresh the epoch fence AFTER `desktopUnlocked()` and `tap.reenable()`
+            // complete so HID events generated during the disabled transition window
+            // cannot cross the re-enable boundary, then re-verify TCC & Secure Input.
+            invalidateEpoch()
+            guard CGPreflightListenEventAccess() else { fail("input-monitoring-required"); return }
+            guard !IsSecureEventInputEnabled() else { fail("input-monitoring-disabled"); return }
             CollectorDebugTrace.record("input-activity-tap-reenabled")
             return
         }

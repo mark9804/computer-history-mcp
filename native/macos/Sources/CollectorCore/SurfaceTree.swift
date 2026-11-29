@@ -17,6 +17,15 @@ public struct WorkerSurfaceIdentity: Codable, Equatable {
         self.windowGeneration = windowGeneration
         self.focusGeneration = focusGeneration
     }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sessionId.utf16.elementsEqual(rhs.sessionId.utf16)
+            && lhs.windowId.utf16.elementsEqual(rhs.windowId.utf16)
+            && lhs.nodeId.utf16.elementsEqual(rhs.nodeId.utf16)
+            && lhs.surfaceId.utf16.elementsEqual(rhs.surfaceId.utf16)
+            && lhs.windowGeneration == rhs.windowGeneration
+            && lhs.focusGeneration == rhs.focusGeneration
+    }
 }
 
 public struct SurfaceNodeRead: Codable, Equatable {

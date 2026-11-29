@@ -26,6 +26,7 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
     private let initialRoleFailure: SurfaceReadFailure?
 
     weak var activeSurfaceContext: SafeAXContext?
+    private(set) var totalUsedCalls = 0
     private var handles: [AXUIElement]
     private var rootIndex = 0
     private var rects: [Int: SurfaceAbsoluteRect] = [:]
@@ -126,6 +127,9 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
     // MARK: - AXSurfaceBackend
 
     func bindSurfaceContext(_ context: SafeAXContext?) {
+        if context == nil, let finished = activeSurfaceContext {
+            totalUsedCalls = max(totalUsedCalls, finished.budget.calls)
+        }
         activeSurfaceContext = context
     }
 
@@ -322,7 +326,7 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
             return .unavailable(budgetExhaustionReason() == "tree-time-budget" ? .timeBudget : .workBudget)
         }
         guard NativeOperation.copyValues(element, kAXChildrenAttribute as CFString, offset, limit, &values) == .success,
-              let children = values as? [AXUIElement], children.count <= limit else {
+              let children = AXValueCodec.elements(values, maxCount: limit) else {
             return .unavailable(.providerRefused)
         }
         var indices: [Int] = []
