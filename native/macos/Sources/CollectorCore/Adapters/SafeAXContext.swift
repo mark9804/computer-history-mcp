@@ -234,17 +234,14 @@ public final class SafeAXContext {
         let isRoot = node == root
         let before = budget.calls
         let outcome = backend.inspectBackendNode(node.index, isRoot: isRoot)
-        if case .fatal(let failure) = outcome {
+        switch outcome {
+        case .fatal(let failure):
             abort(failure)
             return .aborted
-        }
-        if budget.calls == before, !recordBackendCalls(1) {
-            return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
-        }
-        switch outcome {
-        case .fatal:
-            return .aborted
         case .pruned(let reason):
+            if budget.calls == before, !recordBackendCalls(1) {
+                return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
+            }
             return .pruned(reason)
         case let .allowed(role, subrole, protectedContent, childCount, isFocused, observedAtMs, isEnabled, displayText, windowTitle, absoluteRect, identifier, label):
             if isRoot,
@@ -259,12 +256,18 @@ public final class SafeAXContext {
                     abort(.securityExcluded)
                     return .aborted
                 }
+                if budget.calls == before, !recordBackendCalls(1) {
+                    return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
+                }
                 return .pruned(.securityPruned)
             }
             if case .value(let sub) = subrole, TextSecurityGate.isSensitiveSubrole(sub) {
                 if isRoot || node == focus {
                     abort(.securityExcluded)
                     return .aborted
+                }
+                if budget.calls == before, !recordBackendCalls(1) {
+                    return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
                 }
                 return .pruned(.securityPruned)
             }
@@ -273,7 +276,13 @@ public final class SafeAXContext {
                     abort(.boundaryUnverified)
                     return .aborted
                 }
+                if budget.calls == before, !recordBackendCalls(1) {
+                    return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
+                }
                 return .pruned(.securityPruned)
+            }
+            if budget.calls == before, !recordBackendCalls(1) {
+                return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
             }
             let safeSubrole: String?
             if case .value(let sub) = subrole, !sub.isEmpty {

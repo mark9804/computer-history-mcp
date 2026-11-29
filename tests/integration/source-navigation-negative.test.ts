@@ -54,6 +54,9 @@ function runNegative(binary: string, args: string[], payload: Buffer, expectedCo
 }
 
 function waitForExit(child: ReturnType<typeof spawn>, timeoutMs = 6_000): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
+  }
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
@@ -223,6 +226,7 @@ test('navigation CLI exits with parent-unavailable when intermediary parent is S
     parent.stdin.destroy();
     parent.stdout.destroy();
     parent.stderr.destroy();
+    (readyStream as { destroy?: () => void }).destroy?.();
   }
 });
 
@@ -232,6 +236,9 @@ test('navigation CLI fails promptly with exit 74 on broken stdout pipe', opts, a
   // Broken stdout pipe (reader closed before collector writes receipt).
   // Full non-blocking stdout pipe is covered via raw POSIX pipe(2) in `SourceNavigationNegativeCLITests.swift`.
   const child = spawn(binary, ['--navigate-source'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  child.stdin.on('error', () => {
+    // Child may exit before stdin flush completes if stdout breaks early.
+  });
   const stderrPromise = collectStream(child.stderr);
   try {
     const stdoutClosed = new Promise<void>((resolve) => child.stdout.once('close', resolve));
@@ -248,5 +255,7 @@ test('navigation CLI fails promptly with exit 74 on broken stdout pipe', opts, a
     if (child.exitCode === null && child.signalCode === null) {
       child.kill('SIGKILL');
     }
+    child.stdin.destroy();
+    child.stderr.destroy();
   }
 });

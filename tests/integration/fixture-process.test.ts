@@ -108,6 +108,8 @@ class SyntheticFixture {
         resolve({ code, signal });
       });
     });
+    // Prevent unhandled rejection when a startup spawn error surfaces through wait().
+    this.exitPromise.catch(() => {});
     this.stderrDone = new Promise((resolve) => {
       this.proc.stderr.on('data', (chunk: Buffer) => this.stderrChunks.push(chunk));
       this.proc.stderr.once('error', () => resolve(Buffer.concat(this.stderrChunks)));
@@ -562,6 +564,9 @@ test('synthetic workerhang boundaries, timeout, invalid control, orphan watchdog
     );
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
+    worker.stdin.on('error', () => {
+      // Child may exit before stdin flush completes if startup fails.
+    });
     worker.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
     worker.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
     const stdoutDone = new Promise<Buffer>((resolve) => worker.stdout.once('end', () => resolve(Buffer.concat(stdoutChunks))));
@@ -574,6 +579,10 @@ test('synthetic workerhang boundaries, timeout, invalid control, orphan watchdog
           worker.kill('SIGKILL');
           reject(new Error('inert session worker retire timeout'));
         }, 3_000);
+        worker.once('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
         worker.once('exit', (code, signal) => {
           clearTimeout(timer);
           resolve({ code, signal });
@@ -609,6 +618,8 @@ test('synthetic workerhang boundaries, timeout, invalid control, orphan watchdog
         worker.kill('SIGKILL');
       }
       worker.stdin.destroy();
+      worker.stdout.destroy();
+      worker.stderr.destroy();
     }
   }
 });
