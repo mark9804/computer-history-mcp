@@ -18,16 +18,14 @@ final class MenuActionMonitor {
     private let onCancel: () -> Void
     private let onSecureInput: () -> Void
 
-    private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
-    private var runLoop: CFRunLoop?
+    private var tap: PassiveEventTap?
     private var active = false
     private var secureInputBlocked = false
     private var acceptAfterNanoseconds: UInt64 = 0
 
     var isActive: Bool {
         guard active, !secureInputBlocked, let tap else { return false }
-        return CFMachPortIsValid(tap) && CGEvent.tapIsEnabled(tap: tap)
+        return tap.isValidAndEnabled
     }
 
     init(
@@ -57,51 +55,24 @@ final class MenuActionMonitor {
         }
         let mask = (CGEventMask(1) << CGEventType.leftMouseUp.rawValue) |
             (CGEventMask(1) << CGEventType.keyDown.rawValue)
-        guard let created = CGEvent.tapCreate(
-            tap: .cgAnnotatedSessionEventTap,
-            place: .tailAppendEventTap,
-            options: .listenOnly,
-            eventsOfInterest: mask,
-            callback: { _, type, event, context in
-                if let context {
-                    Unmanaged<MenuActionMonitor>.fromOpaque(context).takeUnretainedValue().receive(type, event)
-                }
-                // Listen-only: never mutate, consume, inject, or retain the CGEvent.
-                return Unmanaged.passUnretained(event)
-            },
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else {
-            return false
-        }
-        guard let createdSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, created, 0) else {
-            CFMachPortInvalidate(created)
-            return false
-        }
-        let current = CFRunLoopGetCurrent()
-        tap = created
-        source = createdSource
-        runLoop = current
-        active = true
         invalidate()
-        CFRunLoopAddSource(current, createdSource, .commonModes)
-        guard CGEvent.tapIsEnabled(tap: created) else {
-            end()
+        active = true
+        switch PassiveEventTap.create(eventsOfInterest: mask, runLoop: CFRunLoopGetCurrent(), handler: { [weak self] type, event in
+            self?.receive(type, event)
+        }) {
+        case .success(let created):
+            tap = created
+            return true
+        case .failure:
+            active = false
             return false
         }
-        return true
     }
 
     func end() {
         active = false
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
-        if let source, let runLoop {
-            CFRunLoopRemoveSource(runLoop, source, .commonModes)
-            CFRunLoopSourceInvalidate(source)
-        }
-        if let tap { CFMachPortInvalidate(tap) }
+        tap?.invalidate()
         tap = nil
-        source = nil
-        runLoop = nil
     }
 
     func invalidate() {
@@ -122,8 +93,7 @@ final class MenuActionMonitor {
             suppressSecureInput()
             return
         }
-        guard let tap, CFMachPortIsValid(tap), CGEvent.tapIsEnabled(tap: tap),
-              CGPreflightListenEventAccess() else {
+        guard let tap, tap.isValidAndEnabled, CGPreflightListenEventAccess() else {
             // Stay dormant without faulting the collector.
             end()
             return
@@ -137,12 +107,10 @@ final class MenuActionMonitor {
             return
         }
         if type == .tapDisabledByTimeout {
-            if let tap, CFMachPortIsValid(tap), CGPreflightListenEventAccess(), !IsSecureEventInputEnabled() {
-                CGEvent.tapEnable(tap: tap, enable: true)
-                if !CGEvent.tapIsEnabled(tap: tap) { end() }
-            } else {
-                end()
+            if let tap, CGPreflightListenEventAccess(), !IsSecureEventInputEnabled(), tap.reenable() {
+                return
             }
+            end()
             return
         }
         // Fast path: do not inspect event fields when no top-menu-bar menu is open.

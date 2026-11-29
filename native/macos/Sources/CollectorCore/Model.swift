@@ -5,6 +5,11 @@ public enum DesktopStatus: String { case unlocked, locked, unknown }
 public enum SecureStatus: String { case safe, notDeclaredSensitive = "not-declared-sensitive", sensitive, unknown }
 
 public struct CapturePolicy: Codable, Equatable {
+    public enum TextRangeBasis: String, Equatable, Sendable { case prefix, visible }
+    public enum ApplicationScopeMode: String, Equatable, Sendable { case allowlist, denylist }
+    public enum CaptureScopeMode: String, Equatable, Sendable { case focused, region, window }
+    public enum FieldSecurityMode: String, Equatable, Sendable { case strict, denylist }
+
     public var enabled: Bool
     /// Absent in older policies; only an explicit true enables coarse input metrics.
     public var inputActivity: Bool?
@@ -46,14 +51,26 @@ public struct CapturePolicy: Codable, Equatable {
         self.maxTextCodeUnits = maxTextCodeUnits; self.maxPending = maxPending
         self.debounceMs = debounceMs; self.maxWaitMs = maxWaitMs; self.readTimeoutMs = readTimeoutMs
     }
+    public var textRangeBasis: TextRangeBasis? {
+        textRange.map(TextRangeBasis.init(rawValue:)) ?? .prefix
+    }
+    public var applicationScopeMode: ApplicationScopeMode? {
+        applicationScope.map(ApplicationScopeMode.init(rawValue:)) ?? .allowlist
+    }
+    public var captureScopeMode: CaptureScopeMode? {
+        captureScope.map(CaptureScopeMode.init(rawValue:)) ?? .focused
+    }
+    public var fieldSecuritySetting: FieldSecurityMode? {
+        fieldSecurity.map(FieldSecurityMode.init(rawValue:)) ?? .strict
+    }
     /// Also checked at the one-shot worker boundary, which decodes its private
     /// ticket rather than the public Configure schema. Unknown scopes never widen.
     public var hasValidTextSettings: Bool {
-        (textRange == nil || textRange == "prefix" || textRange == "visible") &&
+        textRangeBasis != nil &&
+            applicationScopeMode != nil &&
+            captureScopeMode != nil &&
+            fieldSecuritySetting != nil &&
             (sampleIntervalMs == nil || (1_000...30_000).contains(sampleIntervalMs!)) &&
-            (applicationScope == nil || ["allowlist", "denylist"].contains(applicationScope!)) &&
-            (captureScope == nil || ["focused", "region", "window"].contains(captureScope!)) &&
-            (fieldSecurity == nil || ["strict", "denylist"].contains(fieldSecurity!)) &&
             (maxTreeNodes == nil || (1...96).contains(maxTreeNodes!)) &&
             (1...8192).contains(maxTextCodeUnits) &&
             (1...64).contains(maxPending) &&
@@ -66,15 +83,19 @@ public struct CapturePolicy: Codable, Equatable {
             (excludedApplicationIds ?? []).allSatisfy { !$0.isEmpty && $0.utf16.count <= 256 }
     }
     public var fieldSecurityMode: String { fieldSecurity ?? "strict" }
+    /// Static helper avoiding throwaway `CapturePolicy` allocations in hot paths.
+    public static func contentGateSecure(forFieldSecurity value: String?) -> String {
+        (value ?? "strict") == "denylist" ? SecureStatus.notDeclaredSensitive.rawValue : SecureStatus.safe.rawValue
+    }
     /// Central permission decision: provider failures never become absence.
     public func allows(_ status: SecureStatus) -> Bool {
-        guard ["strict", "denylist"].contains(fieldSecurityMode) else { return false }
-        return status == .safe || (fieldSecurityMode == "denylist" && status == .notDeclaredSensitive)
+        guard let mode = fieldSecuritySetting else { return false }
+        return status == .safe || (mode == .denylist && status == .notDeclaredSensitive)
     }
     /// Uniform conservative evidence, including ordinary fields under denylist.
-    public var contentGateSecure: String { fieldSecurityMode == "denylist" ? SecureStatus.notDeclaredSensitive.rawValue : SecureStatus.safe.rawValue }
+    public var contentGateSecure: String { Self.contentGateSecure(forFieldSecurity: fieldSecurity) }
     public var usesSessionWorker: Bool {
-        axCompatibility == true || textMarkers == true || inputText == true || selectionCapture == true || menuActions == true || (captureScope != nil && captureScope != "focused")
+        axCompatibility == true || textMarkers == true || inputText == true || selectionCapture == true || menuActions == true || (captureScope != nil && captureScopeMode != .focused)
     }
 }
 
@@ -277,11 +298,12 @@ public struct ReadResult: Codable {
     }
 }
 
-public protocol CollectorClock: AnyObject {
+public protocol CollectorClock {
     var monotonicMs: Int64 { get }
     var unixMs: Int64 { get }
 }
-public final class SystemCollectorClock: CollectorClock {
+/// Zero-allocation value clock replacing per-tick heap allocations.
+public struct SystemCollectorClock: CollectorClock, Sendable {
     public init() {}
     public var monotonicMs: Int64 { Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000) }
     public var unixMs: Int64 { Int64(Date().timeIntervalSince1970 * 1_000) }
@@ -342,8 +364,8 @@ public extension CollectorEnvironment {
     func validateInputActivity(application: ApplicationIdentity) -> Bool { false }
 }
 
-public func j(_ value: Int64) -> JSONValue { .number(Double(value)) }
-public func j(_ value: Int) -> JSONValue { .number(Double(value)) }
-public func textRange(start: Int = 0, length: Int) -> JSONValue {
+func j(_ value: Int64) -> JSONValue { .number(Double(value)) }
+func j(_ value: Int) -> JSONValue { .number(Double(value)) }
+func textRange(start: Int = 0, length: Int) -> JSONValue {
     .object(["unit": .string("utf16"), "start": j(start), "length": j(length)])
 }

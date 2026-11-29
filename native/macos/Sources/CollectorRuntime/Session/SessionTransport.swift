@@ -43,45 +43,136 @@ func nextSessionUnsolicitedFrame(
 
 /// Locked watchdog state is independent of the AX run loop. Input callbacks get
 /// the same finite hard ceiling as explicit reads, even when provider IPC hangs.
-enum SessionReadOperation: Int64 {
-    case authority = 1, enablement, focusedReader, fieldGate, observerRemove, observerCreate, observerAdd
-    case selection, surface, finalField, finalDesktop, inputBegin, inputDrain, windowAnchor, completed
-}
-final class WorkerDeadline {
+final class WorkerDeadline: @unchecked Sendable {
+    struct ExpiredSnapshot {
+        let phase: Int64
+        let remaining: Int64
+        let readId: Int64
+        let operation: Int64
+        let elapsedMs: Int64
+        let index: Int64
+        let inRequestDeadline: Bool
+    }
+
     private let lock = NSLock()
     private var deadline: Int64
     private var stage: Int64 = 0
     private var inRequestDeadline = false
     private var readId: Int64 = 0
-    private var operation: SessionReadOperation?
+    private var operation: WorkerOperation?
     private var operationStart: Int64 = 0
     private var index: Int64 = -1
+    private var scheduledFireMs: Int64 = Int64.max
+    private var onScheduleTimer: ((Int64) -> Void)?
+
     init(_ deadline: Int64) { self.deadline = deadline }
+
+    /// Attaches the watchdog timer scheduler. All timer reschedules execute
+    /// strictly under `lock` so `scheduledFireMs <= deadline` holds across
+    /// concurrent main-thread deadline updates and watchdog timer callbacks.
+    func attachRescheduler(_ handler: @escaping (Int64) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        onScheduleTimer = handler
+        scheduledFireMs = deadline
+        handler(deadline)
+    }
+
     func beginIdle(_ value: Int64, phase: Int64 = 0) {
         lock.lock(); defer { lock.unlock() }
         deadline = value; inRequestDeadline = false; stage = phase
         readId = 0; operation = nil; operationStart = 0; index = -1
+        if value < scheduledFireMs {
+            scheduledFireMs = value
+            onScheduleTimer?(value)
+        }
     }
+
     func beginRequest(_ value: Int64) {
         lock.lock(); defer { lock.unlock() }
         deadline = value; inRequestDeadline = true; stage = 1
         readId = 0; operation = nil; operationStart = 0; index = -1
+        if value < scheduledFireMs {
+            scheduledFireMs = value
+            onScheduleTimer?(value)
+        }
     }
+
     func phase(_ value: Int64) {
         lock.lock(); defer { lock.unlock() }
         stage = value; readId = 0; operation = nil; operationStart = 0; index = -1
     }
-    func progress(readId: Int64, operation: SessionReadOperation, index: Int64, nowMs: Int64) {
+
+    func progress(readId: Int64, operation: WorkerOperation, index: Int64, nowMs: Int64) {
         lock.lock(); defer { lock.unlock() }
         self.readId = readId; self.operation = operation; self.index = index; operationStart = nowMs
     }
+
+    /// Atomically evaluates expiration on timer fire and, if not expired,
+    /// reschedules the timer under the same lock to the latest `deadline`.
+    func onTimerFired(now: Int64) -> ExpiredSnapshot? {
+        lock.lock(); defer { lock.unlock() }
+        if now >= deadline {
+            return ExpiredSnapshot(
+                phase: stage,
+                remaining: deadline - now,
+                readId: readId,
+                operation: operation?.rawValue ?? 0,
+                elapsedMs: operation == nil ? 0 : max(0, now - operationStart),
+                index: index,
+                inRequestDeadline: inRequestDeadline
+            )
+        }
+        let nextTarget = max(now + 5, deadline)
+        scheduledFireMs = nextTarget
+        onScheduleTimer?(nextTarget)
+        return nil
+    }
+
     func watchdogSnapshot(_ now: Int64) -> (expired: Bool, phase: Int64, remaining: Int64, readId: Int64, operation: Int64, elapsedMs: Int64, index: Int64, inRequestDeadline: Bool) {
         lock.lock(); defer { lock.unlock() }
         return (now >= deadline, stage, deadline - now, readId, operation?.rawValue ?? 0, operation == nil ? 0 : max(0, now - operationStart), index, inRequestDeadline)
     }
+
     func snapshot(_ now: Int64) -> (expired: Bool, phase: Int64, remaining: Int64, readId: Int64, operation: Int64, elapsedMs: Int64, index: Int64) {
         let s = watchdogSnapshot(now)
         return (s.expired, s.phase, s.remaining, s.readId, s.operation, s.elapsedMs, s.index)
+    }
+}
+
+/// Main-thread-only kqueue wakeup source that bridges `STDIN_FILENO` readability
+/// into the session worker's `CFRunLoopRunInMode` wait without spinning.
+private final class StdinRunLoopWakeup: @unchecked Sendable {
+    private let source: DispatchSourceRead
+    private var armed = false
+
+    init(fd: Int32) {
+        source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.disarm()
+        }
+    }
+
+    func arm() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard !armed else { return }
+        armed = true
+        source.resume()
+    }
+
+    func disarm() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard armed else { return }
+        armed = false
+        source.suspend()
+    }
+
+    func cancel() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        if !armed {
+            armed = true
+            source.resume()
+        }
+        source.cancel()
     }
 }
 
@@ -90,26 +181,59 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
     WorkerProgress.attachFromEnvironment()
     defer { WorkerProgress.detach() }
     let parent = getppid(), clock = SystemCollectorClock()
+    let watchdogQueue = DispatchQueue(label: "computer-history.session-watchdog", qos: .userInitiated)
     let watchdogDeadline = WorkerDeadline(clock.monotonicMs + 5_500)
-    let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
-    watchdog.schedule(deadline: .now(), repeating: .milliseconds(20))
-    watchdog.setEventHandler {
+
+    // Event-driven parent-death monitor instead of a 50Hz getppid() timer.
+    let parentExitSource = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: watchdogQueue)
+    parentExitSource.setEventHandler {
+        CollectorDebugTrace.record("session-parent-lost", stack: true)
+        _exit(70)
+    }
+    parentExitSource.resume()
+    if getppid() != parent {
+        CollectorDebugTrace.record("session-parent-lost", stack: true)
+        _exit(70)
+    }
+
+    // On-demand single-shot watchdog timer armed strictly to the active deadline.
+    let watchdogTimer = DispatchSource.makeTimerSource(queue: watchdogQueue)
+    func armWatchdog(for targetMs: Int64) {
+        let delayMs = max(1, targetMs - clock.monotonicMs)
+        watchdogTimer.schedule(deadline: .now() + .milliseconds(Int(min(delayMs, Int64(Int32.max)))), repeating: .never, leeway: .milliseconds(5))
+    }
+    watchdogTimer.setEventHandler {
         if getppid() != parent { CollectorDebugTrace.record("session-parent-lost", stack: true); _exit(70) }
-        let state = watchdogDeadline.watchdogSnapshot(clock.monotonicMs)
-        if state.expired {
+        if let expired = watchdogDeadline.onTimerFired(now: clock.monotonicMs) {
             // The background watchdog's own stack is not the blocked AX stack.
             // These fields describe the last entered main-thread operation.
-            CollectorDebugTrace.record("session-watchdog", numbers: ["phase": state.phase, "readRemainingMs": state.remaining,
-                "readId": state.readId, "operation": state.operation, "elapsedMs": state.elapsedMs, "nodeIndex": state.index], stack: true)
-            _exit(state.inRequestDeadline ? sessionReadDeadlineExit : 70)
+            CollectorDebugTrace.record("session-watchdog", numbers: ["phase": expired.phase, "readRemainingMs": expired.remaining,
+                "readId": expired.readId, "operation": expired.operation, "elapsedMs": expired.elapsedMs, "nodeIndex": expired.index], stack: true)
+            _exit(expired.inRequestDeadline ? sessionReadDeadlineExit : 70)
         }
     }
-    watchdog.resume()
-    defer { watchdog.cancel() }
+    watchdogDeadline.attachRescheduler { targetMs in
+        armWatchdog(for: targetMs)
+    }
+    watchdogTimer.resume()
+    defer {
+        parentExitSource.cancel()
+        watchdogTimer.cancel()
+    }
+
     let stdinFlags = fcntl(STDIN_FILENO, F_GETFL)
     if stdinFlags >= 0 { _ = fcntl(STDIN_FILENO, F_SETFL, stdinFlags | O_NONBLOCK) }
     let stdoutFlags = fcntl(STDOUT_FILENO, F_GETFL)
     if stdoutFlags >= 0 { _ = fcntl(STDOUT_FILENO, F_SETFL, stdoutFlags | O_NONBLOCK) }
+
+    // Event-driven stdin wakeup on the worker's main CFRunLoop so idle waits
+    // sleep in the kernel instead of spinning at 100Hz while still waking in
+    // microseconds when a ReadTicket or retire command arrives.
+    let stdinWakeup = StdinRunLoopWakeup(fd: STDIN_FILENO)
+    defer { stdinWakeup.cancel() }
+
+    // Persistent 4 KiB ingress buffer avoids per-iteration heap allocation.
+    var readChunk = [UInt8](repeating: 0, count: 4096)
     var bytes = Data(), output = Data()
     var outputTrace = SessionOutputTrace()
     var deferredResponseTrace: [ReadHandoffRecord] = [] // At most one ready/written pair.
@@ -132,14 +256,13 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
     let launchToken = ProcessInfo.processInfo.environment["DSH_COLLECTOR_WORKER_TOKEN"] ?? ""
     while getppid() == parent, clock.monotonicMs < idleUntil {
         watchdogDeadline.beginIdle(clock.monotonicMs + 5_500)
-        var chunk = [UInt8](repeating: 0, count: 4096)
-        let count = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
+        let count = Darwin.read(STDIN_FILENO, &readChunk, readChunk.count)
         let readError = errno
         if count == 0 { return 0 }
         if count < 0 && readError != EAGAIN && readError != EWOULDBLOCK && readError != EINTR { CollectorDebugTrace.record("session-pipe-read", numbers: ["errno": Int64(readError)], stack: true); return 74 }
         if count > 0 {
             guard bytes.count + count <= 65_536 else { return 64 }
-            bytes.append(contentsOf: chunk.prefix(count))
+            bytes.append(contentsOf: readChunk.prefix(count))
         }
         if !deferredResponseTrace.isEmpty {
             // The original outer watchdog reset already ran. Only emit after an
@@ -155,7 +278,7 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
             if let command = try? JSONValue.parse(frame), let retireToken = command["retire"]?.stringValue {
                 guard command["sessionToken"] == .string(launchToken), retireToken.count == 36 else { return 64 }
                 WorkerProgress.finishRequest()
-                WorkerProgress.stage(operation: 22)
+                WorkerProgress.stage(operation: .retire)
                 retirementStarted = clock.monotonicMs
                 // Extend idle deadline so partial retire ACK writes near the 60s
                 // idle edge are never truncated before flushing to the parent.
@@ -183,7 +306,7 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
             var result = session.read(request)
             let readEnded = debugRequestId == nil ? nil : clock.monotonicMs
             watchdogDeadline.phase(2)
-            WorkerProgress.stage(operation: 17)
+            WorkerProgress.stage(operation: .postReadPoll)
             session.poll()
             let postReadPollEnded = debugRequestId == nil ? nil : clock.monotonicMs
             if session.secureInputDetected {
@@ -201,7 +324,7 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
             guard getppid() == parent else { CollectorDebugTrace.record("session-parent-lost", stack: true); return 70 }
             watchdogDeadline.phase(2)
             let encodeStarted = debugRequestId == nil ? nil : clock.monotonicMs
-            WorkerProgress.stage(operation: 18)
+            WorkerProgress.stage(operation: .responseEncode)
             guard var encoded = try? JSONEncoder().encode(result), encoded.count < 65_500 else { CollectorDebugTrace.record("session-response-encode", stack: true); return 70 }
             encoded.append(10); output = encoded
             if let debugRequestId, let readEnded, let postReadPollEnded, let encodeStarted {
@@ -216,7 +339,7 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
         }
         watchdogDeadline.phase(3)
         if !retireAfterOutput {
-            WorkerProgress.stage(operation: 19)
+            WorkerProgress.stage(operation: .idlePoll)
             let pollStarted = clock.monotonicMs
             session.poll()
             let elapsed = clock.monotonicMs - pollStarted
@@ -257,7 +380,7 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
         }
         watchdogDeadline.phase(4)
         if !output.isEmpty {
-            WorkerProgress.stage(operation: 20)
+            WorkerProgress.stage(operation: .pipeWrite)
             let attemptedAt = outputTrace.pending == nil ? nil : clock.monotonicMs
             let (written, writeError): (Int, Int32) = output.withUnsafeBytes {
                 let n = Darwin.write(STDOUT_FILENO, $0.baseAddress, $0.count)
@@ -318,17 +441,35 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
             }
             continue
         }
-        if !retireAfterOutput, !session.secureInputDetected, !initial, session.hasPendingMenuFrame {
-            // Drain any remaining queued menu frame immediately without a 10ms runloop sleep.
+        if !retireAfterOutput, !session.secureInputDetected, !initial, session.hasPendingMenuFrame || session.submitDirty {
+            // Drain any remaining queued menu or submit frame immediately without sleeping.
+            continue
+        }
+        if bytes.contains(10) {
+            // Another framed command is already buffered; service it immediately.
             continue
         }
         // Own run loop is the only home of AXObserver and opt-in input callbacks.
-        WorkerProgress.stage(operation: 21)
-        watchdogDeadline.beginIdle(clock.monotonicMs + 5_500, phase: 5)
+        // Sleep until stdin becomes readable, an AXObserver/CGEventTap fires,
+        // or the next bounded poll/dirty/idle deadline arrives.
+        let nowMono = clock.monotonicMs
+        let idleRemainingSec = max(0.005, TimeInterval(max(5, idleUntil - nowMono)) / 1_000.0)
+        var waitSeconds = min(idleRemainingSec, session.nextPollIntervalSeconds(nowUnixMs: clock.unixMs))
+        if session.dirty, nextDirty > nowMono {
+            waitSeconds = min(waitSeconds, max(0.005, TimeInterval(nextDirty - nowMono) / 1_000.0))
+        }
+        // Keep the run loop wait bounded well below the 5.5s idle watchdog ceiling.
+        waitSeconds = min(waitSeconds, 1.0)
+        WorkerProgress.stage(operation: .runLoopWait)
+        watchdogDeadline.beginIdle(nowMono + 5_500, phase: 5)
+        stdinWakeup.arm()
         let runLoopStarted = clock.monotonicMs
-        _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+        _ = CFRunLoopRunInMode(.defaultMode, waitSeconds, true)
+        stdinWakeup.disarm()
         let elapsed = clock.monotonicMs - runLoopStarted
-        if elapsed > 100 { CollectorDebugTrace.record("session-runloop-slow", numbers: ["elapsedMs": elapsed]) }
+        if elapsed > Int64(waitSeconds * 1_000) + 100 {
+            CollectorDebugTrace.record("session-runloop-slow", numbers: ["elapsedMs": elapsed])
+        }
     }
     return 0
 }

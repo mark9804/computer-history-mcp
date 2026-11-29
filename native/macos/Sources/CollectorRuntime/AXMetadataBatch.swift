@@ -31,6 +31,18 @@ enum AXMetadataBatch {
         attributeNames.map { $0 as CFString }
     }
 
+    /// Lightweight 6-attribute metadata batch for menu traversal (no URL/geometry/identifier).
+    static let lightAttributeCount = 6
+    static let lightAttributeNames: [String] = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        NSAccessibility.Attribute.containsProtectedContent.rawValue,
+        kAXEnabledAttribute,
+        kAXTitleAttribute,
+        kAXDescriptionAttribute,
+    ]
+    nonisolated(unsafe) static let lightAttributesArray: CFArray = lightAttributeNames as CFArray
+
     enum BatchStatus: Equatable {
         /// The request and array shape succeeded, not necessarily any attribute.
         case success, notPermitted, malformed
@@ -127,6 +139,15 @@ enum AXMetadataBatch {
             if case .value(let value) = enabledStatus { return value }
             return nil
         }
+        /// Menu-safe enabled interpretation: malformed/failed enabled values fail closed to `false`,
+        /// while absent/unsupported stay `nil`.
+        var menuEnabled: Bool? {
+            switch enabledStatus {
+            case .value(let value): return value
+            case .noValue, .attributeUnsupported: return nil
+            case .null, .malformed, .apiFailure, .notRead: return false
+            }
+        }
         var subroleRead: TextSecurityGate.SubroleRead {
             switch subroleStatus {
             case .value(let value): return .value(value)
@@ -191,7 +212,7 @@ enum AXMetadataBatch {
             return Snapshot(status: .notPermitted, roleStatus: .notRead, subroleStatus: .notRead, protectedStatus: .notRead)
         }
         var values: CFArray?
-        let status = WorkerProgress.withCall(api: 6, attribute: 20) {
+        let status = WorkerProgress.withCall(api: .copyMultipleAttributeValues, attribute: .metadataBatch) {
             copy(element, attributesArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
         }
         guard status == .success else {
@@ -217,29 +238,62 @@ enum AXMetadataBatch {
         }
         return Snapshot(
             status: .success,
-            roleStatus: decode(values, index: 0, typed: string),
-            subroleStatus: decode(values, index: 1, typed: string),
-            protectedStatus: decode(values, index: 2, typed: boolean),
-            enabledStatus: decode(values, index: 3, typed: boolean),
-            titleStatus: decode(values, index: 4, typed: string),
-            descriptionStatus: decode(values, index: 5, typed: string),
-            urlStatus: decode(values, index: 6, typed: urlString),
-            positionStatus: decode(values, index: 7, typed: cgPoint),
-            sizeStatus: decode(values, index: 8, typed: cgSize),
-            identifierStatus: decode(values, index: 9, typed: string)
+            roleStatus: decode(values, index: 0, typed: AXValueCodec.string),
+            subroleStatus: decode(values, index: 1, typed: AXValueCodec.string),
+            protectedStatus: decode(values, index: 2, typed: AXValueCodec.bool),
+            enabledStatus: decode(values, index: 3, typed: AXValueCodec.bool),
+            titleStatus: decode(values, index: 4, typed: AXValueCodec.string),
+            descriptionStatus: decode(values, index: 5, typed: AXValueCodec.string),
+            urlStatus: decode(values, index: 6, typed: AXValueCodec.urlString),
+            positionStatus: decode(values, index: 7, typed: AXValueCodec.cgPoint),
+            sizeStatus: decode(values, index: 8, typed: AXValueCodec.cgSize),
+            identifierStatus: decode(values, index: 9, typed: AXValueCodec.string)
+        )
+    }
+
+    /// Reads the lightweight 6-attribute menu metadata batch using the same
+    /// type-checked decoder and sensitivity suppression rules as `read`.
+    static func readLight(element: AXUIElement, permit: () -> Bool,
+                          copy: Copy = { AXUIElementCopyMultipleAttributeValues($0, $1, $2, $3) }) -> Snapshot {
+        guard permit() else {
+            return Snapshot(status: .notPermitted, roleStatus: .notRead, subroleStatus: .notRead, protectedStatus: .notRead)
+        }
+        var values: CFArray?
+        let status = WorkerProgress.withCall(api: .copyMultipleAttributeValues, attribute: .menuMetadataBatch) {
+            copy(element, lightAttributesArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+        }
+        guard status == .success else {
+            return Snapshot(status: .apiFailure(status), roleStatus: .notRead, subroleStatus: .notRead, protectedStatus: .notRead)
+        }
+        guard let values, CFArrayGetCount(values) == lightAttributeCount else {
+            return Snapshot(
+                status: .malformed,
+                roleStatus: .malformed,
+                subroleStatus: .malformed,
+                protectedStatus: .malformed,
+                enabledStatus: .malformed,
+                titleStatus: .malformed,
+                descriptionStatus: .malformed
+            )
+        }
+        return Snapshot(
+            status: .success,
+            roleStatus: decode(values, index: 0, typed: AXValueCodec.string),
+            subroleStatus: decode(values, index: 1, typed: AXValueCodec.string),
+            protectedStatus: decode(values, index: 2, typed: AXValueCodec.bool),
+            enabledStatus: decode(values, index: 3, typed: AXValueCodec.bool),
+            titleStatus: decode(values, index: 4, typed: AXValueCodec.string),
+            descriptionStatus: decode(values, index: 5, typed: AXValueCodec.string)
         )
     }
 
     private static func decode<Value: Equatable>(_ values: CFArray, index: Int,
                                                  typed: (CFTypeRef) -> Value?) -> AttributeRead<Value> {
-        guard let pointer = CFArrayGetValueAtIndex(values, index) else { return .malformed }
-        let value = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
-        if CFGetTypeID(value) == CFNullGetTypeID() { return .null }
-        if CFGetTypeID(value) == AXValueGetTypeID() {
-            let wrapped = value as! AXValue
+        guard let value = AXValueCodec.arrayElement(values, at: index) else { return .malformed }
+        if AXValueCodec.isNull(value) { return .null }
+        if let wrapped = AXValueCodec.axValue(value) {
             if AXValueGetType(wrapped) == .axError {
-                var error = AXError.failure
-                guard AXValueGetValue(wrapped, .axError, &error) else { return .malformed }
+                guard let error = AXValueCodec.axError(value) else { return .malformed }
                 switch error {
                 case .noValue: return .noValue
                 case .attributeUnsupported: return .attributeUnsupported
@@ -250,41 +304,5 @@ enum AXMetadataBatch {
             return typed(value).map(AttributeRead.value) ?? .malformed
         }
         return typed(value).map(AttributeRead.value) ?? .malformed
-    }
-
-    private static func string(_ value: CFTypeRef) -> String? {
-        guard CFGetTypeID(value) == CFStringGetTypeID() else { return nil }
-        return value as? String
-    }
-    private static func boolean(_ value: CFTypeRef) -> Bool? {
-        guard CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
-        return CFBooleanGetValue((value as! CFBoolean))
-    }
-    private static func urlString(_ value: CFTypeRef) -> String? {
-        if CFGetTypeID(value) == CFURLGetTypeID() {
-            return (value as? URL)?.absoluteString
-        }
-        if CFGetTypeID(value) == CFStringGetTypeID() {
-            return value as? String
-        }
-        return nil
-    }
-    private static func cgPoint(_ value: CFTypeRef) -> CGPoint? {
-        guard CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
-        let wrapped = value as! AXValue
-        guard AXValueGetType(wrapped) == .cgPoint else { return nil }
-        var point = CGPoint.zero
-        guard AXValueGetValue(wrapped, .cgPoint, &point),
-              point.x.isFinite, point.y.isFinite else { return nil }
-        return point
-    }
-    private static func cgSize(_ value: CFTypeRef) -> CGSize? {
-        guard CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
-        let wrapped = value as! AXValue
-        guard AXValueGetType(wrapped) == .cgSize else { return nil }
-        var size = CGSize.zero
-        guard AXValueGetValue(wrapped, .cgSize, &size),
-              size.width.isFinite, size.height.isFinite else { return nil }
-        return size
     }
 }

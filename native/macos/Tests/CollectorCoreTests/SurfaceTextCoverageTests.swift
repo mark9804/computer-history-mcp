@@ -1,5 +1,5 @@
 import XCTest
-import CollectorCore
+@testable import CollectorCore
 
 /// Synthetic provider graphs exercise the production planner and closed-plan
 /// factory together. No AX calls, application fixtures or duplicate scheduler.

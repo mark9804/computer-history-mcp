@@ -1,0 +1,254 @@
+import Foundation
+import AppKit
+import CoreGraphics
+import Carbon
+import CollectorCore
+
+/// Pure sampling-window filter that skips redundant OS queries for rapid
+/// same-PID drag/scroll callbacks without ever admitting unverified events.
+struct InputActivityCoarseThrottle {
+    let windowNanoseconds: UInt64
+    private var lastPid: Int64 = 0
+    private var lastAdmittedNanoseconds: UInt64 = 0
+
+    init(windowNanoseconds: UInt64 = 40_000_000) {
+        self.windowNanoseconds = windowNanoseconds
+    }
+
+    /// Returns `true` only when a continuous drag/scroll event for the same PID
+    /// falls inside the active throttle window and should be dropped prior to
+    /// running heavy desktop/foreground OS probes.
+    func shouldDrop(category: InputActivityCategory, targetPid: Int64, nowNanoseconds: UInt64) -> Bool {
+        guard category == .dragSample || category == .scrollSample else { return false }
+        guard targetPid > 1, targetPid == lastPid, lastAdmittedNanoseconds > 0,
+              nowNanoseconds >= lastAdmittedNanoseconds else { return false }
+        return nowNanoseconds - lastAdmittedNanoseconds < windowNanoseconds
+    }
+
+    mutating func recordAdmitted(category: InputActivityCategory, targetPid: Int64, nowNanoseconds: UInt64) {
+        guard category == .dragSample || category == .scrollSample else { return }
+        lastPid = targetPid
+        lastAdmittedNanoseconds = nowNanoseconds
+    }
+
+    mutating func reset() {
+        lastPid = 0
+        lastAdmittedNanoseconds = 0
+    }
+}
+
+/// Sliding-window budget bounding automatic `.tapDisabledByTimeout` re-enables
+/// for the coarse `InputActivityMonitor`. User-input disables never use this.
+struct TapTimeoutRecoveryBudget {
+    let maxRecoveries: Int
+    let windowNanoseconds: UInt64
+    private var attempts: [UInt64] = []
+
+    init(maxRecoveries: Int = 3, windowNanoseconds: UInt64 = 60_000_000_000) {
+        self.maxRecoveries = maxRecoveries
+        self.windowNanoseconds = windowNanoseconds
+    }
+
+    mutating func allowRecovery(nowNanoseconds: UInt64) -> Bool {
+        attempts.removeAll { nowNanoseconds < $0 || nowNanoseconds - $0 >= windowNanoseconds }
+        guard attempts.count < maxRecoveries else { return false }
+        attempts.append(nowNanoseconds)
+        return true
+    }
+
+    mutating func reset() {
+        attempts.removeAll()
+    }
+}
+
+/// Opt-in passive listener. Constructing this object performs no OS inspection.
+/// CGEvent objects never escape the synchronous callback and are never serialized.
+final class InputActivityMonitor {
+    private let policy: CapturePolicy
+    private let desktopUnlocked: () -> Bool
+    private let clock = SystemCollectorClock()
+    private var tap: PassiveEventTap?
+    private var active = false
+    private var acceptAfterNanoseconds: UInt64 = 0
+    private var coarseThrottle = InputActivityCoarseThrottle()
+    private var timeoutRecoveryBudget = TapTimeoutRecoveryBudget()
+    private(set) var reason = "input-monitoring-unavailable"
+    var sample: (InputActivitySample) -> Void = { _ in }
+    var invalidated: () -> Void = {}
+    var disabled: (String) -> Void = { _ in }
+    var secureInput: () -> Void = {}
+
+    var isHealthy: Bool {
+        guard active, let tap else { return false }
+        return tap.isValidAndEnabled
+    }
+
+    private func secureInputActive() -> Bool {
+        guard IsSecureEventInputEnabled() else { return false }
+        invalidateEpoch(); invalidated(); secureInput(); return true
+    }
+
+    init(policy: CapturePolicy, desktopUnlocked: @escaping () -> Bool) {
+        self.policy = policy; self.desktopUnlocked = desktopUnlocked
+    }
+
+    deinit { end() }
+
+    func begin() -> Bool {
+        end()
+        guard policy.enabled, policy.inputActivity == true else { return false }
+        guard CGPreflightListenEventAccess() else {
+            CollectorDebugTrace.record("input-activity-permission", stack: true)
+            reason = "input-monitoring-required"
+            return false
+        }
+        guard !IsSecureEventInputEnabled() else { reason = "secure-input-active"; return false }
+        guard desktopUnlocked() else { return false }
+        let types: [CGEventType] = [
+            .leftMouseUp, .rightMouseUp, .otherMouseUp,
+            .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel, .keyDown,
+        ]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        invalidateEpoch()
+        timeoutRecoveryBudget.reset()
+        active = true
+        switch PassiveEventTap.create(eventsOfInterest: mask, runLoop: CFRunLoopGetMain(), handler: { [weak self] type, event in
+            self?.receive(type, event)
+        }) {
+        case .success(let created):
+            tap = created
+            return true
+        case .failure(let error):
+            active = false
+            switch error {
+            case .tapCreateFailed:
+                CollectorDebugTrace.record("input-activity-tap-create", stack: true)
+            case .runLoopSourceCreateFailed:
+                CollectorDebugTrace.record("input-activity-source-create", stack: true)
+            case .tapNotEnabled:
+                break
+            }
+            return false
+        }
+    }
+
+    func end() {
+        active = false
+        tap?.invalidate()
+        tap = nil
+        coarseThrottle.reset()
+        timeoutRecoveryBudget.reset()
+    }
+
+    /// Native-only fence: a recent queued event cannot be relabeled into a newer epoch.
+    /// This never calls invalidated(), so the engine's clear callback cannot recurse.
+    func invalidateEpoch() {
+        acceptAfterNanoseconds = DispatchTime.now().uptimeNanoseconds
+        coarseThrottle.reset()
+    }
+
+    private func fail(_ reason: String) {
+        CollectorDebugTrace.record("input-activity-failed", flags: ["required": reason == "input-monitoring-required", "disabled": reason == "input-monitoring-disabled"], stack: true)
+        self.reason = reason
+        end(); invalidated(); disabled(reason)
+    }
+
+    /// Called by the control tick even if no input reaches the callback.
+    func poll() {
+        guard active, let tap else { return }
+        if !tap.isValidAndEnabled { fail("input-monitoring-disabled"); return }
+        if !CGPreflightListenEventAccess() { fail("input-monitoring-required"); return }
+        _ = secureInputActive()
+    }
+
+    private func foreground() -> ApplicationIdentity? {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              let identity = AppIdentityGate.identity(app),
+              ApplicationPolicy.allows(identity.applicationId, policy: policy),
+              AppIdentityGate.permittedApplication(app, policy: policy) else { return nil }
+        return identity
+    }
+
+    /// Not a field-safety assertion: only global Secure Input + desktop + exact app metadata.
+    /// Used at bucket flush time by `CollectorEngine.flushInputActivity()`.
+    func validate(application: ApplicationIdentity) -> Bool {
+        guard active, let tap, tap.isValidAndEnabled else { return false }
+        guard CGPreflightListenEventAccess() else { fail("input-monitoring-required"); return false }
+        guard !secureInputActive(), desktopUnlocked(),
+              foreground() == application, !secureInputActive(), active else { invalidated(); return false }
+        return true
+    }
+
+    private func classifyEvent(_ type: CGEventType, _ event: CGEvent) -> InputActivityCategory? {
+        switch type {
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            return .pointerRelease
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            return .dragSample
+        case .scrollWheel:
+            return .scrollSample
+        case .keyDown:
+            // No keycode, Unicode, keyboard layout, location, deltas or event descriptions.
+            let flags = event.flags
+            guard flags.contains(.maskCommand) || flags.contains(.maskControl),
+                  event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return nil }
+            return .shortcutPress
+        default:
+            return nil
+        }
+    }
+
+    private func receive(_ type: CGEventType, _ event: CGEvent) {
+        if type == .tapDisabledByUserInput {
+            fail("input-monitoring-disabled"); return
+        }
+        if type == .tapDisabledByTimeout {
+            guard active else { return }
+            let nowNanos = DispatchTime.now().uptimeNanoseconds
+            invalidateEpoch()
+            invalidated()
+            guard CGPreflightListenEventAccess() else { fail("input-monitoring-required"); return }
+            guard !secureInputActive() else { return }
+            guard timeoutRecoveryBudget.allowRecovery(nowNanoseconds: nowNanos),
+                  desktopUnlocked(),
+                  active,
+                  let tap,
+                  tap.reenable() else {
+                fail("input-monitoring-disabled")
+                return
+            }
+            CollectorDebugTrace.record("input-activity-tap-reenabled")
+            return
+        }
+        guard active else { return }
+        guard let category = classifyEvent(type, event) else { return }
+        // Timestamp is inspected only to reject delayed/future callbacks. It is not retained.
+        let nowNanos = DispatchTime.now().uptimeNanoseconds
+        let timestamp = event.timestamp
+        guard InputActivityFreshness.accepts(timestampNanoseconds: timestamp, nowNanoseconds: nowNanos, afterNanoseconds: acceptAfterNanoseconds) else {
+            invalidated(); return
+        }
+        guard !secureInputActive() else { return }
+        let targetPid = event.getIntegerValueField(.eventTargetUnixProcessID)
+        guard targetPid > 1, targetPid <= Int64(Int32.max) else { invalidated(); return }
+        // Pre-probe drop for rapid same-PID scroll/drag events avoids saturating
+        // SkyLight/IOKit inside a 120-240Hz trackpad gesture without admitting
+        // any event past a privacy gate.
+        if coarseThrottle.shouldDrop(category: category, targetPid: targetPid, nowNanoseconds: nowNanos) {
+            return
+        }
+        guard CGPreflightListenEventAccess() else { fail("input-monitoring-required"); return }
+        guard desktopUnlocked(), active, let identity = foreground(),
+              Int64(identity.processId) == targetPid else { invalidated(); return }
+        // Post-gate check without duplicating the synchronous desktop/foreground IPCs.
+        guard !secureInputActive(), active, tap?.isValidAndEnabled == true else { invalidated(); return }
+        // Desktop and bundle metadata checks are synchronous, but not bounded OS calls.
+        // Recheck age after them so a stalled callback never turns an old event into new activity.
+        let postNanos = DispatchTime.now().uptimeNanoseconds
+        guard InputActivityFreshness.accepts(timestampNanoseconds: timestamp, nowNanoseconds: postNanos, afterNanoseconds: acceptAfterNanoseconds) else {
+            invalidated(); return
+        }
+        coarseThrottle.recordAdmitted(category: category, targetPid: targetPid, nowNanoseconds: postNanos)
+        sample(InputActivitySample(application: identity, category: category, callbackTimeMs: clock.unixMs))
+    }
+}

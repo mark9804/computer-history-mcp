@@ -44,8 +44,10 @@ final class WorkerProgressPage: @unchecked Sendable {
               requestId > 0, requestId <= 9_007_199_254_740_991,
               value.request_id == requestId, value.deadline_ms == deadlineMs,
               (0...9_007_199_254_740_991).contains(value.read_id),
-              (0...22).contains(value.operation), (0...23).contains(value.api),
-              (0...26).contains(value.attribute), (1...2).contains(value.phase),
+              WorkerOperation(rawValue: value.operation) != nil,
+              NativeAPI(rawValue: value.api) != nil,
+              NativeAttribute(rawValue: value.attribute) != nil,
+              (1...2).contains(value.phase),
               (-25214...0).contains(value.status), (-1...Int64(Int32.max)).contains(value.index),
               value.started_ms >= 0, value.updated_ms >= value.started_ms,
               nowMs >= value.updated_ms, deadlineMs > 0, childPid > 0 else { return nil }
@@ -131,7 +133,7 @@ enum WorkerProgress {
             box.state = collector_progress_snapshot()
             box.state.request_id = requestId ?? 0
             box.state.deadline_ms = deadlineMs
-            box.state.operation = 16
+            box.state.operation = WorkerOperation.requestBegin.rawValue
             box.state.phase = 1
             box.state.status = -1
             box.state.index = -1
@@ -160,16 +162,16 @@ enum WorkerProgress {
         }
     }
 
-    static func stage(readId: Int64? = nil, operation: Int64, index: Int64 = -1) {
+    static func stage(readId: Int64? = nil, operation: WorkerOperation, index: Int64 = -1) {
         let savedErrno = errno; defer { errno = savedErrno }
         storage.withLock { box in
             guard let page = box.page, CollectorDebugTrace.enabled || box.state.request_id > 0 else { return }
             box.stageGeneration &+= 1
             if let readId { box.state.read_id = readId }
-            box.state.operation = operation
+            box.state.operation = operation.rawValue
             box.state.index = index
-            box.state.api = 0
-            box.state.attribute = 0
+            box.state.api = NativeAPI.none.rawValue
+            box.state.attribute = NativeAttribute.none.rawValue
             box.state.phase = 1
             box.state.status = -1
             box.state.started_ms = now()
@@ -178,13 +180,13 @@ enum WorkerProgress {
         }
     }
 
-    static func withCall(api: Int64, attribute: Int64 = 0, _ body: () -> AXError) -> AXError {
-        invoke(api: api, attribute: attribute, body, status: { Int64($0.rawValue) })
+    static func withCall(api: NativeAPI, attribute: NativeAttribute = .none, _ body: () -> AXError) -> AXError {
+        invoke(api: api.rawValue, attribute: attribute.rawValue, body, status: { Int64($0.rawValue) })
     }
 
-    static func withValue<T>(api: Int64, attribute: Int64 = 0, _ body: () -> T) -> T {
+    static func withValue<T>(api: NativeAPI, attribute: NativeAttribute = .none, _ body: () -> T) -> T {
         // phase2/status0 means only "returned" for non-AX APIs, not success.
-        invoke(api: api, attribute: attribute, body, status: { _ in 0 })
+        invoke(api: api.rawValue, attribute: attribute.rawValue, body, status: { _ in 0 })
     }
 
     private static func invoke<T>(api: Int64, attribute: Int64, _ body: () -> T, status: (T) -> Int64) -> T {
