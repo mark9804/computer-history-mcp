@@ -63,6 +63,7 @@ struct CLIOptions {
     let fixture: Bool
     let worker: Bool
     var sessionWorker: Bool = false
+    var parentPid: pid_t? = nil
     let owner: String
     let instance: String
     let device: String
@@ -84,7 +85,7 @@ struct CLIOptions {
                   let token = values["--worker-token"], token.count == 36,
                   isatty(STDIN_FILENO) == 0, isatty(STDOUT_FILENO) == 0,
                   ProcessInfo.processInfo.environment["DSH_COLLECTOR_WORKER_TOKEN"] == token else { return nil }
-            return CLIOptions(fixture: values["--synthetic"] == "yes", worker: true, sessionWorker: values["--session-worker"] == "yes", owner: "", instance: "", device: "", scenario: values["--fixture-scenario"] ?? "allowed", fixtureLock: nil)
+            return CLIOptions(fixture: values["--synthetic"] == "yes", worker: true, sessionWorker: values["--session-worker"] == "yes", parentPid: parent, owner: "", instance: "", device: "", scenario: values["--fixture-scenario"] ?? "allowed", fixtureLock: nil)
         }
         guard let owner = values["--owner-id"], let instance = values["--instance-id"], let device = values["--device-id"],
               validId(owner), validId(instance), validId(device),

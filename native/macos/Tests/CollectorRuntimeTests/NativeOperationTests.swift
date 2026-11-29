@@ -15,10 +15,10 @@ final class NativeOperationTests: XCTestCase {
     func testAXAndValueDiagnosticsPreserveOriginalSingleCallResults() {
         var calls = 0
         for result: AXError in [.success, .cannotComplete, .attributeUnsupported] {
-            XCTAssertEqual(WorkerProgress.withCall(api: 3, attribute: 1, { calls += 1; return result }), result)
+            XCTAssertEqual(WorkerProgress.withCall(api: .copyAttributeValue, attribute: .manualAccessibility, { calls += 1; return result }), result)
         }
         XCTAssertEqual(calls, 3)
-        let value = WorkerProgress.withValue(api: 15, { calls += 1; return false })
+        let value = WorkerProgress.withValue(api: .desktopAssessment, { calls += 1; return false })
         XCTAssertFalse(value); XCTAssertEqual(calls, 4)
     }
 }

@@ -149,7 +149,7 @@ enum BrowserChromeInspector {
                 case .noValue, .attributeUnsupported:
                     return .none
                 case .success:
-                    guard let children = values as? [AXUIElement] else { return .error }
+                    guard let children = AXValueCodec.elements(values, maxCount: limit + 1) else { return .error }
                     if children.count > limit {
                         return .children([], truncated: true)
                     }

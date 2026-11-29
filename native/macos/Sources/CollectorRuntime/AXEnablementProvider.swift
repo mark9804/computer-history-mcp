@@ -41,11 +41,14 @@ final class NativeAXEnablementProvider: AXEnablementProvider {
         guard !unavailable, now >= 0, now < preparationDeadlineMs else { unavailable = true; return false }
         return true
     }
+    private func attributeCode(_ attribute: AXEnablementResult.Attribute) -> NativeAttribute {
+        attribute == .manual ? .manualAccessibility : .enhancedUserInterface
+    }
     private func perform(_ operation: () -> AXError) -> Bool {
         guard isAvailable,
               let timeout = AXPhaseBudget.messagingTimeout(configuredSeconds: configuredSeconds,
                   nowMs: nowMs(), deadlineMs: preparationDeadlineMs),
-              WorkerProgress.withCall(api: 1, { api.setTimeout(application, timeout) }) == .success, isAvailable else {
+              WorkerProgress.withCall(api: .setMessagingTimeout, { api.setTimeout(application, timeout) }) == .success, isAvailable else {
             unavailable = true; return false
         }
         let status = operation()
@@ -61,7 +64,7 @@ final class NativeAXEnablementProvider: AXEnablementProvider {
         guard isAvailable else { return false }
         if names == nil {
             var raw: CFArray?
-            guard perform({ WorkerProgress.withCall(api: 2, { api.names(application, &raw) }) }), let read = raw as? [String] else {
+            guard perform({ WorkerProgress.withCall(api: .copyAttributeNames, { api.names(application, &raw) }) }), let read = raw as? [String] else {
                 unavailable = true; return false
             }
             names = read
@@ -70,22 +73,22 @@ final class NativeAXEnablementProvider: AXEnablementProvider {
     }
     func current(_ attribute: AXEnablementResult.Attribute) -> Bool? {
         var value: CFTypeRef?
-        guard perform({ WorkerProgress.withCall(api: 3, attribute: attribute == .manual ? 1 : 2, { api.current(application, name(attribute), &value) }) }),
-              let value, CFGetTypeID(value) == CFBooleanGetTypeID() else {
+        guard perform({ WorkerProgress.withCall(api: .copyAttributeValue, attribute: attributeCode(attribute), { api.current(application, name(attribute), &value) }) }),
+              let enabled = AXValueCodec.bool(value) else {
             unavailable = true; return nil
         }
-        return CFBooleanGetValue((value as! CFBoolean))
+        return enabled
     }
     func settable(_ attribute: AXEnablementResult.Attribute) -> Bool? {
         var value = DarwinBoolean(false)
-        guard perform({ WorkerProgress.withCall(api: 4, attribute: attribute == .manual ? 1 : 2, { api.settable(application, name(attribute), &value) }) }) else { return nil }
+        guard perform({ WorkerProgress.withCall(api: .isAttributeSettable, attribute: attributeCode(attribute), { api.settable(application, name(attribute), &value) }) }) else { return nil }
         return value.boolValue
     }
     func enable(_ attribute: AXEnablementResult.Attribute) -> Bool {
         guard !writeAttempted else { unavailable = true; return false }
         return perform {
             writeAttempted = true
-            let status = WorkerProgress.withCall(api: 5, attribute: attribute == .manual ? 1 : 2) {
+            let status = WorkerProgress.withCall(api: .setAttributeValue, attribute: attributeCode(attribute)) {
                 api.enable(application, name(attribute), kCFBooleanTrue)
             }
             writeReportedSuccess = status == .success

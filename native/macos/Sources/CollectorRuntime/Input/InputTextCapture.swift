@@ -63,10 +63,7 @@ final class InputTextCapture {
     private let policy: CapturePolicy
     private let safetyProvider: SafetyProvider
     private let clock = SystemCollectorClock()
-    private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
-    private var runLoop: CFRunLoop?
-    private var timer: Timer?
+    private var tap: PassiveEventTap?
     private var active = false
     private var acceptAfterNanoseconds: UInt64 = 0
     private var accumulator: InputTextAccumulator
@@ -82,15 +79,16 @@ final class InputTextCapture {
     private(set) var reason = "input-monitoring-unavailable"
     var isListening: Bool { active }
     var isHealthy: Bool {
-        guard active, reason == "input-text-listening-partial", let tap, CFMachPortIsValid(tap),
-              CGEvent.tapIsEnabled(tap: tap), CGPreflightListenEventAccess() else { return false }
-        return CGEvent.tapIsEnabled(tap: tap)
+        guard active, reason == "input-text-listening-partial", let tap,
+              tap.isValidAndEnabled, CGPreflightListenEventAccess() else { return false }
+        return tap.isValidAndEnabled
     }
     var gap: (InputTextGapReason) -> Void = { _ in }
     var disabled: (String) -> Void = { _ in }
     var secureInput: () -> Void = {}
     var submitTrigger: () -> Void = {}
     private var secureInputBlocked = false
+
     /// One-way for this worker. Only its healthy retirement and a fresh worker
     /// may reopen input; a brief secure interval cannot revive old callbacks.
     func suppressSecureInput() {
@@ -104,44 +102,60 @@ final class InputTextCapture {
     }
     deinit { end() }
 
+    /// Computes how long the worker run loop may sleep before the next buffered
+    /// input flush or tap-health check is due (replacing the legacy 50ms Timer).
+    func nextPollIntervalSeconds(nowUnixMs: Int64) -> TimeInterval {
+        guard active else { return 1.0 }
+        if let pending = accumulator.pending {
+            let debounceDue = pending.intervalEndMs + InputTextLimits.debounceMs
+            let maxWaitDue = pending.intervalStartMs + InputTextLimits.maxWaitMs
+            let dueMs = min(debounceDue, maxWaitDue)
+            let remainingMs = max(10, min(250, dueMs - nowUnixMs))
+            return TimeInterval(remainingMs) / 1_000.0
+        }
+        return 0.25
+    }
+
     func begin() -> Bool {
         end()
         guard policy.enabled, policy.inputText == true else { reason = "policy-disabled"; return false }
         guard CGPreflightListenEventAccess() else { CollectorDebugTrace.record("input-text-permission", stack: true); reason = "input-monitoring-required"; return false }
         guard !IsSecureEventInputEnabled() else { CollectorDebugTrace.record("input-text-secure"); reason = "secure-input-active"; suppressSecureInput(); return false }
         let mask = CGEventMask(1) << CGEventType.keyDown.rawValue
-        guard let created = CGEvent.tapCreate(tap: .cgAnnotatedSessionEventTap, place: .tailAppendEventTap,
-            options: .listenOnly, eventsOfInterest: mask, callback: { _, type, event, context in
-                if let context { Unmanaged<InputTextCapture>.fromOpaque(context).takeUnretainedValue().receive(type, event) }
-                // No mutation, suppression, injection, redirection or event copying.
-                return Unmanaged.passUnretained(event)
-            }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { CollectorDebugTrace.record("input-text-tap-create", stack: true); reason = "input-monitoring-unavailable"; return false }
-        guard let createdSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, created, 0) else {
-            CollectorDebugTrace.record("input-text-source-create", stack: true)
-            CFMachPortInvalidate(created); reason = "input-monitoring-unavailable"; return false
-        }
-        let current = CFRunLoopGetCurrent()
-        tap = created; source = createdSource; runLoop = current; active = true
         invalidate()
-        CFRunLoopAddSource(current, createdSource, .commonModes)
-        guard CGEvent.tapIsEnabled(tap: created) else { fail("input-monitoring-disabled"); return false }
-        nonisolated(unsafe) weak var weakSelf = self
-        let createdTimer = Timer(timeInterval: 0.05, repeats: true) { _ in weakSelf?.poll() }
-        timer = createdTimer; RunLoop.current.add(createdTimer, forMode: .common)
-        reason = "input-text-listening-partial"
-        return true
+        active = true
+        switch PassiveEventTap.create(eventsOfInterest: mask, runLoop: CFRunLoopGetCurrent(), handler: { [weak self] type, event in
+            self?.receive(type, event)
+        }) {
+        case .success(let created):
+            tap = created
+            reason = "input-text-listening-partial"
+            return true
+        case .failure(let error):
+            active = false
+            switch error {
+            case .tapCreateFailed:
+                CollectorDebugTrace.record("input-text-tap-create", stack: true)
+                reason = "input-monitoring-unavailable"
+            case .runLoopSourceCreateFailed:
+                CollectorDebugTrace.record("input-text-source-create", stack: true)
+                reason = "input-monitoring-unavailable"
+            case .tapNotEnabled:
+                fail("input-monitoring-disabled")
+            }
+            return false
+        }
     }
+
     /// Explicit lifecycle boundaries discard all content, including completed but
     /// not yet drained segments. They NEVER flush a previous focus or app.
     func end() {
         active = false
-        timer?.invalidate(); timer = nil
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
-        if let source, let runLoop { CFRunLoopRemoveSource(runLoop, source, .commonModes); CFRunLoopSourceInvalidate(source) }
-        if let tap { CFMachPortInvalidate(tap) }
-        tap = nil; source = nil; runLoop = nil
+        tap?.invalidate()
+        tap = nil
         invalidate()
     }
+
     /// Called synchronously on this worker's run loop for an intentional
     /// retirement ACK. This is listener health, NOT authorization to read content.
     /// Secure Input can invalidate content while an otherwise healthy tap retires.
@@ -153,15 +167,18 @@ final class InputTextCapture {
         end() // Clear, disable and remove sources before any retirement ACK.
         return healthy
     }
+
     func invalidate() {
         acceptAfterNanoseconds = DispatchTime.now().uptimeNanoseconds
         accumulator.clear(); completed.removeAll(keepingCapacity: false)
     }
+
     private func fail(_ reason: String) {
         CollectorDebugTrace.record("input-text-failed", flags: ["required": reason == "input-monitoring-required", "disabled": reason == "input-monitoring-disabled", "secureInputActive": reason == "secure-input-active"], stack: true)
         self.reason = reason; end(); gap(.readError); disabled(reason)
         // Only a new explicit worker/start lifecycle can install another tap.
     }
+
     private func discard(_ reason: InputTextGapReason) { invalidate(); gap(reason) }
 
     /// Independent event source is not an independent content-safety permission.
@@ -175,14 +192,16 @@ final class InputTextCapture {
               let identity = AppIdentityGate.identity(app) else { return .failure(.stale) }
         return .success(identity)
     }
+
     private func activeChecks(_ stage: InputDebugTrace.Stage, event: InputTextEventMetadata? = nil, targetPid: Int32? = nil) -> InputDebugTrace.Reason? {
         guard active else { trace(stage, .inactive, event: event, targetPid: targetPid); return .inactive }
-        guard let tap, CGEvent.tapIsEnabled(tap: tap) else { trace(stage, .tapDisabled, event: event, targetPid: targetPid); return .tapDisabled }
+        guard let tap, tap.isValidAndEnabled else { trace(stage, .tapDisabled, event: event, targetPid: targetPid); return .tapDisabled }
         guard CGPreflightListenEventAccess() else { trace(stage, .permissionUnavailable, event: event, targetPid: targetPid); fail("input-monitoring-required"); return .permissionUnavailable }
         guard !IsSecureEventInputEnabled() else { trace(stage, .secureInputActive, event: event, targetPid: targetPid); suppressSecureInput(); return .secureInputActive }
         guard !secureInputBlocked else { invalidate(); return .secureInputActive }
         return nil
     }
+
     private func approve(_ request: InputTextSafetyRequest, stage: InputDebugTrace.Stage) -> Result<InputTextApprovedContext, InputTextGapReason> {
         let expectedPid: Int32
         switch request {
@@ -212,6 +231,7 @@ final class InputTextCapture {
         }
         return .success(result)
     }
+
     private func flushApproval(_ context: InputTextContext, stage: InputDebugTrace.Stage) -> Result<InputTextContext, InputTextGapReason> {
         InputTextReadGate.revalidateBufferedContext(context, policy: policy,
             nowNanoseconds: { DispatchTime.now().uptimeNanoseconds }, typedSafetyProvider: { self.approve($0, stage: .flush) },
@@ -221,11 +241,13 @@ final class InputTextCapture {
                 }
             })
     }
+
     private func enqueue(_ record: InputTextEmission) {
         guard record.isValid else { trace(.flush, .recordInvalid, targetPid: record.context.target.application.processId); discard(.readError); return }
         guard completed.count < InputTextLimits.maxPending else { trace(.flush, .pendingFull, targetPid: record.context.target.application.processId); discard(.backpressure); return }
         completed.append(record)
     }
+
     func poll() {
         guard active else { return }
         if let rejection = activeChecks(.poll) {
@@ -236,9 +258,8 @@ final class InputTextCapture {
         let now = clock.unixMs
         guard now >= pending.intervalEndMs else { trace(.poll, .pendingTimeInvalid, targetPid: pending.context.target.application.processId); discard(.stale); return }
         guard now - pending.intervalStartMs <= 5_000 else { trace(.poll, .pendingExpired, targetPid: pending.context.target.application.processId); discard(.stale); return }
-        // No Unicode read occurs here. Avoid AX IPC on every 10ms worker tick:
-        // events, due flushes and IPC drains get fresh gates; lifecycle/observer
-        // boundaries still clear immediately. Never use an old safety permit.
+        // No Unicode read occurs here. Events, due flushes and IPC drains get
+        // fresh gates; lifecycle/observer boundaries still clear immediately.
         guard accumulator.isDue(nowMs: now) else { return }
         switch flushApproval(pending.context, stage: .poll) {
         case .failure(let reason): discard(reason)
@@ -246,6 +267,7 @@ final class InputTextCapture {
             if let record = accumulator.takeDue(nowMs: clock.unixMs, approvedContext: approved) { enqueue(record) }
         }
     }
+
     /// Final gate before worker IPC. Acts as a causal read barrier so buffered
     /// keystrokes in the verified context are sealed ahead of the snapshot.
     func drainPending() -> [InputTextEmission] {
@@ -272,6 +294,7 @@ final class InputTextCapture {
             return []
         }
     }
+
     private func receive(_ type: CGEventType, _ event: CGEvent) {
         // A queued callback from a removed source cannot mutate retirement state
         // or call the worker's gap/disabled handlers after end() returned.
@@ -372,7 +395,7 @@ final class InputTextCapture {
                 trace(.receive, observed, event: metadata); discard(reason)
             } else if sample.eventKind == .return {
                 // Seal Return immediately into completed instead of waiting for the
-                // 50ms/debounce timer, and signal the parent for a fast focused read
+                // debounce window, and signal the parent for a fast focused read
                 // without running any synchronous AX IPC inside the CGEventTap callback.
                 if let sealed = accumulator.takeSegment(approvedContext: sample.context) {
                     enqueue(sealed)

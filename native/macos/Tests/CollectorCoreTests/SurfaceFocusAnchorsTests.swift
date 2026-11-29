@@ -1,5 +1,5 @@
 import XCTest
-import CollectorCore
+@testable import CollectorCore
 
 final class SurfaceFocusAnchorsTests: XCTestCase {
     private func metadata(_ role: String = "AXGroup", children: Int = 1,

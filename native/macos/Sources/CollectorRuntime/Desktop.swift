@@ -6,15 +6,15 @@ import CollectorCore
 import CCollectorSupport
 
 private func sessionEvidence() -> DesktopSessionEvidence {
-    DesktopSessionEvidence(WorkerProgress.withValue(api: 20, { CGSessionCopyCurrentDictionary() }) as? [String: Any])
+    DesktopSessionEvidence(WorkerProgress.withValue(api: .cgSessionCopyCurrentDictionary, { CGSessionCopyCurrentDictionary() }) as? [String: Any])
 }
 private func registryEvidence(_ session: DesktopSessionEvidence) -> RegistryDesktopEvidence {
-    let root = WorkerProgress.withValue(api: 21, { IORegistryGetRootEntry(kIOMainPortDefault) })
+    let root = WorkerProgress.withValue(api: .ioRegistryGetRootEntry, { IORegistryGetRootEntry(kIOMainPortDefault) })
     guard root != 0 else { return RegistryDesktopEvidence(rootLock: nil, rows: nil, session: session) }
     defer { IOObjectRelease(root) }
     // Read ONLY the two documented-in-XNU properties, not the entire registry.
-    let lock = WorkerProgress.withValue(api: 22, attribute: 22, { IORegistryEntryCreateCFProperty(root, "IOConsoleLocked" as CFString, kCFAllocatorDefault, 0) })?.takeRetainedValue()
-    let users = WorkerProgress.withValue(api: 22, attribute: 23, { IORegistryEntryCreateCFProperty(root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0) })?.takeRetainedValue()
+    let lock = WorkerProgress.withValue(api: .ioRegistryEntryCreateCFProperty, attribute: .ioConsoleLocked, { IORegistryEntryCreateCFProperty(root, "IOConsoleLocked" as CFString, kCFAllocatorDefault, 0) })?.takeRetainedValue()
+    let users = WorkerProgress.withValue(api: .ioRegistryEntryCreateCFProperty, attribute: .ioConsoleUsers, { IORegistryEntryCreateCFProperty(root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0) })?.takeRetainedValue()
     return RegistryDesktopEvidence(rootLock: lock, rows: users, session: session)
 }
 
@@ -39,7 +39,7 @@ func desktopAssessment(traceStages: Bool = false, sampleStages: Bool = false) ->
     let after = measure(3, "session-after") { sessionEvidence() }
     let registryAfter = measure(4, "registry-after") { registryEvidence(after) }
     var processAudit: UInt32 = 0
-    let auditValid = measure(5, "audit") { WorkerProgress.withValue(api: 23, { collector_audit_session(&processAudit) }) == 0 }
+    let auditValid = measure(5, "audit") { WorkerProgress.withValue(api: .auditSession, { collector_audit_session(&processAudit) }) == 0 }
     let matches = auditValid && before.uid == getuid() && after.uid == getuid() && before.audit == processAudit && after.audit == processAudit
     func lock(_ a: Bool?, _ b: Bool?) -> Bool? { a == true || b == true ? true : a == false && b == false ? false : nil }
     let assessment = DesktopAssessment(sessionAvailable: before.available && after.available,

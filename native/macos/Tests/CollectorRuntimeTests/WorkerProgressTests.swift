@@ -60,7 +60,7 @@ final class WorkerProgressTests: XCTestCase {
         XCTAssertNil(page.snapshot(requestId: 8, deadlineMs: 1500, childPid: 1, nowMs: 1600))
         XCTAssertNil(page.snapshot(requestId: 7, deadlineMs: 1600, childPid: 1, nowMs: 1600))
         var invalid = sample()
-        invalid.attribute = 27
+        invalid.attribute = 28
         write(invalid, to: page)
         XCTAssertNil(page.snapshot(requestId: 7, deadlineMs: 1500, childPid: 1, nowMs: 1600))
     }
@@ -70,15 +70,15 @@ final class WorkerProgressTests: XCTestCase {
         WorkerProgress.useForTesting(page)
         defer { WorkerProgress.detach() }
         WorkerProgress.beginRequest(requestId: 7, deadlineMs: 1500)
-        WorkerProgress.stage(readId: 5, operation: 11, index: 2)
+        WorkerProgress.stage(readId: 5, operation: .finalDesktop, index: 2)
         var outerStart: Int64 = 0
         errno = EDOM
-        let result = WorkerProgress.withValue(api: 15) { () -> Int in
+        let result = WorkerProgress.withValue(api: .desktopAssessment) { () -> Int in
             XCTAssertEqual(errno, EDOM)
             var entered = collector_progress_snapshot()
             XCTAssertEqual(collector_progress_read(page.mapping, &entered), 1)
             outerStart = entered.started_ms
-            let inner = WorkerProgress.withCall(api: 23, attribute: 23) { () -> AXError in
+            let inner = WorkerProgress.withCall(api: .auditSession, attribute: .ioConsoleUsers) { () -> AXError in
                 errno = EAGAIN
                 return .cannotComplete
             }
@@ -86,7 +86,7 @@ final class WorkerProgressTests: XCTestCase {
             XCTAssertEqual(errno, EAGAIN)
             var resumed = collector_progress_snapshot()
             XCTAssertEqual(collector_progress_read(page.mapping, &resumed), 1)
-            XCTAssertEqual(resumed.api, 15)
+            XCTAssertEqual(resumed.api, NativeAPI.desktopAssessment.rawValue)
             XCTAssertEqual(resumed.phase, 1)
             XCTAssertEqual(resumed.started_ms, outerStart)
             XCTAssertEqual(resumed.status, -1)
@@ -97,10 +97,10 @@ final class WorkerProgressTests: XCTestCase {
         XCTAssertEqual(errno, EINTR)
         var returned = collector_progress_snapshot()
         XCTAssertEqual(collector_progress_read(page.mapping, &returned), 1)
-        XCTAssertEqual(returned.api, 15)
+        XCTAssertEqual(returned.api, NativeAPI.desktopAssessment.rawValue)
         XCTAssertEqual(returned.phase, 2)
         XCTAssertEqual(returned.status, 0)
-        let _: Bool = WorkerProgress.withValue(api: 18) {
+        let _: Bool = WorkerProgress.withValue(api: .frontmostApplication) {
             WorkerProgress.finishRequest()
             return false
         }
@@ -108,7 +108,7 @@ final class WorkerProgressTests: XCTestCase {
         XCTAssertEqual(collector_progress_read(page.mapping, &idle), 1)
         XCTAssertEqual(idle.request_id, 0)
         WorkerProgress.useForTesting(nil)
-        let value = WorkerProgress.withCall(api: 3) { errno = ERANGE; return AXError.noValue }
+        let value = WorkerProgress.withCall(api: .copyAttributeValue) { errno = ERANGE; return AXError.noValue }
         XCTAssertEqual(value, .noValue)
         XCTAssertEqual(errno, ERANGE)
     }
@@ -116,7 +116,7 @@ final class WorkerProgressTests: XCTestCase {
     func testFullSnapshotTraceFitsDarwinMinimumAtomicPipeWrite() throws {
         let numbers: [String: Int64] = [
             "requestId": 9_007_199_254_740_991, "readId": 9_007_199_254_740_991,
-            "childPid": Int64(Int32.max), "operation": 22, "api": 23, "attribute": 26, "phase": 2,
+            "childPid": Int64(Int32.max), "operation": 22, "api": 23, "attribute": 27, "phase": 2,
             "operationElapsedMs": Int64(Int32.max), "progressAgeMs": Int64(Int32.max),
             "readRemainingMs": -Int64(Int32.max), "axError": -25214, "nodeIndex": Int64(Int32.max),
         ]

@@ -1,12 +1,12 @@
-public enum SurfaceFocusPathReason: String, Equatable {
+enum SurfaceFocusPathReason: String, Equatable {
     case budget
     case cycle
     case unavailable
 }
 
-public struct SurfaceFocusAnchor<Handle: Hashable> {
-    public let handle: Handle
-    public let metadata: WeightedSurfaceMetadata
+struct SurfaceFocusAnchor<Handle: Hashable> {
+    let handle: Handle
+    let metadata: WeightedSurfaceMetadata
 
     fileprivate init(handle: Handle, metadata: WeightedSurfaceMetadata) {
         self.handle = handle
@@ -15,12 +15,12 @@ public struct SurfaceFocusAnchor<Handle: Hashable> {
 }
 
 /// Verified ancestor chain from root to focused element for traversal prioritization.
-public struct SurfaceFocusAnchorPlan<Handle: Hashable> {
-    public let nodes: [SurfaceFocusAnchor<Handle>]
-    public let root: Handle
-    public let focus: Handle
-    public let work: Int
-    public let probes: Int
+struct SurfaceFocusAnchorPlan<Handle: Hashable> {
+    let nodes: [SurfaceFocusAnchor<Handle>]
+    let root: Handle
+    let focus: Handle
+    let work: Int
+    let probes: Int
 
     fileprivate init(nodes: [SurfaceFocusAnchor<Handle>], root: Handle, focus: Handle, work: Int, probes: Int) {
         self.nodes = nodes
@@ -31,11 +31,11 @@ public struct SurfaceFocusAnchorPlan<Handle: Hashable> {
     }
 }
 
-public struct SurfaceFocusAnchorResult<Handle: Hashable> {
-    public let plan: SurfaceFocusAnchorPlan<Handle>?
-    public let work: Int
-    public let probes: Int
-    public let reason: SurfaceFocusPathReason?
+struct SurfaceFocusAnchorResult<Handle: Hashable> {
+    let plan: SurfaceFocusAnchorPlan<Handle>?
+    let work: Int
+    let probes: Int
+    let reason: SurfaceFocusPathReason?
 
     fileprivate init(plan: SurfaceFocusAnchorPlan<Handle>?, work: Int, probes: Int, reason: SurfaceFocusPathReason?) {
         self.plan = plan
@@ -45,12 +45,12 @@ public struct SurfaceFocusAnchorResult<Handle: Hashable> {
     }
 }
 
-public enum SurfaceFocusAnchors {
-    public static let maximumHops = 48
-    public static let maximumWork = 160
-    public static let maximumProbes = 48
+enum SurfaceFocusAnchors {
+    static let maximumHops = 48
+    static let maximumWork = 160
+    static let maximumProbes = 48
 
-    public static func collect<Handle: Hashable>(
+    static func collect<Handle: Hashable>(
         root: Handle,
         focus: Handle,
         maxHops: Int = maximumHops,

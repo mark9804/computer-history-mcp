@@ -4,10 +4,15 @@ import ApplicationServices
 import Carbon
 import CollectorCore
 
+private struct WeakEnvironmentRef: @unchecked Sendable {
+    weak var value: NativeEnvironment?
+}
+
 final class NativeEnvironment: CollectorEnvironment {
     private let fixture: Bool
     private let scenario: String
     private let worker: WorkerManager
+    private let clock: CollectorClock
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var active = false
     private var nextCheck: Int64 = 0
@@ -30,9 +35,31 @@ final class NativeEnvironment: CollectorEnvironment {
     var desktopEvent: (DesktopStatus, Bool) -> Void = { _, _ in }
     var secureInputEvent: () -> Void = {}
     var applicationEvent: (SourceHint) -> Void = { _ in }
-    init(fixture: Bool, scenario: String, worker: WorkerManager) {
-        self.fixture = fixture; self.scenario = scenario; self.worker = worker
+    /// Signals the owning event-driven daemon to re-run `step()` / re-arm timers
+    /// after an async notification or event-tap callback mutates engine state.
+    var onWakeup: () -> Void = {}
+
+    init(fixture: Bool, scenario: String, worker: WorkerManager, clock: CollectorClock = SystemCollectorClock()) {
+        self.fixture = fixture; self.scenario = scenario; self.worker = worker; self.clock = clock
     }
+
+    /// Next monotonic millisecond deadline at which the event-driven daemon must
+    /// wake to service desktop monitoring, fixture input, or worker deadlines.
+    var nextWakeDeadlineMs: Int64? {
+        var next = worker.nextWakeDeadlineMs
+        func consider(_ deadline: Int64) {
+            if let existing = next { next = min(existing, deadline) } else { next = deadline }
+        }
+        if active && !fixture {
+            consider(nextCheck)
+        }
+        if fixtureInput && active {
+            let remainingUnixMs = max(1, nextFixtureInput - clock.unixMs)
+            consider(clock.monotonicMs + remainingUnixMs)
+        }
+        return next
+    }
+
     func beginMonitoring() -> (desktop: DesktopStatus, accessibility: Bool) {
         if fixture {
             active = true
@@ -43,23 +70,23 @@ final class NativeEnvironment: CollectorEnvironment {
             // NSWorkspace is touched for the first time here, after start, not
             // from constructors, hello, configure or executable argument parsing.
             let center = NSWorkspace.shared.notificationCenter
-            nonisolated(unsafe) weak var weakSelf = self
+            let weakEnv = WeakEnvironmentRef(value: self)
             let token = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
                 dispatchPrecondition(condition: .onQueue(.main))
-                guard let self = weakSelf, self.active else { return }
-                let when = SystemCollectorClock().unixMs
+                guard let self = weakEnv.value, self.active else { return }
+                let when = self.clock.unixMs
                 let application: (application: NSRunningApplication, applicationId: String)
                 switch ApplicationAvailability.application(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                     bundleIdentifier: { $0.bundleIdentifier }) {
                 case .success(let observed): application = observed
                 case .failure(let rejection):
                     ApplicationAvailability.record(rejection == .applicationMissing ? .activationApplicationMissing : rejection, phase: .activation)
-                    self.excludedApplicationEvent(); return
+                    self.excludedApplicationEvent(); self.onWakeup(); return
                 }
                 let app = application.application, id = application.applicationId
                 guard let policy = self.capturePolicy,
                       ApplicationPolicy.allows(id, policy: policy), BrowserGate.allows(id, policy: policy) else {
-                    self.excludedApplicationEvent(); return
+                    self.excludedApplicationEvent(); self.onWakeup(); return
                 }
                 let identity: ApplicationIdentity
                 switch AppIdentityGate.identityObservation(app) {
@@ -70,17 +97,19 @@ final class NativeEnvironment: CollectorEnvironment {
                     // not evidence that the OS desktop or AX permission changed.
                     // Clear/retire the old context; a fresh read must resolve its
                     // own identity. Never fill this event from a later frontmost app.
-                    self.excludedApplicationEvent(); return
+                    self.excludedApplicationEvent(); self.onWakeup(); return
                 }
                 self.applicationEvent(SourceHint(application: identity, eventTimeMs: when))
+                self.onWakeup()
             }
             observers.append((center, token))
             for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.screensDidSleepNotification] {
                 let token = center.addObserver(forName: name, object: nil, queue: .main) { _ in
                     dispatchPrecondition(condition: .onQueue(.main))
-                    guard let self = weakSelf, self.active else { return }
+                    guard let self = weakEnv.value, self.active else { return }
                     CollectorDebugTrace.record("desktop-boundary-signal", numbers: ["phase": name == NSWorkspace.screensDidSleepNotification ? 3 : 2])
                     self.boundary.block(); self.secureInputBlocked = false; self.desktopReason = "desktop-lock-transition"; self.desktopEvent(.unknown, false)
+                    self.onWakeup()
                 }
                 observers.append((center, token))
             }
@@ -89,25 +118,27 @@ final class NativeEnvironment: CollectorEnvironment {
             // erase it; explicit resume/start is required, followed by fresh gates.
             let lock = distributed.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { _ in
                 dispatchPrecondition(condition: .onQueue(.main))
-                guard let self = weakSelf, self.active else { return }
+                guard let self = weakEnv.value, self.active else { return }
                 CollectorDebugTrace.record("desktop-boundary-signal", numbers: ["phase": 4])
                 self.boundary.block(); self.secureInputBlocked = false; self.desktopReason = "screen-locked"; self.desktopEvent(.locked, false)
+                self.onWakeup()
             }
             observers.append((distributed, lock))
         }
-        nextCheck = SystemCollectorClock().monotonicMs + 250
+        nextCheck = clock.monotonicMs + 250
         boundary.resetForUserAction() // beginMonitoring requires user start/resume.
         return validateBeforeAccept()
     }
+
     func poll() {
         // DEBUG timestamps surround existing work only. Emit after all original
         // checks, never before reading a ready Worker response or a safety gate.
-        let started = CollectorDebugTrace.enabled ? SystemCollectorClock().monotonicMs : 0
+        let started = CollectorDebugTrace.enabled ? clock.monotonicMs : 0
         var workerMs: Int64 = 0, activityMs: Int64 = 0, desktopMs: Int64 = 0
         var phaseAt = started
         defer {
             if CollectorDebugTrace.enabled {
-                let elapsed = SystemCollectorClock().monotonicMs - started
+                let elapsed = clock.monotonicMs - started
                 if elapsed >= 50 {
                     CollectorDebugTrace.record("collector-poll-summary", numbers: [
                         "elapsedMs": elapsed, "workerMs": workerMs, "activityMs": activityMs, "desktopMs": desktopMs,
@@ -117,14 +148,14 @@ final class NativeEnvironment: CollectorEnvironment {
         }
         worker.poll()
         if CollectorDebugTrace.enabled {
-            let end = SystemCollectorClock().monotonicMs; workerMs = end - phaseAt; phaseAt = end
+            let end = clock.monotonicMs; workerMs = end - phaseAt; phaseAt = end
         }
         inputMonitor?.poll()
         if CollectorDebugTrace.enabled {
-            let end = SystemCollectorClock().monotonicMs; activityMs = end - phaseAt; phaseAt = end
+            let end = clock.monotonicMs; activityMs = end - phaseAt; phaseAt = end
         }
         if fixtureInput, active {
-            let now = SystemCollectorClock().unixMs
+            let now = clock.unixMs
             if now >= nextFixtureInput {
                 nextFixtureInput = (now / 1_000 + 1) * 1_000
                 inputActivityEvent(InputActivitySample(application: ApplicationIdentity(applicationId: "test.allowed", processId: 4242, processStartTime: "fixture-birth-1"),
@@ -132,14 +163,16 @@ final class NativeEnvironment: CollectorEnvironment {
             }
         }
         guard active, !fixture else { return }
-        let now = SystemCollectorClock().monotonicMs
-        guard now >= nextCheck else { return }
-        nextCheck = now + 250
+        guard clock.monotonicMs >= nextCheck else { return }
         let fresh = validateBeforeAccept()
+        // Advance `nextCheck` AFTER `validateBeforeAccept()` returns so a slow
+        // WindowServer/AX probe (>= 250ms) never schedules an immediate 1ms retry.
+        nextCheck = clock.monotonicMs + 250
         desktopEvent(fresh.desktop, fresh.accessibility)
         // Includes the desktopEvent callback; not isolated OS-query latency.
-        if CollectorDebugTrace.enabled { desktopMs = SystemCollectorClock().monotonicMs - phaseAt }
+        if CollectorDebugTrace.enabled { desktopMs = clock.monotonicMs - phaseAt }
     }
+
     func validateBeforeAccept() -> (desktop: DesktopStatus, accessibility: Bool) {
         guard active else { return (.unknown, false) }
         if fixture { return (scenario == "locked" ? .locked : scenario == "unknown" ? .unknown : .unlocked, true) }
@@ -171,13 +204,16 @@ final class NativeEnvironment: CollectorEnvironment {
         secureInputBlocked = markerOnly || desktop == .unlocked && (secureBefore || secureAfter)
         return (desktop, accessibility)
     }
+
     private func currentDesktop(traceStages: Bool = false, sampleStages: Bool = false) -> DesktopStatus {
         guard active else { return .unknown }
         guard !boundary.isLatched else { secureInputBlocked = false; return .unknown }
         let assessment = desktopAssessment(traceStages: traceStages, sampleStages: sampleStages); desktopReason = assessment.reason
         return boundary.observe(assessment)
     }
+
     func inputMonitoringGranted() -> Bool { fixture || CGPreflightListenEventAccess() }
+
     func beginInputActivity(policy: CapturePolicy) -> Bool {
         endInputActivity()
         inputActivityStarting = true
@@ -195,13 +231,23 @@ final class NativeEnvironment: CollectorEnvironment {
             let fresh = self.validateBeforeAccept()
             if !self.inputActivityStarting && (fresh.desktop != .unlocked || !fresh.accessibility || self.secureInputBlocked) {
                 self.desktopEvent(fresh.desktop, fresh.accessibility)
+                self.onWakeup()
             }
             return fresh.desktop == .unlocked && fresh.accessibility && !self.secureInputBlocked
         })
-        monitor.sample = { [weak self] in self?.inputActivityEvent($0) }
+        monitor.sample = { [weak self] sample in
+            self?.inputActivityEvent(sample)
+            self?.onWakeup()
+        }
         monitor.invalidated = { [weak self] in self?.inputActivityInvalidated() }
-        monitor.disabled = { [weak self] in self?.inputActivityDisabled($0) }
-        monitor.secureInput = { [weak self] in self?.secureInputEvent() }
+        monitor.disabled = { [weak self] reason in
+            self?.inputActivityDisabled(reason)
+            self?.onWakeup()
+        }
+        monitor.secureInput = { [weak self] in
+            self?.secureInputEvent()
+            self?.onWakeup()
+        }
         guard monitor.begin() else {
             inputActivityReason = secureInputBlocked && monitor.reason == "input-monitoring-unavailable" ? "secure-input-active" : monitor.reason
             return false
@@ -209,14 +255,17 @@ final class NativeEnvironment: CollectorEnvironment {
         inputMonitor = monitor
         return true
     }
+
     func endInputActivity() {
         inputMonitor?.end(); inputMonitor = nil
         fixtureInput = false; nextFixtureInput = 0; inputPolicy = nil
     }
+
     func clearInputActivity() {
         // Aggregation belongs to CollectorEngine; only a monotonic epoch fence stays here.
         inputMonitor?.invalidateEpoch()
     }
+
     func validateInputActivity(application: ApplicationIdentity) -> Bool {
         if fixture {
             return active && fixtureInput && inputPolicy?.inputActivity == true &&
@@ -225,12 +274,14 @@ final class NativeEnvironment: CollectorEnvironment {
         }
         return inputMonitor?.validate(application: application) == true
     }
+
     func endMonitoring() {
         endInputActivity()
         active = false; secureInputBlocked = false
         for (center, observer) in observers { center.removeObserver(observer) }
         observers.removeAll()
     }
+
     func launch(_ ticket: ReadTicket) { worker.launch(ticket) }
     func cancelRead() { worker.cancel() }
     func abortTimedOutRead(_ ticket: ReadTicket) -> ReadTimeoutCleanup { worker.abortTimedOutRead(ticket) }

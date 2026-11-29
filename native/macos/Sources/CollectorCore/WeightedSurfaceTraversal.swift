@@ -250,7 +250,7 @@ public enum WeightedSurfaceTraversal {
         }
     }
 
-    public static func run<Handle: Hashable>(
+    static func run<Handle: Hashable>(
         root: Handle,
         limits: WeightedSurfaceTraversalLimits = .init(),
         preferredRoles: Set<String> = [],

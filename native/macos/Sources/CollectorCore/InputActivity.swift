@@ -24,32 +24,32 @@ public struct InputActivitySample {
     }
 }
 
-public struct InputActivityStamp: Equatable {
-    public let captureEpoch: Int64
-    public let foregroundGeneration: Int64
-    public let focusGeneration: Int64
-    public let policyRevision: Int64
-    public init(captureEpoch: Int64, foregroundGeneration: Int64, focusGeneration: Int64, policyRevision: Int64) {
+struct InputActivityStamp: Equatable {
+    let captureEpoch: Int64
+    let foregroundGeneration: Int64
+    let focusGeneration: Int64
+    let policyRevision: Int64
+    init(captureEpoch: Int64, foregroundGeneration: Int64, focusGeneration: Int64, policyRevision: Int64) {
         self.captureEpoch = captureEpoch; self.foregroundGeneration = foregroundGeneration
         self.focusGeneration = focusGeneration; self.policyRevision = policyRevision
     }
-    public var json: JSONValue { .object([
+    var json: JSONValue { .object([
         "captureEpoch": j(captureEpoch), "foregroundGeneration": j(foregroundGeneration),
         "focusGeneration": j(focusGeneration), "policyRevision": j(policyRevision),
     ]) }
 }
 
-public struct InputActivityBucket {
-    public let application: ApplicationIdentity
-    public let stamp: InputActivityStamp
-    public let intervalStartMs: Int64
-    public var intervalEndMs: Int64 { intervalStartMs + 1_000 }
-    public private(set) var pointerReleases = 0
-    public private(set) var dragSamples = 0
-    public private(set) var scrollSamples = 0
-    public private(set) var shortcutPresses = 0
-    public private(set) var capped = false
-    public var total: Int { pointerReleases + dragSamples + scrollSamples + shortcutPresses }
+struct InputActivityBucket {
+    let application: ApplicationIdentity
+    let stamp: InputActivityStamp
+    let intervalStartMs: Int64
+    var intervalEndMs: Int64 { intervalStartMs + 1_000 }
+    private(set) var pointerReleases = 0
+    private(set) var dragSamples = 0
+    private(set) var scrollSamples = 0
+    private(set) var shortcutPresses = 0
+    private(set) var capped = false
+    var total: Int { pointerReleases + dragSamples + scrollSamples + shortcutPresses }
     fileprivate init(sample: InputActivitySample, stamp: InputActivityStamp) {
         application = sample.application; self.stamp = stamp
         intervalStartMs = sample.callbackTimeMs / 1_000 * 1_000
@@ -63,7 +63,7 @@ public struct InputActivityBucket {
         case .shortcutPress: shortcutPresses += 1
         }
     }
-    public func payload(fixture: Bool) -> JSONValue {
+    func payload(fixture: Bool) -> JSONValue {
         var reasons = ["input-events-partial", "application-only", "effect-unverified"]
         if capped { reasons.append("input-events-capped") }
         return .object([
@@ -80,11 +80,11 @@ public struct InputActivityBucket {
 }
 
 /// One in-memory bucket only. No raw events, sub-second timestamps or per-key counters.
-public struct InputActivityAccumulator {
-    public private(set) var pending: InputActivityBucket?
-    public init() {}
-    public mutating func clear() { pending = nil }
-    public mutating func add(_ sample: InputActivitySample, stamp: InputActivityStamp) {
+struct InputActivityAccumulator {
+    private(set) var pending: InputActivityBucket?
+    init() {}
+    mutating func clear() { pending = nil }
+    mutating func add(_ sample: InputActivitySample, stamp: InputActivityStamp) {
         guard sample.callbackTimeMs >= 0, sample.callbackTimeMs <= 9_007_199_254_739_000,
               sample.application.processId > 1, !sample.application.applicationId.isEmpty,
               !sample.application.processStartTime.isEmpty else { clear(); return }
@@ -99,7 +99,7 @@ public struct InputActivityAccumulator {
         if pending == nil { pending = InputActivityBucket(sample: sample, stamp: stamp) }
         pending?.add(sample.category)
     }
-    public mutating func takeCompleted(nowMs: Int64) -> InputActivityBucket? {
+    mutating func takeCompleted(nowMs: Int64) -> InputActivityBucket? {
         guard let current = pending else { return nil }
         guard nowMs >= current.intervalStartMs else { clear(); return nil }
         guard nowMs >= current.intervalEndMs else { return nil }

@@ -390,7 +390,7 @@ public struct InputTextEmission: Codable, Equatable {
         "kind": .string("input.text"), "source": .string(source.rawValue), "scope": .string("field"),
         "eventKind": .string(eventKind.rawValue), "text": .string(text), "modifiers": .array(modifiers.map { .string($0.rawValue) }),
         "intervalStartMs": j(intervalStartMs), "intervalEndMs": j(intervalEndMs), "eventCount": j(eventCount), "surfaceId": .string(context.surfaceId),
-        "gate": .object(["secure": .string(CapturePolicy(fieldSecurity: context.fieldSecurity).contentGateSecure), "privateState": .string(context.privateState.rawValue), "policyRevision": j(context.policyRevision)]),
+        "gate": .object(["secure": .string(CapturePolicy.contentGateSecure(forFieldSecurity: context.fieldSecurity)), "privateState": .string(context.privateState.rawValue), "policyRevision": j(context.policyRevision)]),
         "secureInput": .string("inactive"), "effect": .string("unverified"),
         "coverage": .object(["status": .string("partial"), "truncated": .bool(false),
             "missingReasons": .array(["input-events-partial", "event-unicode-not-ime-commit", "effect-unverified", "non-atomic-field-gate"].map(JSONValue.string))]),

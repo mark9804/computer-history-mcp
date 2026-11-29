@@ -2,10 +2,78 @@ import Foundation
 import Darwin
 import CollectorCore
 import HistoryContract
-import AppKit
-import ApplicationServices
-import Carbon
 import CCollectorSupport
+
+/// Typed Darwin `waitpid` status decoder replacing manual bit shifts.
+/// Mirrors `<sys/wait.h>`: `_WSTATUS(x) = x & 0x7f`, `WEXITSTATUS(x) = (x >> 8) & 0xff`.
+struct POSIXWaitStatus: Equatable, Sendable {
+    let raw: Int32
+
+    var exited: Bool { (raw & 0x7f) == 0 }
+    var exitCode: Int32? { exited ? ((raw >> 8) & 0xff) : nil }
+    var signaled: Bool {
+        let sig = raw & 0x7f
+        return sig != 0 && sig != 0x7f
+    }
+    var termSignal: Int32? { signaled ? (raw & 0x7f) : nil }
+}
+
+/// Single-pass decoded representation of one NDJSON line emitted by a worker child.
+enum WorkerPipeFrame {
+    case secureInput
+    case dirty
+    case submitDirty
+    case menuTracking(Bool)
+    case menuAction(MenuActionRecord)
+    case inputDisabled(String)
+    case retired(retireToken: String, sessionToken: String, inputHealthy: Bool)
+    case readResult(ReadResult)
+    case malformed
+
+    private static let secureInputBytes = Data("{\"secureInput\":true}".utf8)
+    private static let dirtyBytes = Data("{\"dirty\":true}".utf8)
+    private static let submitDirtyBytes = Data("{\"submitDirty\":true}".utf8)
+    private static let menuTrackingTrueBytes = Data("{\"menuTracking\":true}".utf8)
+    private static let menuTrackingFalseBytes = Data("{\"menuTracking\":false}".utf8)
+
+    static func parse(_ data: Data, session: Bool) -> WorkerPipeFrame {
+        if session {
+            if data == secureInputBytes { return .secureInput }
+            if data == dirtyBytes { return .dirty }
+            if data == submitDirtyBytes { return .submitDirty }
+            if data == menuTrackingTrueBytes { return .menuTracking(true) }
+            if data == menuTrackingFalseBytes { return .menuTracking(false) }
+        }
+        guard let message = try? JSONValue.parse(data),
+              let object = message.objectValue else {
+            return .malformed
+        }
+        if session {
+            if let reason = object["inputDisabled"]?.stringValue {
+                return .inputDisabled(reason)
+            }
+            if object["retired"] != nil {
+                guard object.count == 3,
+                      let retireToken = object["retired"]?.stringValue,
+                      let sessionToken = object["sessionToken"]?.stringValue,
+                      case .bool(let healthy)? = object["inputHealthy"] else {
+                    return .malformed
+                }
+                return .retired(retireToken: retireToken, sessionToken: sessionToken, inputHealthy: healthy)
+            }
+            if object.count == 1, object["menuAction"] != nil {
+                guard let decoded = try? JSONDecoder().decode(MenuActionPipeFrame.self, from: data) else {
+                    return .malformed
+                }
+                return .menuAction(decoded.menuAction)
+            }
+        }
+        guard let result = try? JSONDecoder().decode(ReadResult.self, from: data) else {
+            return .malformed
+        }
+        return .readResult(result)
+    }
+}
 
 final class WorkerManager {
     private var pid: pid_t = 0
@@ -13,6 +81,7 @@ final class WorkerManager {
     private var output: Int32 = -1
     private var pending = Data()
     private var bytes = Data()
+    private var readBuffer = [UInt8](repeating: 0, count: 4096)
     private var ticket: ReadTicket?
     private var completingTicket: ReadTicket?
     private var readTrace: WorkerReadTrace?
@@ -25,6 +94,18 @@ final class WorkerManager {
     private var retirement: WorkerRetirement?
     private var timedOutWorker: TimedOutWorker?
     private var timeoutCleanup: ReadTimeoutCleanup = .ineligible
+
+    // Optional kqueue DispatchSources attached when `eventQueue` is supplied by
+    // the event-driven daemon. Synchronous unit tests omit `eventQueue` so
+    // manual `poll()` loops remain 100% deterministic.
+    private let eventQueue: DispatchQueue?
+    private var outputReadSource: DispatchSourceRead?
+    private var inputWriteSource: DispatchSourceWrite?
+    private var inputWriteSourceResumed = false
+    private var childExitSource: DispatchSourceProcess?
+    private var timedOutExitSource: DispatchSourceProcess?
+    var onEvent: (() -> Void)?
+
     var readyForRead: Bool { retirement == nil && timedOutWorker == nil && timeoutCleanup != .unconfirmed }
     var readDeadlineReached: (ReadTicket) -> Void = { _ in }
     var dirty: () -> Void = {}
@@ -36,27 +117,167 @@ final class WorkerManager {
     private let executable: String
     private let fixture: Bool
     private let scenario: String
+    private let clock: CollectorClock
     private let retirementNow: () -> Int64
     var completed: (ReadResult) -> Void = { _ in }
-    init(executable: String, fixture: Bool, scenario: String,
-         retirementNow: @escaping () -> Int64 = { SystemCollectorClock().monotonicMs }) {
-        self.executable = executable; self.fixture = fixture; self.scenario = scenario
-        self.retirementNow = retirementNow
+
+    init(
+        executable: String,
+        fixture: Bool,
+        scenario: String,
+        eventQueue: DispatchQueue? = nil,
+        clock: CollectorClock = SystemCollectorClock(),
+        retirementNow: (() -> Int64)? = nil
+    ) {
+        self.executable = executable
+        self.fixture = fixture
+        self.scenario = scenario
+        self.eventQueue = eventQueue
+        self.clock = clock
+        self.retirementNow = retirementNow ?? { clock.monotonicMs }
     }
+
+    /// Next monotonic timestamp at which the daemon timer must wake to enforce
+    /// worker retirement, idle shutdown, or timeout-reap deadlines.
+    var nextWakeDeadlineMs: Int64? {
+        var next: Int64?
+        func consider(_ deadline: Int64) {
+            if let existing = next { next = min(existing, deadline) } else { next = deadline }
+        }
+        if let timedOutWorker {
+            consider(timedOutWorker.startedMs + 1_000)
+        }
+        if let retirement {
+            consider(retirement.reapDeadlineMs ?? retirement.deadlineMs)
+        }
+        if pid > 0, ticket == nil, idleUntil > 0 {
+            consider(idleUntil)
+        }
+        return next
+    }
+
+    private func attachChildEventSources(child: pid_t, inputFD: Int32, outputFD: Int32) {
+        guard let queue = eventQueue else { return }
+        precondition(outputReadSource == nil && inputWriteSource == nil && childExitSource == nil)
+
+        // Follow libdispatch's mandatory FD lifetime contract: close descriptors
+        // monitored by DispatchSources only in their cancel handlers so a newly
+        // spawned pipe cannot reuse an FD number before kqueue unregisters it.
+        let readSource = DispatchSource.makeReadSource(fileDescriptor: outputFD, queue: queue)
+        readSource.setEventHandler { [weak self] in
+            self?.onEvent?()
+        }
+        readSource.setCancelHandler {
+            Darwin.close(outputFD)
+        }
+        readSource.resume()
+        outputReadSource = readSource
+
+        let writeSource = DispatchSource.makeWriteSource(fileDescriptor: inputFD, queue: queue)
+        writeSource.setEventHandler { [weak self] in
+            self?.onEvent?()
+        }
+        writeSource.setCancelHandler {
+            Darwin.close(inputFD)
+        }
+        inputWriteSource = writeSource
+        inputWriteSourceResumed = false
+        syncInputWriteInterest()
+
+        let exitSource = DispatchSource.makeProcessSource(identifier: child, eventMask: .exit, queue: queue)
+        exitSource.setEventHandler { [weak self] in
+            self?.onEvent?()
+        }
+        exitSource.resume()
+        childExitSource = exitSource
+    }
+
+    private func syncInputWriteInterest() {
+        guard let writeSource = inputWriteSource else { return }
+        let wantWrite = input >= 0 && !pending.isEmpty
+        if wantWrite && !inputWriteSourceResumed {
+            inputWriteSourceResumed = true
+            writeSource.resume()
+        } else if !wantWrite && inputWriteSourceResumed {
+            inputWriteSourceResumed = false
+            writeSource.suspend()
+        }
+    }
+
+    private func closeInputDescriptor() {
+        if let writeSource = inputWriteSource {
+            if !inputWriteSourceResumed {
+                // Suspended DispatchSources must be resumed before cancel/release.
+                writeSource.resume()
+                inputWriteSourceResumed = true
+            }
+            writeSource.cancel()
+            inputWriteSource = nil
+            inputWriteSourceResumed = false
+            input = -1
+        } else if input >= 0 {
+            Darwin.close(input)
+            input = -1
+        }
+    }
+
+    private func closeOutputDescriptor() {
+        if let readSource = outputReadSource {
+            readSource.cancel()
+            outputReadSource = nil
+            output = -1
+        } else if output >= 0 {
+            Darwin.close(output)
+            output = -1
+        }
+    }
+
+    private func detachChildEventSources() {
+        closeOutputDescriptor()
+        closeInputDescriptor()
+        if let exitSource = childExitSource {
+            exitSource.cancel()
+            childExitSource = nil
+        }
+    }
+
+    private func attachTimedOutExitSource(child: pid_t) {
+        detachTimedOutExitSource()
+        guard let queue = eventQueue else { return }
+        let exitSource = DispatchSource.makeProcessSource(identifier: child, eventMask: .exit, queue: queue)
+        exitSource.setEventHandler { [weak self] in
+            self?.onEvent?()
+        }
+        exitSource.resume()
+        timedOutExitSource = exitSource
+    }
+
+    private func detachTimedOutExitSource() {
+        if let exitSource = timedOutExitSource {
+            exitSource.cancel()
+            timedOutExitSource = nil
+        }
+    }
+
     private func failure(_ ticket: ReadTicket, _ reason: String = "read-error", diagnostic: ReadDiagnostic.Code? = nil) {
-        let now = SystemCollectorClock().unixMs
+        let now = clock.unixMs
         completed(ReadResult(token: ticket.token, reason: reason, diagnostic: diagnostic.map { ReadDiagnostic(code: $0) }, captureStartMs: now, captureEndMs: now))
     }
+
     private func beginReadTrace(_ ticket: ReadTicket) {
         guard CollectorDebugTrace.enabled, let requestId = handoffRequestId(ticket) else { readTrace = nil; return }
-        let now = SystemCollectorClock().monotonicMs
+        let now = clock.monotonicMs
         readTrace = WorkerReadTrace(requestId: requestId, deadlineMs: ticket.deadlineMonotonicMs, startedMs: now, lastPollMs: now)
     }
+
     func launch(_ ticket: ReadTicket) {
         guard readyForRead else { failure(ticket, "stale", diagnostic: .workerRetirementPending); return }
         if session, pid > 0, self.ticket == nil, sessionPolicy == ticket.policy, sessionEpoch == ticket.captureEpoch,
            var encoded = try? JSONEncoder().encode(ticket), encoded.count < 65_535 {
-            encoded.append(10); self.ticket = ticket; pending = encoded; idleUntil = 0; beginReadTrace(ticket); poll(); return
+            encoded.append(10); self.ticket = ticket; pending = encoded; idleUntil = 0; beginReadTrace(ticket)
+            syncInputWriteInterest()
+            poll()
+            return
         }
         cancel()
         guard readyForRead else { failure(ticket, "stale", diagnostic: .workerRetirementPending); return }
@@ -110,7 +331,7 @@ final class WorkerManager {
         let result = posix_spawn(&child, executable, &actions, &attributes, &cargs, &cenv)
         close(childInput[0]); close(childOutput[1]); childProgress?.closeDescriptor()
         guard result == 0 else { close(childInput[1]); close(childOutput[0]); failure(ticket); return }
-        CollectorDebugTrace.record("worker-launch", numbers: ["childPid": Int64(child), "readRemainingMs": ticket.deadlineMonotonicMs - SystemCollectorClock().monotonicMs], flags: ["session": session])
+        CollectorDebugTrace.record("worker-launch", numbers: ["childPid": Int64(child), "readRemainingMs": ticket.deadlineMonotonicMs - clock.monotonicMs], flags: ["session": session])
         pid = child; input = childInput[1]; output = childOutput[0]; launchToken = ticket.token
         progressPage = childProgress
         self.ticket = ticket; pending = encoded; bytes = Data(); beginReadTrace(ticket)
@@ -118,8 +339,10 @@ final class WorkerManager {
         if inputFlags >= 0 { _ = fcntl(input, F_SETFL, inputFlags | O_NONBLOCK) }
         let outputFlags = fcntl(output, F_GETFL)
         if outputFlags >= 0 { _ = fcntl(output, F_SETFL, outputFlags | O_NONBLOCK) }
+        attachChildEventSources(child: child, inputFD: input, outputFD: output)
         poll()
     }
+
     func retire() {
         guard retirement == nil else { return } // Repeated A→B→C never replaces the handshake.
         guard pid > 0, session, sessionPolicy?.inputText == true, let launchToken else { cancel(); return }
@@ -131,21 +354,24 @@ final class WorkerManager {
         let command = JSONValue.object(["retire": .string(state.retireToken), "sessionToken": .string(launchToken)])
         guard var encoded = try? command.canonicalData() else { faultInput(stage: "worker-retire-encode"); return }
         encoded.append(10); pending.append(encoded)
+        syncInputWriteInterest()
         CollectorDebugTrace.record("worker-retire-begin", numbers: ["childPid": Int64(pid),
             "remainingMs": state.deadlineMs - now, "readRemainingMs": readRemainingMs], flags: ["inFlight": inFlight])
     }
+
     private func faultInput(_ reason: String? = nil, stage: String = "worker-fault",
                             osError: Int32? = nil, file: StaticString = #fileID, line: UInt = #line) {
         let reason = reason ?? retirement?.failureReason.rawValue ?? "input-monitoring-unavailable"
         var numbers: [String: Int64] = ["childPid": Int64(pid), "pendingBytes": Int64(pending.count), "bufferBytes": Int64(bytes.count)]
         if let osError { numbers["errno"] = Int64(osError) }
         if let retirement { numbers["remainingMs"] = (retirement.reapDeadlineMs ?? retirement.deadlineMs) - retirementNow() }
-        if let ticket { numbers["readRemainingMs"] = ticket.deadlineMonotonicMs - SystemCollectorClock().monotonicMs }
+        if let ticket { numbers["readRemainingMs"] = ticket.deadlineMonotonicMs - clock.monotonicMs }
         CollectorDebugTrace.record(stage, numbers: numbers,
             flags: ["session": session, "inFlight": ticket != nil, "retiring": retirement != nil,
                     "acknowledged": retirement?.acknowledged == true], stack: true, file: file, line: line)
         cancel(); inputDisabled(reason)
     }
+
     private func pollRetiredExit(_ retirement: WorkerRetirement, ackAcceptedAt: Int64? = nil) {
         let child = pid
         guard child > 0, child == retirement.pid, let deadline = retirement.reapDeadlineMs else {
@@ -161,7 +387,15 @@ final class WorkerManager {
             reportAck(); faultInput(stage: "worker-retire-timeout"); return
         }
         var status: Int32 = 0
-        let reaped = waitpid(child, &status, WNOHANG), waitError = errno
+        var reaped: pid_t = 0
+        var waitError: Int32 = 0
+        // Bounded EINTR retry prevents a single signal interruption on a one-shot
+        // kqueue NOTE_EXIT notification from stranding retirement until timeout.
+        for _ in 0..<4 {
+            reaped = waitpid(child, &status, WNOHANG)
+            waitError = errno
+            if !(reaped < 0 && waitError == EINTR) { break }
+        }
         let now = retirementNow() // Observe the actual wait before diagnostics can delay this sample.
         reportAck()
         if reaped == child {
@@ -179,6 +413,7 @@ final class WorkerManager {
         // An interrupted wait proves nothing; defer to the next poll only
         // within the same reap cutoff. Do not signal a child based on EINTR.
     }
+
     func poll() {
         if timedOutWorker != nil { _ = timedOutReadCleanup(); return }
         guard pid > 0 else { return }
@@ -187,7 +422,7 @@ final class WorkerManager {
             if retirement.acknowledged { pollRetiredExit(retirement); return }
             if retirementNow() >= retirement.deadlineMs { faultInput(stage: "worker-retire-timeout"); return }
         }
-        let now = SystemCollectorClock().monotonicMs
+        let now = clock.monotonicMs
         if ticket == nil, idleUntil > 0, now >= idleUntil {
             if sessionPolicy?.inputText == true { faultInput(stage: "worker-idle-timeout") } else { cancel() }; return
         }
@@ -210,125 +445,154 @@ final class WorkerManager {
             if count > 0 {
                 pending.removeFirst(count)
                 if pending.isEmpty, ticket != nil {
-                    requestWritten = readTrace?.requestWritten(childPid: pid, at: SystemCollectorClock().monotonicMs)
+                    requestWritten = readTrace?.requestWritten(childPid: pid, at: clock.monotonicMs)
                 }
                 if pending.isEmpty, let retirement {
                     CollectorDebugTrace.record("worker-retire-sent", numbers: ["childPid": Int64(pid), "remainingMs": retirement.deadlineMs - retirementNow()])
                 }
             }
             else if count < 0 && writeError != EAGAIN && writeError != EWOULDBLOCK && writeError != EINTR { fail("worker-pipe-write", osError: writeError); return }
-            if pending.isEmpty && !session { close(input); input = -1 }
+            if pending.isEmpty && !session { closeInputDescriptor() }
+            else { syncInputWriteInterest() }
         }
-        var chunk = [UInt8](repeating: 0, count: 4096)
         var eof = false
         for _ in 0..<16 {
-            let count = Darwin.read(output, &chunk, chunk.count)
+            let count = Darwin.read(output, &readBuffer, readBuffer.count)
             let readError = errno
             if count > 0 {
                 guard bytes.count + count <= 65_536 else { fail("worker-frame-budget"); return }
-                bytes.append(contentsOf: chunk.prefix(count))
+                bytes.append(contentsOf: readBuffer.prefix(count))
             } else if count == 0 { eof = true; break }
             else if readError == EINTR { continue }
             else if readError == EAGAIN || readError == EWOULDBLOCK { break }
             else { fail("worker-pipe-read", osError: readError); return }
         }
-        var frames: [(data: Data, readyMs: Int64?)] = []
+
+        struct ObservedFrame {
+            let frame: WorkerPipeFrame
+            let frameBytes: Int
+            let readyMs: Int64?
+            let decodeMs: Int64?
+        }
+        var parsedFrames: [ObservedFrame] = []
         while let newline = bytes.firstIndex(of: 10) {
             // First splitter observation, before any boundary scan or decode.
-            // No first-byte claim: dirty + partial replies can share one batch.
-            let readyMs = readTrace == nil ? nil : SystemCollectorClock().monotonicMs
-            frames.append((Data(bytes[..<newline]), readyMs)); bytes.removeSubrange(...newline)
+            let readyMs = readTrace == nil ? nil : clock.monotonicMs
+            let raw = Data(bytes[..<newline])
+            bytes.removeSubrange(...newline)
+            let decodeStarted = readTrace == nil ? nil : clock.monotonicMs
+            let frame = WorkerPipeFrame.parse(raw, session: session)
+            let decodeMs = decodeStarted.map { clock.monotonicMs - $0 }
+            parsedFrames.append(ObservedFrame(frame: frame, frameBytes: raw.count + 1, readyMs: readyMs, decodeMs: decodeMs))
         }
+
         // An already-observed boundary outranks every content reply read in the
         // same pipe batch, even when the reply appeared first in the byte stream.
-        if session, let failure = frames.compactMap({ try? JSONValue.parse($0.data)["inputDisabled"]?.stringValue }).first {
-            faultInput(failure, stage: "worker-input-disabled"); return
+        if session {
+            for observed in parsedFrames {
+                if case .inputDisabled(let reason) = observed.frame {
+                    faultInput(reason, stage: "worker-input-disabled")
+                    return
+                }
+            }
         }
-        let sawSecureInput = session && frames.contains(where: { $0.data == Data("{\"secureInput\":true}".utf8) })
+        let sawSecureInput = session && parsedFrames.contains {
+            if case .secureInput = $0.frame { return true }
+            return false
+        }
         if sawSecureInput {
             secureInput()
             if !session { return } // A non-input or owner boundary cancelled it.
         }
-        for (index, observed) in frames.enumerated() {
-            let frame = observed.data
-            if frame == Data("{\"secureInput\":true}".utf8), session { continue }
-            if session, frame == Data("{\"dirty\":true}".utf8) { if retirement == nil && !sawSecureInput { dirty() }; continue }
-            if session, frame == Data("{\"submitDirty\":true}".utf8) { if retirement == nil && !sawSecureInput { submitDirty() }; continue }
-            if session, frame == Data("{\"menuTracking\":true}".utf8) { if retirement == nil && !sawSecureInput { menuTracking(true) }; continue }
-            if session, frame == Data("{\"menuTracking\":false}".utf8) { if retirement == nil && !sawSecureInput { menuTracking(false) }; continue }
-            if session, let message = try? JSONValue.parse(frame),
-               let object = message.objectValue, object.count == 1, object["menuAction"] != nil {
-                guard let decoded = try? JSONDecoder().decode(MenuActionPipeFrame.self, from: frame) else {
-                    if retirement != nil { faultInput(stage: "worker-retire-frame"); return }
-                    fail("worker-response-invalid"); return
-                }
-                if retirement == nil && !sawSecureInput { menuAction(decoded.menuAction) }
+
+        for (index, observed) in parsedFrames.enumerated() {
+            switch observed.frame {
+            case .secureInput:
                 continue
-            }
-            if session, let message = try? JSONValue.parse(frame), let reason = message["inputDisabled"]?.stringValue {
-                faultInput(reason, stage: "worker-input-disabled"); return
-            }
-            if session, var state = retirement {
-                let observedAt = retirementNow()
-                guard observedAt < state.deadlineMs else { faultInput(stage: "worker-retire-timeout"); return }
-                if let message = try? JSONValue.parse(frame), message["retired"] != nil {
-                    // A terminal ACK must have the exact control shape and be
-                    // last in this batch, with neither queued command bytes nor
-                    // trailing old frames. Never open a grace for contamination.
-                    guard let object = message.objectValue, object.count == 3,
-                          let retireToken = object["retired"]?.stringValue,
-                          let sessionToken = object["sessionToken"]?.stringValue,
-                          pending.isEmpty, index == frames.count - 1, bytes.isEmpty else {
-                        faultInput(stage: "worker-retire-frame"); return
-                    }
-                    let acceptedAt = retirementNow() // Parsing or scheduling cannot make a late ACK timely.
-                    guard state.acknowledge(pid: pid, sessionToken: sessionToken, retireToken: retireToken,
-                        healthy: object["inputHealthy"] == .bool(true), nowMs: acceptedAt) else {
-                        faultInput(stage: "worker-retire-ack"); return
-                    }
-                    retirement = state
-                    pollRetiredExit(state, ackAcceptedAt: acceptedAt)
+            case .dirty:
+                if retirement == nil && !sawSecureInput { dirty() }
+            case .submitDirty:
+                if retirement == nil && !sawSecureInput { submitDirty() }
+            case .menuTracking(let active):
+                if retirement == nil && !sawSecureInput { menuTracking(active) }
+            case .menuAction(let record):
+                if retirement == nil && !sawSecureInput { menuAction(record) }
+            case .inputDisabled(let reason):
+                faultInput(reason, stage: "worker-input-disabled")
+                return
+            case let .retired(retireToken, sessionToken, healthy):
+                guard session, var state = retirement else {
+                    fail("worker-response-invalid")
                     return
                 }
-                guard (try? JSONDecoder().decode(ReadResult.self, from: frame)) != nil else {
+                let observedAt = retirementNow()
+                guard observedAt < state.deadlineMs else { faultInput(stage: "worker-retire-timeout"); return }
+                // A terminal ACK must have the exact control shape and be last
+                // in this batch, with neither queued command bytes nor trailing
+                // old frames. Never open a grace for contamination.
+                guard pending.isEmpty, index == parsedFrames.count - 1, bytes.isEmpty else {
                     faultInput(stage: "worker-retire-frame"); return
                 }
-                continue // Validate only the old reply shape; never retain or deliver it.
-            }
-            let decodeStarted = readTrace == nil ? nil : SystemCollectorClock().monotonicMs
-            guard let ticket, (try? JSONValue.parse(frame)) != nil,
-                  let response = try? JSONDecoder().decode(ReadResult.self, from: frame), response.token == ticket.token else { fail("worker-response-invalid"); return }
-            let decodedAt = readTrace == nil ? nil : SystemCollectorClock().monotonicMs
-            let responseTrace = readTrace
-            let responseChild = pid // The callback/retirement below can clear both.
-            if session {
-                self.ticket = nil; readTrace = nil; idleUntil = SystemCollectorClock().monotonicMs + 60_000
-                if response.reason == "session-app-changed" || response.reason == "application-excluded" {
-                    if sessionPolicy?.inputText == true { retire() } else { cancel() }
+                let acceptedAt = retirementNow() // Parsing or scheduling cannot make a late ACK timely.
+                guard state.acknowledge(pid: pid, sessionToken: sessionToken, retireToken: retireToken,
+                    healthy: healthy, nowMs: acceptedAt) else {
+                    faultInput(stage: "worker-retire-ack"); return
                 }
-            } else { readTrace = nil; cancel() }
-            let dispatchStarted = responseTrace == nil ? nil : SystemCollectorClock().monotonicMs
-            completingTicket = ticket
-            defer { completingTicket = nil }
-            completed(response)
-            if let responseTrace, let frameReadyMs = observed.readyMs, let decodeStarted, let decodedAt, let dispatchStarted {
-                let dispatchedAt = SystemCollectorClock().monotonicMs
-                // New JSON/stderr work happens only AFTER the original callback.
-                responseTrace.received(childPid: responseChild, frameBytes: frame.count + 1, frameReadyMs: frameReadyMs,
-                    decodeMs: decodedAt - decodeStarted, dispatchStartedMs: dispatchStarted).emit()
-                responseTrace.dispatched(childPid: responseChild, dispatchStartedMs: dispatchStarted, at: dispatchedAt).emit()
+                retirement = state
+                // Post-ACK retirement is a terminal waitpid-only wait; close both
+                // pipe DispatchSources immediately so child stdout EV_EOF cannot
+                // spin the main run loop while the child finishes vmspace_exit().
+                closeOutputDescriptor()
+                closeInputDescriptor()
+                pollRetiredExit(state, ackAcceptedAt: acceptedAt)
+                return
+            case .readResult(let response):
+                if session, let state = retirement {
+                    guard retirementNow() < state.deadlineMs else { faultInput(stage: "worker-retire-timeout"); return }
+                    continue // Validated old reply shape; never retain or deliver it.
+                }
+                guard let ticket, response.token == ticket.token else {
+                    fail("worker-response-invalid"); return
+                }
+                let responseTrace = readTrace
+                let responseChild = pid // The callback/retirement below can clear both.
+                if session {
+                    self.ticket = nil; readTrace = nil; idleUntil = clock.monotonicMs + 60_000
+                    if response.reason == "session-app-changed" || response.reason == "application-excluded" {
+                        if sessionPolicy?.inputText == true { retire() } else { cancel() }
+                    }
+                } else { readTrace = nil; cancel() }
+                let dispatchStarted = responseTrace == nil ? nil : clock.monotonicMs
+                completingTicket = ticket
+                defer { completingTicket = nil }
+                completed(response)
+                if let responseTrace, let frameReadyMs = observed.readyMs, let decodeMs = observed.decodeMs, let dispatchStarted {
+                    let dispatchedAt = clock.monotonicMs
+                    // New JSON/stderr work happens only AFTER the original callback.
+                    responseTrace.received(childPid: responseChild, frameBytes: observed.frameBytes, frameReadyMs: frameReadyMs,
+                        decodeMs: decodeMs, dispatchStartedMs: dispatchStarted).emit()
+                    responseTrace.dispatched(childPid: responseChild, dispatchStartedMs: dispatchStarted, at: dispatchedAt).emit()
+                }
+                if pid == 0 { return }
+            case .malformed:
+                if session, retirement != nil {
+                    faultInput(stage: "worker-retire-frame")
+                    return
+                }
+                fail("worker-response-invalid")
+                return
             }
-            if pid == 0 { return }
         }
         if eof {
             if session, let ticket, ticket.policy.inputText == true,
-               SystemCollectorClock().monotonicMs >= ticket.deadlineMonotonicMs {
+               clock.monotonicMs >= ticket.deadlineMonotonicMs {
                 readDeadlineReached(ticket)
                 if pid == 0 { return } // Exact expired ticket was sealed in the callback.
             }
             fail("worker-eof")
         }
     }
+
     private struct TimedOutWorker {
         let pid: pid_t
         let startedMs: Int64
@@ -351,14 +615,16 @@ final class WorkerManager {
         }
         return .interrupted
     }
+
     private func traceCleanup(_ outcome: String, _ child: TimedOutWorker, status: Int32? = nil, error: Int32? = nil) {
         guard CollectorDebugTrace.enabled else { return }
-        var numbers = ["childPid": Int64(child.pid), "elapsedMs": min(Int64(Int32.max), max(0, SystemCollectorClock().monotonicMs - child.startedMs))]
+        var numbers = ["childPid": Int64(child.pid), "elapsedMs": min(Int64(Int32.max), max(0, clock.monotonicMs - child.startedMs))]
         if let requestId = child.requestId { numbers["requestId"] = requestId }
         if let status { numbers["waitStatus"] = Int64(status) }
         if let error { numbers["errno"] = Int64(error) }
         CollectorDebugTrace.record("worker-read-timeout-cleanup", numbers: numbers, strings: ["outcome": outcome])
     }
+
     private static let terminalInputFailureReasons: Set<String> = [
         "input-monitoring-required",
         "input-monitoring-disabled",
@@ -371,16 +637,15 @@ final class WorkerManager {
     /// is never masked by a read deadline when `engine.tick()` precedes `poll()`.
     private func scanPendingBoundaryFramesBeforeAbort() -> Bool {
         if output >= 0 {
-            var chunk = [UInt8](repeating: 0, count: 4096)
             for _ in 0..<16 {
-                let count = Darwin.read(output, &chunk, chunk.count)
+                let count = Darwin.read(output, &readBuffer, readBuffer.count)
                 let readError = errno
                 if count > 0 {
                     guard bytes.count + count <= 65_536 else {
                         faultInput(stage: "worker-frame-budget")
                         return true
                     }
-                    bytes.append(contentsOf: chunk.prefix(count))
+                    bytes.append(contentsOf: readBuffer.prefix(count))
                 } else if count == 0 || readError == EAGAIN || readError == EWOULDBLOCK {
                     break
                 } else if readError == EINTR {
@@ -390,26 +655,28 @@ final class WorkerManager {
                 }
             }
         }
-        var frames: [Data] = []
+        var parsed: [WorkerPipeFrame] = []
         var searchStart = bytes.startIndex
         while let newline = bytes[searchStart...].firstIndex(of: 10) {
-            frames.append(Data(bytes[searchStart..<newline]))
+            let raw = Data(bytes[searchStart..<newline])
+            parsed.append(WorkerPipeFrame.parse(raw, session: true))
             searchStart = bytes.index(after: newline)
         }
-        for frame in frames {
-            if let message = try? JSONValue.parse(frame),
-               let reason = message["inputDisabled"]?.stringValue {
+        for frame in parsed {
+            switch frame {
+            case .inputDisabled(let reason):
                 faultInput(reason, stage: "worker-input-disabled")
                 return true
-            }
-            if let decoded = try? JSONDecoder().decode(ReadResult.self, from: frame),
-               let reason = decoded.reason,
-               Self.terminalInputFailureReasons.contains(reason) {
-                faultInput(reason, stage: "worker-input-disabled")
-                return true
+            case .readResult(let decoded):
+                if let reason = decoded.reason, Self.terminalInputFailureReasons.contains(reason) {
+                    faultInput(reason, stage: "worker-input-disabled")
+                    return true
+                }
+            default:
+                break
             }
         }
-        if frames.contains(where: { $0 == Data("{\"secureInput\":true}".utf8) }) {
+        if parsed.contains(where: { if case .secureInput = $0 { return true }; return false }) {
             cancel()
             secureInput()
             return true
@@ -418,7 +685,7 @@ final class WorkerManager {
     }
 
     func abortTimedOutRead(_ ticket: ReadTicket) -> ReadTimeoutCleanup {
-        let now = SystemCollectorClock().monotonicMs
+        let now = clock.monotonicMs
         let isActiveTicket = self.ticket == ticket
         let isLateCompletion = self.completingTicket == ticket
         guard now >= ticket.deadlineMonotonicMs, (isActiveTicket || isLateCompletion), retirement == nil,
@@ -443,9 +710,13 @@ final class WorkerManager {
         timedOutWorker = owned
         defer { cancelled?.emit() }
         let result = finishTimedOutWorker(owned, observed)
-        if result == .awaitingExit { traceCleanup("awaiting", owned) }
+        if result == .awaitingExit {
+            attachTimedOutExitSource(child: child)
+            traceCleanup("awaiting", owned)
+        }
         return result
     }
+
     private func finishTimedOutWorker(_ child: TimedOutWorker, _ result: TimeoutExit) -> ReadTimeoutCleanup {
         switch result {
         case .pending:
@@ -462,22 +733,23 @@ final class WorkerManager {
         case .interrupted:
             timeoutCleanup = .awaitingExit; return .awaitingExit
         case .unknown(let error):
-            timedOutWorker = nil; timeoutCleanup = .unconfirmed
+            timedOutWorker = nil; detachTimedOutExitSource(); timeoutCleanup = .unconfirmed
             traceCleanup("unconfirmed", child, error: error); return .unconfirmed
         case .exited(let status):
-            timedOutWorker = nil
+            timedOutWorker = nil; detachTimedOutExitSource()
             // waitpid's exact PID is authoritative; a vanilla exit/other
             // signal is never rewritten as a known deadline/watchdog exit.
             let inInitialFocus = child.progress?.endedInsideInitialFocus(deadlineMs: child.deadlineMs) == true
             CollectorDebugTrace.record("worker-reaped", numbers: ["childPid": Int64(child.pid), "waitStatus": Int64(status)], flags: ["forced": child.forced, "inInitialFocus": inInitialFocus])
             if let diagnostic = child.diagnostic {
                 child.progress?.snapshot(requestId: diagnostic.requestId, deadlineMs: diagnostic.deadlineMs,
-                    childPid: child.pid, nowMs: SystemCollectorClock().monotonicMs)?.emit()
+                    childPid: child.pid, nowMs: clock.monotonicMs)?.emit()
             }
+            let wait = POSIXWaitStatus(raw: status)
             // 70 was also used for unrelated errors. SessionTransport's
             // private deadline-only code is distinct from those exits.
-            let knownDeadlineExit = (status == SIGKILL && child.forced) || status == sessionReadDeadlineExit << 8
-            if SystemCollectorClock().monotonicMs - child.startedMs >= 1_000 {
+            let knownDeadlineExit = (wait.termSignal == SIGKILL && child.forced) || wait.exitCode == sessionReadDeadlineExit
+            if clock.monotonicMs - child.startedMs >= 1_000 {
                 // Owner must explicitly resume; we did eventually see the exact exit.
                 traceCleanup("unconfirmed", child, status: status); timeoutCleanup = .ineligible
             } else if !knownDeadlineExit {
@@ -488,18 +760,20 @@ final class WorkerManager {
             return timeoutCleanup
         }
     }
+
     func timedOutReadCleanup() -> ReadTimeoutCleanup {
         guard let child = timedOutWorker else { return timeoutCleanup }
         return finishTimedOutWorker(child, probeExit(child.pid))
     }
+
     private func sealWorker() {
+        detachChildEventSources()
         progressPage = nil
         pid = 0; ticket = nil; readTrace = nil
         session = false; sessionPolicy = nil; sessionEpoch = nil; idleUntil = 0; launchToken = nil; retirement = nil
-        if input >= 0 { close(input); input = -1 }
-        if output >= 0 { close(output); output = -1 }
         pending.removeAll(keepingCapacity: false); bytes.removeAll(keepingCapacity: false)
     }
+
     private func reapChildSynchronously(_ child: pid_t, progress: WorkerProgressPage?, snapshotTrace: WorkerReadTrace?) {
         // Kill first even if the provider is blocked inside synchronous AX IPC.
         // waitpid then reaps this exact child; do not merely discard its reply.
@@ -518,23 +792,25 @@ final class WorkerManager {
             // kill/exact-reap. Stale/invalid pages are diagnostic absence.
             if let snapshotTrace {
                 progress?.snapshot(requestId: snapshotTrace.requestId, deadlineMs: snapshotTrace.deadlineMs,
-                    childPid: child, nowMs: SystemCollectorClock().monotonicMs)?.emit()
+                    childPid: child, nowMs: clock.monotonicMs)?.emit()
             }
         } else {
             timeoutCleanup = .unconfirmed // Do not replace a worker whose exit could not be proved.
             CollectorDebugTrace.record("worker-retire-wait", numbers: ["childPid": Int64(child), "errno": Int64(errno)], stack: true)
         }
     }
+
     func cancel() {
         let cancelled: ReadHandoffRecord?
         if ticket != nil, let readTrace {
-            cancelled = readTrace.cancelled(childPid: pid, at: SystemCollectorClock().monotonicMs,
+            cancelled = readTrace.cancelled(childPid: pid, at: clock.monotonicMs,
                 pendingBytes: pending.count, bufferBytes: bytes.count)
         } else { cancelled = nil }
         defer { cancelled?.emit() } // Seal/close/kill/exact-reap precede new trace IO.
         let child = pid, progress = progressPage, snapshotTrace = readTrace
         let pendingTimedOut = timedOutWorker
         timedOutWorker = nil
+        detachTimedOutExitSource()
         sealWorker()
         if let pendingTimedOut {
             reapChildSynchronously(pendingTimedOut.pid, progress: pendingTimedOut.progress, snapshotTrace: pendingTimedOut.diagnostic)
@@ -543,99 +819,6 @@ final class WorkerManager {
             reapChildSynchronously(child, progress: progress, snapshotTrace: snapshotTrace)
         }
     }
-    deinit { cancel() }
-}
 
-func runWorker(_ options: CLIOptions) -> Int32 {
-    if options.sessionWorker { return runSessionWorker(options) }
-    let parent = getppid()
-    let clock = SystemCollectorClock()
-    let started = clock.monotonicMs
-    // Even a hard-killed serve process must not leave an AX child alive. This
-    // watchdog is not the AX thread and performs no GUI/session reads.
-    let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
-    watchdog.schedule(deadline: .now(), repeating: .milliseconds(20))
-    watchdog.setEventHandler {
-        if getppid() != parent || clock.monotonicMs - started > 5_500 { _exit(70) }
-    }
-    watchdog.resume()
-    defer { watchdog.cancel() }
-    var buffer = Data()
-    var chunk = [UInt8](repeating: 0, count: 4096)
-    while !buffer.contains(10) {
-        let n = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
-        guard n > 0, buffer.count + n <= 65_536 else { return 64 }
-        buffer.append(contentsOf: chunk.prefix(n))
-    }
-    guard buffer.last == 10, !buffer.dropLast().contains(10),
-          let parsed = try? JSONValue.parse(Data(buffer.dropLast())),
-          let request = try? JSONDecoder().decode(ReadTicket.self, from: parsed.canonicalData()),
-          request.token == ProcessInfo.processInfo.environment["DSH_COLLECTOR_WORKER_TOKEN"],
-          request.policy.enabled, request.policy.hasValidTextSettings,
-          request.policy.maxTextCodeUnits >= 1, request.policy.maxTextCodeUnits <= 8192,
-          request.deadlineMonotonicMs > clock.monotonicMs, request.deadlineMonotonicMs - clock.monotonicMs <= 5_000 else { return 64 }
-    if options.fixture && options.scenario == "workerhang" { while true { pause() } }
-    func failure(_ reason: String, _ code: ReadDiagnostic.Code) -> ReadResult {
-        ReadResult(token: request.token, reason: reason, diagnostic: ReadDiagnostic(code: code),
-                   captureStartMs: clock.unixMs, captureEndMs: clock.unixMs)
-    }
-    let result: ReadResult
-    if options.fixture {
-        result = BoundedTextReader().read(ticket: request, provider: SyntheticFieldProvider(options.scenario), clock: clock)
-    } else {
-        let assessment = desktopAssessment()
-        if assessment.isSecureInputOnly || IsSecureEventInputEnabled() {
-            result = failure("secure-input-active", .secureField)
-        } else if assessment.desktopStatus != .unlocked {
-            result = failure("desktop-unavailable", .desktopUnavailable)
-        } else if !AXIsProcessTrusted() {
-            result = failure("permission-denied", .accessibilityDenied)
-        } else if let running = NSWorkspace.shared.frontmostApplication, let applicationId = running.bundleIdentifier {
-            if case let .denied(reason, code) = ApplicationPolicy.evaluate(applicationId, policy: request.policy) {
-                result = failure(reason, code)
-            } else if !AppIdentityGate.permittedApplication(running, policy: request.policy) {
-                result = failure("policy-boundary", .browserExcluded)
-            } else if let app = AppIdentityGate.identity(running) {
-                let adapter = AppAdapterRegistry.shared.adapter(for: app.applicationId)
-                let provider = AXFieldProvider(
-                    expected: app,
-                    timeoutMs: request.policy.readTimeoutMs,
-                    policy: request.policy,
-                    adapter: adapter,
-                    privateState: AppIdentityGate.privateState(for: running)
-                )
-                var secureInputTriggered = false
-                provider.secureInput = { secureInputTriggered = true }
-                provider.deadlineMonotonicMs = request.deadlineMonotonicMs
-                var read = BoundedTextReader().read(ticket: request, provider: provider, clock: clock, staticTextProbe: adapter.spec.staticTextProbe)
-                if secureInputTriggered || IsSecureEventInputEnabled() {
-                    result = failure("secure-input-active", .secureField)
-                } else if provider.privateWindowBlocked {
-                    result = failure("policy-boundary", .browserExcluded)
-                } else {
-                    if read.application != nil { read.privateState = provider.privateState }
-                    result = read
-                }
-            } else { result = failure("policy-boundary", .applicationUnavailable) }
-        } else {
-            result = failure("policy-boundary", .applicationUnavailable)
-        }
-    }
-    let carriesMaterial = result.application != nil || result.text != nil || result.surface != nil || result.selection != nil
-    guard getppid() == parent, clock.monotonicMs < request.deadlineMonotonicMs,
-          options.fixture || !carriesMaterial || (desktopStatus() == .unlocked && !IsSecureEventInputEnabled() && AXIsProcessTrusted()),
-          var encoded = try? JSONEncoder().encode(result), encoded.count < 65_535 else { return 70 }
-    encoded.append(10)
-    // Worker output may block only until parent shutdown/deadline watchdog.
-    var offset = 0
-    while offset < encoded.count {
-        let (count, writeError): (Int, Int32) = encoded.withUnsafeBytes {
-            let n = Darwin.write(STDOUT_FILENO, $0.baseAddress!.advanced(by: offset), $0.count - offset)
-            return (n, errno)
-        }
-        if count > 0 { offset += count }
-        else if count < 0 && writeError == EINTR { continue }
-        else { return 74 }
-    }
-    return 0
+    deinit { cancel() }
 }
