@@ -117,16 +117,8 @@ test('navigation CLI rejects invalid arguments, malformed payloads, and oversize
   // 2 exact boundary size cases: 2048 bytes vs 2049 bytes.
   runNegative(binary, ['--navigate-source'], Buffer.alloc(2048, 0x20), 64, 'invalid-request');
   runNegative(binary, ['--navigate-source'], Buffer.alloc(2049, 0x20), 64, 'input-too-large');
-
-  // 1 closed fd 0 case: exec 0<&- genuinely closes stdin before exec'ing collector.
-  const closedInput = spawnSync('/bin/sh', ['-c', 'exec 0<&- ; exec "$1" --navigate-source', '_', binary], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 6_000,
-    killSignal: 'SIGKILL',
-  });
-  assert.equal(closedInput.status, 74);
-  assert.equal(closedInput.stderr.length, 0, closedInput.stderr.toString('utf8'));
-  assertRefusalReceipt(closedInput.stdout, 'input-unavailable');
+  // Closed fd 0 (`input-unavailable`, exit 74) and full non-blocking stdout pipe (exit 74)
+  // are tested via native Darwin posix_spawn in `SourceNavigationNegativeCLITests.swift` (no shell).
 });
 
 test('navigation CLI enforces stdin timeout and SIGTERM cancellation', opts, async () => {
@@ -222,128 +214,27 @@ test('navigation CLI exits with parent-unavailable when intermediary parent is S
   }
 });
 
-test('navigation CLI fails promptly with exit 74 on broken or full stdout pipes', opts, async () => {
+test('navigation CLI fails promptly with exit 74 on broken stdout pipe', opts, async () => {
   const binary = resolveCollectorBinary();
 
-  // Case 1: Broken stdout pipe (reader closed before collector writes receipt).
-  {
-    const child = spawn(binary, ['--navigate-source'], { stdio: ['pipe', 'pipe', 'pipe'] });
-    const stderrPromise = collectStream(child.stderr);
-    try {
-      const stdoutClosed = new Promise<void>((resolve) => child.stdout.once('close', resolve));
-      child.stdout.destroy();
-      await stdoutClosed;
-      const started = performance.now();
-      child.stdin.end('{}');
-      const exit = await waitForExit(child, 6_000);
-      const stderr = await stderrPromise;
-      assert.equal(exit.code, 74);
-      assert.equal(stderr.length, 0, stderr.toString('utf8'));
-      assert.ok(performance.now() - started < 3_000, 'broken stdout did not stop promptly');
-    } finally {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL');
-      }
-    }
-  }
-
-  // Case 2: Full non-blocking stdout pipe with unread buffer (exit 74 without blocking).
-  // Pipe the filler into `/bin/sleep 30` (which never reads fd 0) so no libuv stream
-  // ever drains a byte from the kernel pipe buffer before `binary` writes its receipt.
-  {
-    const fillerScript = [
-      'const { spawnSync } = require("node:child_process");',
-      'const fs = require("node:fs");',
-      'const { performance } = require("node:perf_hooks");',
-      '// Accessing process.stdout configures fd 1 with O_NONBLOCK via libuv.',
-      'void process.stdout.writable;',
-      'const big = Buffer.alloc(4096, 0x78);',
-      'const one = Buffer.alloc(1, 0x78);',
-      'for (const chunk of [big, one]) {',
-      '  while (true) {',
-      '    try {',
-      '      fs.writeSync(1, chunk);',
-      '    } catch (err) {',
-      '      if (err && (err.code === "EAGAIN" || err.code === "EWOULDBLOCK")) break;',
-      '      throw err;',
-      '    }',
-      '  }',
-      '}',
-      'const started = performance.now();',
-      'const res = spawnSync(process.argv[1], ["--navigate-source"], {',
-      '  input: "{}",',
-      '  stdio: ["pipe", 1, "pipe"],',
-      '  timeout: 6000,',
-      '  killSignal: "SIGKILL",',
-      '});',
-      'const payload = JSON.stringify({',
-      '  status: res.status,',
-      '  stderr: res.stderr ? res.stderr.toString("utf8") : "",',
-      '  elapsedMs: performance.now() - started,',
-      '});',
-      'fs.writeSync(3, payload + "\\n");',
-      'fs.closeSync(3);',
-    ].join('\n');
-
-    const holder = spawn(
-      '/bin/sh',
-      ['-c', '"$1" -e "$2" "$3" 3>&4 4>&- | { exec 4>&-; exec /bin/sleep 30; }', '_', process.execPath, fillerScript, binary],
-      { stdio: ['ignore', 'ignore', 'pipe', 'ignore', 'pipe'], detached: true },
-    );
-    const holderStderr = holder.stderr;
-    const reportStream = holder.stdio[4] as NodeJS.ReadableStream | null;
-    assert.ok(holderStderr && reportStream);
-    const holderStderrPromise = collectStream(holderStderr);
-    try {
-      const reportLine = await new Promise<string>((resolve, reject) => {
-        const chunks: Buffer[] = [];
-        const timer = setTimeout(() => reject(new Error('full-stdout filler timeout')), 10_000);
-        const onData = (chunk: Buffer | string) => {
-          chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-          const merged = Buffer.concat(chunks);
-          const nl = merged.indexOf(0x0a);
-          if (nl >= 0) {
-            clearTimeout(timer);
-            reportStream.off('data', onData);
-            resolve(merged.subarray(0, nl).toString('utf8'));
-          }
-        };
-        reportStream.on('data', onData);
-        reportStream.once('error', (err) => {
-          clearTimeout(timer);
-          reject(err);
-        });
-        reportStream.once('end', () => {
-          clearTimeout(timer);
-          resolve(Buffer.concat(chunks).toString('utf8').trim());
-        });
-      });
-      if (holder.pid) {
-        try {
-          process.kill(-holder.pid, 'SIGKILL');
-        } catch {
-          // Process group already exited.
-        }
-      }
-      await waitForExit(holder, 5_000);
-      const holderStderrBuf = await holderStderrPromise;
-      assert.ok(reportLine.length > 0, `filler produced no report; stderr=${holderStderrBuf.toString('utf8')}`);
-      const report = JSON.parse(reportLine) as {
-        status: number | null;
-        stderr: string;
-        elapsedMs: number;
-      };
-      assert.equal(report.status, 74);
-      assert.equal(report.stderr, '');
-      assert.ok(report.elapsedMs < 3_000, `blocked stdout did not stop promptly (${report.elapsedMs}ms)`);
-    } finally {
-      if (holder.pid && holder.exitCode === null && holder.signalCode === null) {
-        try {
-          process.kill(-holder.pid, 'SIGKILL');
-        } catch {
-          // Already exited.
-        }
-      }
+  // Broken stdout pipe (reader closed before collector writes receipt).
+  // Full non-blocking stdout pipe is covered via raw POSIX pipe(2) in `SourceNavigationNegativeCLITests.swift`.
+  const child = spawn(binary, ['--navigate-source'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const stderrPromise = collectStream(child.stderr);
+  try {
+    const stdoutClosed = new Promise<void>((resolve) => child.stdout.once('close', resolve));
+    child.stdout.destroy();
+    await stdoutClosed;
+    const started = performance.now();
+    child.stdin.end('{}');
+    const exit = await waitForExit(child, 6_000);
+    const stderr = await stderrPromise;
+    assert.equal(exit.code, 74);
+    assert.equal(stderr.length, 0, stderr.toString('utf8'));
+    assert.ok(performance.now() - started < 3_000, 'broken stdout did not stop promptly');
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
     }
   }
 });
