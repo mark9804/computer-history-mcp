@@ -2,7 +2,7 @@
 
 Desktop applications expose Accessibility (AX) trees with very different quirks: Electron editors require explicit AX activation, IM clients often report zero-length `AXStaticText` while holding text in bounded ranges, and complex apps bury primary content inside deep container chains.
 
-`computer-history-mcp` handles these differences with a **thin security kernel + two-tier `AppAdapter` meta-framework** in `native/macos/collector/Sources/CollectorCore/` (macOS Swift) and `native/windows/collector/src/` (Windows Rust).
+`computer-history-mcp` handles these differences with a **thin security kernel + two-tier `AppAdapter` meta-framework** in `native/macos/Sources/CollectorCore/` (macOS Swift 6) and `native/windows/collector/src/` (Windows Rust).
 
 ## Kernel Guarantees (Never Re-Implemented in Adapters)
 
@@ -18,55 +18,51 @@ Every adapter runs inside `SafeAXContext`. Privacy checks, metadata sanitization
    - **Single-Shot `StaticText` Fast Path**: `AXStaticText` leaves without reported lengths resolve in 0–1 IPC via `StaticTextFallback` (`safeTitle`/`safeDescription` -> bounded `AXValue`), with 9-attempt binary-search `StaticTextRangeProbe` fallback covering every length in `1...256`.
    - **`Return`-Triggered Fast Focused Read**: Pressing `Return` seals the input buffer immediately and signals a serial `.focusedFast` read (focused field + drained input only, skipping selection and surface tree traversal), then schedules a 200 ms `.full` surface refresh to capture the rendered update.
    - **Causal Input Drain Barrier**: Every verified `Session.read()` drain seals buffered `input.text` for the same verified context ahead of the enclosing `text.snapshot` / `surface.snapshot` via `InputTextReadGate.drainAtBarrier`, eliminating cross-read debounce timestamp inversions.
-   - **Geometry-Guided Pane Header Preservation**: When a focused tall content pane (`height >= 200`) sits `24–120 pt` below its split parent container, `WeightedSurfaceTraversal` runs a tightly bounded head-first lane (`<= 12` probes, `<= 2` title hits, skipping `AXToolbar`) to retain the active chat/pane header title ahead of deep message lists without app-specific DOM selectors.
+   - **Geometry-Guided Pane Header Preservation**: When an adapter opts in via `AppAdapterSpec.paneHeaderBand` (e.g. `PaneHeaderBandPolicy.chatHeader` on `qq` and `feishu`) and a focused tall content pane (`height >= 200`) sits `24–120 pt` below its split parent container, `WeightedSurfaceTraversal` runs a tightly bounded head-first lane (`<= 12` probes, `<= 2` title hits, skipping `AXToolbar`) to retain the active chat/pane header title ahead of deep message lists without app-specific DOM selectors.
 
 ## Built-In Adapters
 
-Ten built-in adapters ship under `native/macos/collector/Sources/CollectorCore/Adapters/` (macOS Swift: `DeclarativeAdapters.swift`, `WeChatAdapter.swift`, `FigmaAdapter.swift`, registered in `BuiltInAdapters.swift`) and `native/windows/collector/src/adapters/` (Windows Rust: `declarative.rs`, `wechat.rs`, `figma.rs`, kernel in `kernel.rs`, registered in `mod.rs`), mirroring 1:1 in `BUILT_IN_ADAPTERS` (`src/shared/app-policy.ts`) across both macOS bundle IDs and Windows application IDs (`.exe` basenames and UWP/MSIX Package Names):
+Ten built-in adapters ship under `native/macos/Sources/CollectorCore/Adapters/` (macOS Swift: `ReadBudget.swift`, `AppAdapterSpec.swift`, `SafeAXContext.swift`, `SurfaceCaptureRunner.swift`, data-table `DeclarativeAdapters.swift`, `AXSubtreeHelper.swift`, `WeChatAdapter.swift`, `FigmaAdapter.swift`, registered in `BuiltInAdapters.swift`) and `native/windows/collector/src/adapters/` (Windows Rust: `declarative.rs`, `wechat.rs`, `figma.rs`, kernel in `kernel.rs`, registered in `mod.rs`), generated from the single policy/adapter catalog `src/shared/policy/policy-catalog.json` (`BUILT_IN_ADAPTERS` in `src/shared/app-policy.ts` and `GeneratedPolicyCatalog` in Swift) across both macOS bundle IDs and Windows application IDs (`.exe` basenames and UWP/MSIX Package Names):
 
 | ID | Display Name | Mode | Target App Families (macOS & Windows) / Key Settings |
 |---|---|---|---|
 | `generic` | Generic Desktop Adapter | `fallback` | Fallback for unmatched apps (`pageSize: 8`) |
 | `vscode-family` | VSCode & Electron Editors | `declarative` | macOS: `com.google.antigravity`, `com.google.antigravity-ide`, VSCode, VSCode Insiders, Cursor, Windsurf; Windows: `antigravity.exe`, `antigravityide.exe`, `code.exe`, `code-insiders.exe`, `cursor.exe`, `windsurf.exe` (`.manualAccessibility`, `.allowUnfocusedWindow`, `.boundedRangeProbe(maxUnits: 256)`, `ignoredSubroles: ["AXApplicationStatus"]`, `collapseEmptyContainers: true`, PUA Codicon glyph filtering, `pageSize: 16`) |
-| `browser-family` | Web Browsers (Chromium & Firefox) | `declarative` | macOS: Chrome, Chrome Canary, Chromium, Brave, Edge, Arc, Dia, Vivaldi, Opera, Firefox, Nightly, Zen, Floorp, Comet, Atlas, Helium; Windows: `chrome.exe`, `chromium.exe`, `msedge.exe`, `brave.exe`, `vivaldi.exe`, `opera.exe`, `firefox.exe`, `zen.exe`, `floorp.exe`, `arc.exe`, `dia.exe`, `comet.exe` (`.manualAccessibility`, `.allowUnfocusedWindow`, `blockPrivateWindows: true`) |
+| `browser-family` | Web Browsers (Chromium & Firefox) | `declarative` | macOS: Chrome, Chrome Canary, Chromium, Brave, Edge, Arc, Dia, Vivaldi, Opera, Firefox, Nightly, Zen, Floorp, Comet, Atlas, Helium; Windows: `chrome.exe`, `chromium.exe`, `msedge.exe`, `brave.exe`, `vivaldi.exe`, `opera.exe`, `firefox.exe`, `zen.exe`, `floorp.exe`, `arc.exe`, `dia.exe`, `comet.exe` (`.manualAccessibility`, `.allowUnfocusedWindow`, `blockPrivateWindows: true`, `collapseEmptyContainers: true`) |
 | `terminal-family` | Terminals & CLI | `declarative` | macOS: Terminal, iTerm2, Ghostty, Warp, Kitty, WezTerm, Rio, Wave; Windows: `windowsterminal.exe`, `microsoft.windowsterminal`, `wt.exe`, `wezterm-gui.exe`, `alacritty.exe`, `warp.exe`, `waveterm.exe`, `rio.exe`, `conhost.exe`, `mintty.exe` (`.none`, `.allowTopLevelFallback`, `maxNodeTextUnits: 1024`) |
-| `qq` | Tencent QQ | `declarative` | `com.tencent.qq`, `qq.exe` (`.allowUnfocusedWindow`, `.boundedRangeProbe(maxUnits: 256)`) |
-| `feishu` | Feishu / Lark | `declarative` | `com.electron.lark`, `com.bytedance.feishu`, `feishu.exe`, `lark.exe` (`.manualAccessibility`, `.allowUnfocusedWindow`, `.boundedRangeProbe(maxUnits: 256)`) |
+| `qq` | Tencent QQ | `declarative` | `com.tencent.qq`, `qq.exe` (`.manualAccessibility`, `.allowUnfocusedWindow`, `.boundedRangeProbe(maxUnits: 256)`, `paneHeaderBand: .chatHeader`) |
+| `feishu` | Feishu / Lark | `declarative` | `com.electron.lark`, `com.bytedance.feishu`, `feishu.exe`, `lark.exe` (`.manualAccessibility`, `.allowUnfocusedWindow`, `.boundedRangeProbe(maxUnits: 256)`, `collapseEmptyContainers: true`, `paneHeaderBand: .chatHeader`) |
 | `wechat` | WeChat | `custom` | `com.tencent.xinWeChat`, `wechat.exe`, `weixin.exe` (`.none`, `.allowUnfocusedWindow`, custom `extractSurface` matching Qt 4.x `AXIdentifier` / Windows dotted `AutomationId` with tail-first `chat_message_list` and declarative fallback) |
-| `slack` | Slack | `declarative` | `com.tinyspeck.slackmacgap`, `slack.exe`, `91750d7e.slack` (`.manualAccessibility`, `.allowUnfocusedWindow`, `.boundedRangeProbe(maxUnits: 256)`) |
+| `slack` | Slack | `declarative` | `com.tinyspeck.slackmacgap`, `slack.exe`, `91750d7e.slack` (`.manualAccessibility`, `.allowUnfocusedWindow`, `.boundedRangeProbe(maxUnits: 256)`, `collapseEmptyContainers: true`) |
 | `typora` | Typora | `declarative` | `abnerworks.Typora`, `typora.exe` (`.enhancedUI`, `.allowUnfocusedWindow`, `pageSize: 16`, `maxNodeTextUnits: 512`) |
-| `figma` | Figma | `custom` | `com.figma.Desktop`, `figma.exe` (`.enhancedUI`, `.allowUnfocusedWindow`, `.boundedRangeProbe(maxUnits: 256)`, custom `extractSurface` prioritizing Tab Bar, `AXLandmarkMain` canvas selection, Right Inspector, and clipped Left Sidebar with declarative fallback on Home/File Browser) |
+| `figma` | Figma | `custom` | `com.figma.Desktop`, `figma.exe` (`.enhancedUI`, `.allowUnfocusedWindow`, `.boundedRangeProbe(maxUnits: 256)`, `collapseEmptyContainers: true`, custom `extractSurface` prioritizing Tab Bar, `AXLandmarkMain` canvas selection, Right Inspector, and clipped Left Sidebar with declarative fallback on Home/File Browser) |
 
 ---
 
-## Tier 1: Adding a Declarative Adapter in ~20 Lines of Swift
+## Tier 1: Adding a Declarative Adapter as a Data Entry
 
-Over 80% of application differences only require declaring an `AppAdapterSpec` in `Adapters/DeclarativeAdapters.swift` and registering it in `Adapters/BuiltInAdapters.swift`.
+Over 80% of application differences only require adding a `DeclarativeAdapter` static spec entry in `native/macos/Sources/CollectorCore/Adapters/DeclarativeAdapters.swift`, registering it in `BuiltInAdapters.swift`, and listing its bundle IDs in `src/shared/policy/policy-catalog.json` (regenerated via `node scripts/generate-policy.mjs`).
 
-### Example: Adding a Notion / Linear Adapter
+### Example: Adding a Linear Adapter
 
 ```swift
-// In native/macos/collector/Sources/CollectorCore/Adapters/DeclarativeAdapters.swift
+// In native/macos/Sources/CollectorCore/Adapters/DeclarativeAdapters.swift
 
-public struct LinearAdapter: AppAdapter {
-    public let spec = AppAdapterSpec(
-        id: "linear",
-        displayName: "Linear Desktop",
-        matchBundleIds: ["com.linear"],
-        activation: .manualAccessibility,              // Wake Chromium/Electron AX tree
-        windowAnchor: .allowTopLevelFallback,          // Keep window surface if focus transiently clears
-        staticTextProbe: .standard,                    // Use .boundedRangeProbe(maxUnits: 256) if AXNumberOfCharacters lies
-        preferredRoles: ["AXWebArea", "AXTextArea", "AXStaticText"],
-        ignoredRoles: ["AXMenuBar", "AXToolbar"],
-        pageSize: 16,
-        maxNodeTextUnits: 512
-    )
-
-    public init() {}
-}
+public static let linear = DeclarativeAdapter(spec: AppAdapterSpec(
+    id: "linear",
+    displayName: GeneratedPolicyCatalog.displayName(forAdapter: "linear", fallback: "Linear Desktop"),
+    matchBundleIds: GeneratedPolicyCatalog.bundleIds(forAdapter: "linear"),
+    activation: .manualAccessibility,              // Wake Chromium/Electron AX tree
+    windowAnchor: .allowTopLevelFallback,          // Keep window surface if focus transiently clears
+    staticTextProbe: .standard,                    // Use .boundedRangeProbe(maxUnits: 256) if AXNumberOfCharacters lies
+    preferredRoles: ["AXWebArea", "AXTextArea", "AXStaticText"],
+    ignoredRoles: ["AXMenuBar", "AXToolbar"],
+    pageSize: 16,
+    maxNodeTextUnits: 512
+))
 ```
 
-Then register `LinearAdapter()` in `BuiltInAdapters.specialized` (`Adapters/BuiltInAdapters.swift`) and add its metadata summary to `BUILT_IN_ADAPTERS` in `src/shared/app-policy.ts` so it appears in the Web Control Panel.
+Then register `DeclarativeAdapter.linear` in `BuiltInAdapters.specialized` (`Adapters/BuiltInAdapters.swift`) and add its entry to `src/shared/policy/policy-catalog.json` followed by `node scripts/generate-policy.mjs`.
 
 ### `AppAdapterSpec` Fields Reference
 
@@ -78,7 +74,10 @@ Then register `LinearAdapter()` in `BuiltInAdapters.specialized` (`Adapters/Buil
 | `preferredRoles` | `Set<String>` | Boost priority of document/chat roles during weighted traversal so deep content is reached before sidebars. |
 | `ignoredRoles` | `Set<String>` | Prune noisy chrome (`AXMenuBar`, `AXToolbar`, scroll bars) without wasting AX IPC calls. |
 | `ignoredSubroles` | `Set<String>` (default `[]`) | Prune noisy subrole subtrees such as VSCode's bottom extension status bar (`AXApplicationStatus`) without wasting AX IPC calls. |
-| `collapseEmptyContainers` | `Bool` (default `false`) | Collapse empty, unfocused wrapper containers (`AXGroup`, `AXScrollArea`, `AXSplitGroup`, `AXLayoutArea`) in output and re-parent retained descendants to the nearest retained ancestor (used by `vscode-family`). |
+| `collapseEmptyContainers` | `Bool` (default `false`) | Collapse empty, unfocused wrapper containers (`AXGroup`, `AXScrollArea`, `AXSplitGroup`, `AXLayoutArea`) in output and re-parent retained descendants to the nearest retained ancestor (used by `vscode-family`, `browser-family`, `feishu`, `slack`, and `figma`). |
+| `paneHeaderBand` | `PaneHeaderBandPolicy?` (default `nil`) | Opt-in geometry band (such as `.chatHeader` on `qq` and `feishu`) that prioritizes a split-pane top header band above tall content panes. |
+| `extraRolePolicies` | `[String: WeightedSurfaceRolePolicy]` (default `[:]`) | Opt-in non-text role policies (`.wrapper`, `.semantic`, `.composite`) for additional AX control roles (e.g., `AXSlider`) without affecting `generic`, granting `.text`, or weakening security role blocks. |
+| `extraObservedNotifications` | `[ObservedAXNotification]` (default `[]`) | Opt-in extra AX notifications (`.application`, `.window`, or `.focusedField` scope, capped at 8, excluding reserved focus/text/menu notifications) that strictly mark the session dirty under the shared observer deadline without reading values. |
 | `pageSize` | `Int` | Child pagination batch size per container query (typically `8`–`24`). |
 | `maxNodeTextUnits` | `Int` | Per-node UTF-16 truncation limit for value text and batched `AXTitle`/`AXDescription`/`AXURL` display text. |
 | `blockPrivateWindows` | `Bool` (default `false`) | Set `true` for browsers (also enforced automatically for known browser bundle families) to refuse private/incognito window titles before traversal. |
@@ -122,19 +121,19 @@ public struct WeChatAdapter: AppAdapter {
 
 ## Testing Your Adapter
 
-Add a unit test in `native/macos/collector/Tests/CollectorCoreTests/AppAdapterTests.swift` verifying:
+Add a unit test in `native/macos/Tests/CollectorCoreTests/AppAdapterTests.swift` verifying:
 1. `AppAdapterRegistry` resolves your target bundle ID to your adapter's `id`.
 2. Synthetic AX trees exercise your `windowAnchor`, `staticTextProbe`, or custom `extractSurface` path while respecting `ReadBudget` and protected-field rejection.
 
 Run:
 
 ```bash
-swift test --package-path native/macos/collector
+swift test --package-path native/macos
 ```
 
 ## Per-App Layout Guides (`layout-guides/`)
 
-Collector adapters capture raw evidence only; they do not inject semantic guesses (such as speaker identity or chat type) into stored records. When an application has useful spatial layout semantics or AX/UIA virtualization boundaries (such as QQ's two-column bubble alignment, Feishu/WeChat's single-column/full-width constraints, Figma's four-zone selection hierarchy in `figma.md`, or VSCode/Antigravity's multi-pane workbench and pruned status bar in `vscode-family.md`), document them in a plain Markdown guide under `layout-guides/<id>.md` with YAML frontmatter (`id`, `name`, `bundleIds`, `platform`, `summary`). All seven built-in guides (`_generic.md`, `feishu.md`, `figma.md`, `qq.md`, `slack.md`, `vscode-family.md`, and `wechat.md`) ship with `platform: all` and cover both macOS bundle IDs and Windows executable / MSIX package IDs. Users can also hot-drop overrides or custom app guides into `<dataDir>/layout-guides/*.md`.
+Collector adapters capture raw evidence only; they do not inject semantic guesses (such as speaker identity or chat type) into stored records. When an application has useful spatial layout semantics or AX/UIA virtualization boundaries (such as QQ's two-column bubble alignment, Feishu/WeChat's single-column/full-width constraints, Figma's four-zone selection hierarchy in `figma.md`, or VSCode/Antigravity's multi-pane workbench and pruned status bar in `vscode-family.md`), document them in a plain Markdown guide under `layout-guides/<id>.md` with YAML frontmatter (`id`, `name`, `bundleIds`, `platform`, `summary`). All ten built-in guides (`_generic.md`, `browser-family.md`, `feishu.md`, `figma.md`, `qq.md`, `slack.md`, `terminal-family.md`, `typora.md`, `vscode-family.md`, and `wechat.md`) ship with `platform: all` and cover both macOS bundle IDs and Windows executable / MSIX package IDs. Users can also hot-drop overrides or custom app guides into `<dataDir>/layout-guides/*.md`.
 
 The MCP server exposes these guides without bloating `history_layout` responses:
 - `initialize` advertises `capabilities.resources` and concise `instructions`.

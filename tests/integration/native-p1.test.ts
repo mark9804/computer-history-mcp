@@ -13,7 +13,7 @@ import { MemoryKeyProvider } from '../../src/storage/key-provider.ts';
 import { SegmentStore } from '../../src/storage/segment-store.ts';
 import type { TestContext } from 'node:test';
 
-const path = process.env.DSH_TEST_FIXTURE_HELPER;
+const path = process.env.COMPUTER_HISTORY_TEST_FIXTURE_HELPER ?? process.env.DSH_TEST_FIXTURE_HELPER;
 const policy: CapturePolicy = {
   enabled: true,
   allowedApplicationIds: ['test.allowed'],
@@ -26,7 +26,7 @@ const policy: CapturePolicy = {
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 async function fixture(t: TestContext, scenario = 'allowed') {
-  assert.ok(path, 'set DSH_TEST_FIXTURE_HELPER to run native synthetic fixture mode');
+  assert.ok(path, 'set COMPUTER_HISTORY_TEST_FIXTURE_HELPER to run native synthetic fixture mode');
   const binary = await realpath(path);
   const root = await realpath(await mkdtemp(join(tmpdir(), 'chmcp-p1-native-')));
   const store = await SegmentStore.open({

@@ -30,7 +30,7 @@ if (args.includes('--help')) {
   process.exit(0);
 }
 
-const testFiles = ['contract', 'privacy', 'server', 'integration'].flatMap((dir) =>
+const testFiles = ['contract', 'privacy', 'storage', 'server', 'integration'].flatMap((dir) =>
   readdirSync(join(root, 'tests', dir))
     .filter((name) => name.endsWith('.test.ts'))
     .sort()
@@ -56,7 +56,7 @@ const stages = [
     'release-native-fixture',
     process.execPath,
     ['--test', 'tests/integration/native-p1.test.ts'],
-    { DSH_TEST_FIXTURE_HELPER: join(root, 'native-bin/computer-history-collector') },
+    { COMPUTER_HISTORY_TEST_FIXTURE_HELPER: join(root, 'native-bin/computer-history-collector') },
   ],
 ];
 

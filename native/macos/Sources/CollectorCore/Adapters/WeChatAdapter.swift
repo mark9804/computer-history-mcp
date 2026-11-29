@@ -4,8 +4,8 @@ import Foundation
 public struct WeChatAdapter: AppAdapter {
     public let spec = AppAdapterSpec(
         id: "wechat",
-        displayName: "WeChat",
-        matchBundleIds: ["com.tencent.xinWeChat"],
+        displayName: GeneratedPolicyCatalog.displayName(forAdapter: "wechat", fallback: "WeChat"),
+        matchBundleIds: GeneratedPolicyCatalog.bundleIds(forAdapter: "wechat"),
         activation: .none,
         windowAnchor: .allowUnfocusedWindow,
         staticTextProbe: .boundedRangeProbe(maxUnits: 256),
@@ -22,6 +22,9 @@ public struct WeChatAdapter: AppAdapter {
         "AXButton", "AXToolbar", "AXMenuBar", "AXMenu", "AXMenuItem",
         "AXScrollBar", "AXImage", "AXTable", "AXOutline",
     ]
+    private static let leafRoles: Set<String> = [
+        "AXList", "AXStaticText", "AXTextArea", "AXTextField",
+    ]
 
     public init() {}
 
@@ -34,75 +37,55 @@ public struct WeChatAdapter: AppAdapter {
         var inputInfo: AXNodeInfo?
 
         // Check focused handle first when it directly identifies the chat input field.
-        if let focus = context.focus, let focusInfo = context.inspect(focus) {
-            if focusInfo.identifier == "chat_input_field" {
-                inputInfo = focusInfo
-            }
+        if let focus = context.focus, let focusInfo = context.inspect(focus),
+           focusInfo.identifier == "chat_input_field" {
+            inputInfo = focusInfo
         }
         if context.isAborted { return nil }
 
         // Shallow BFS locating right chat pane elements while skipping left nav and session_list.
-        var queue: [(handle: AXNodeHandle, depth: Int)] = [(context.root, 0)]
-        var visited: Set<AXNodeHandle> = [context.root]
-        var cursor = 0
-        var inspectedCount = 1
-
-        while cursor < queue.count,
-              inspectedCount < Self.maxLocatorVisits,
-              context.canContinue,
-              !(chatNameInfo != nil && messageListInfo != nil && inputInfo != nil) {
-            let entry = queue[cursor]
-            cursor += 1
-            let info: AXNodeInfo
-            if entry.handle == context.root {
-                info = rootInfo
-            } else {
-                inspectedCount += 1
-                guard let fresh = context.inspect(entry.handle) else { continue }
-                info = fresh
+        AXSubtreeHelper.boundedBFS(
+            context: context,
+            rootInfo: rootInfo,
+            maxDepth: Self.maxLocatorDepth,
+            maxVisits: Self.maxLocatorVisits
+        ) { info, _, isRoot in
+            if info.identifier == "session_list" || info.identifier == "virtual_cell" {
+                return .skipChildren
             }
-            if info.identifier == "session_list" || info.identifier == "virtual_cell" { continue }
-            if entry.handle != context.root, Self.skippedContainerRoles.contains(info.role) { continue }
-
+            if !isRoot, Self.skippedContainerRoles.contains(info.role) {
+                return .skipChildren
+            }
             switch info.identifier {
             case "current_chat_name_label":
                 chatNameInfo = info
-                continue
+                return (messageListInfo != nil && inputInfo != nil) ? .stop : .skipChildren
             case "big_title_line_h_view":
                 if info.role == "AXStaticText" {
                     fallbackTitleInfo = info
                     // Qt header views may expose current_chat_name_label as a child of AXStaticText.
-                    if chatNameInfo == nil, let nested = context.children(of: entry.handle, offset: 0, limit: 8) {
-                        for child in nested where visited.insert(child).inserted {
-                            queue.append((child, entry.depth + 1))
-                        }
+                    if chatNameInfo == nil, let nested = context.children(of: info.handle, offset: 0, limit: 8) {
+                        return .expandChildren(nested)
                     }
-                    continue
+                    return .skipChildren
                 }
             case "chat_message_list":
                 messageListInfo = info
-                continue
+                return (chatNameInfo != nil && inputInfo != nil) ? .stop : .skipChildren
             case "chat_input_field":
                 inputInfo = info
-                continue
+                return (chatNameInfo != nil && messageListInfo != nil) ? .stop : .skipChildren
             default:
                 break
             }
-
-            if chatNameInfo != nil && messageListInfo != nil && inputInfo != nil { break }
-            guard entry.depth < Self.maxLocatorDepth,
-                  info.childCount > 0,
-                  info.role != "AXList",
-                  info.role != "AXStaticText",
-                  info.role != "AXTextArea",
-                  info.role != "AXTextField" else { continue }
-
-            guard let children = context.children(of: entry.handle, offset: 0, limit: min(info.childCount, 32)) else { continue }
-            for child in children where visited.insert(child).inserted {
-                queue.append((child, entry.depth + 1))
+            if chatNameInfo != nil && messageListInfo != nil && inputInfo != nil {
+                return .stop
             }
+            if Self.leafRoles.contains(info.role) {
+                return .skipChildren
+            }
+            return .expand(limit: 32)
         }
-
         if context.isAborted { return nil }
 
         // Accept focused AXTextArea as input fallback only when chat_message_list confirms chat UI.
@@ -115,101 +98,97 @@ public struct WeChatAdapter: AppAdapter {
         // Fall back to standard weighted traversal if neither chat list nor chat input is present.
         guard messageListInfo != nil || inputInfo != nil else { return nil }
 
-        let maxNodes = min(96, max(1, context.maxOutputNodes))
-        var seen: Set<AXNodeHandle> = [context.root]
-        var focusAssigned = false
-        func makeNode(_ info: AXNodeInfo, parent: AXNodeHandle?, role: String, text: String?) -> CustomSurfaceNode {
-            let bounds = context.bounds(of: info.handle)
-            let isFocused = !focusAssigned && (context.focus.map { $0 == info.handle } ?? info.isFocused)
-            if isFocused { focusAssigned = true }
-            return CustomSurfaceNode(
-                handle: info.handle,
-                parent: parent,
-                role: role,
-                axRole: info.role,
-                text: text,
-                isFocused: isFocused,
-                observedAtMs: info.observedAtMs,
-                bounds: bounds?.bounds,
-                boundsObservedAtMs: bounds?.observedAtMs
-            )
-        }
-
-        func hasZeroSize(_ handle: AXNodeHandle) -> Bool {
-            guard let rect = context.bounds(of: handle)?.bounds else { return false }
-            return rect.width <= 0 || rect.height <= 0
-        }
-
-        var nodes: [CustomSurfaceNode] = [makeNode(rootInfo, parent: nil, role: "container", text: nil)]
+        var emitter = SurfaceNodeEmitter(context: context)
+        emitter.emit(rootInfo, parent: nil, role: "container", text: nil)
 
         if let titleInfo = chatNameInfo ?? fallbackTitleInfo,
-           nodes.count < maxNodes,
-           seen.insert(titleInfo.handle).inserted,
+           emitter.remainingSlots > 0,
+           !emitter.contains(titleInfo.handle),
            let titleText = context.text(of: titleInfo.handle),
            !titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            nodes.append(makeNode(titleInfo, parent: context.root, role: "text", text: titleText))
+            emitter.emit(titleInfo, parent: context.root, role: "text", text: titleText)
         }
 
-        let reserveInputSlot = (inputInfo != nil && !seen.contains(inputInfo!.handle)) ? 1 : 0
+        let reserveInputSlot = (inputInfo != nil && !emitter.contains(inputInfo!.handle)) ? 1 : 0
         var truncatedTail = false
 
-        if let listInfo = messageListInfo, nodes.count + reserveInputSlot < maxNodes {
-            let listParentReady = listInfo.handle == context.root || seen.insert(listInfo.handle).inserted
-            if listParentReady {
-                if listInfo.handle != context.root {
-                    nodes.append(makeNode(listInfo, parent: context.root, role: "container", text: nil))
-                }
-                let messageSlots = max(0, maxNodes - nodes.count - reserveInputSlot)
-                let tailLimit = min(Self.tailMessageLimit, listInfo.childCount)
-                if listInfo.childCount > tailLimit { truncatedTail = true }
-                if tailLimit > 0, messageSlots > 0, context.canContinue {
-                    let tailOffset = max(0, listInfo.childCount - tailLimit)
-                    if let tailChildren = context.children(of: listInfo.handle, offset: tailOffset, limit: tailLimit) {
-                        var collected: [CustomSurfaceNode] = []
-                        func appendTextLeaf(_ info: AXNodeInfo) {
-                            guard collected.count < messageSlots, seen.insert(info.handle).inserted,
-                                  let body = context.text(of: info.handle),
-                                  !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                            collected.append(makeNode(info, parent: listInfo.handle, role: "text", text: body))
-                        }
-                        for child in tailChildren.reversed() {
-                            guard collected.count < messageSlots, context.canContinue else {
-                                truncatedTail = true
-                                break
-                            }
-                            guard let childInfo = context.inspect(child),
-                                  childInfo.identifier != "virtual_cell",
-                                  !hasZeroSize(child) else { continue }
-                            if childInfo.role == "AXStaticText" {
-                                appendTextLeaf(childInfo)
-                            } else if childInfo.childCount > 0, !Self.skippedContainerRoles.contains(childInfo.role) {
-                                // Bounded unwrap for container-wrapped message cells (up to 8 children).
-                                guard let nested = context.children(of: child, offset: 0, limit: min(childInfo.childCount, 8)) else { continue }
-                                for sub in nested.reversed() {
-                                    guard collected.count < messageSlots, context.canContinue else {
-                                        truncatedTail = true
-                                        break
-                                    }
-                                    guard let subInfo = context.inspect(sub),
-                                          subInfo.identifier != "virtual_cell",
-                                          subInfo.role == "AXStaticText",
-                                          !hasZeroSize(sub) else { continue }
-                                    appendTextLeaf(subInfo)
-                                }
-                            }
-                        }
-                        nodes.append(contentsOf: collected.reversed())
-                    }
-                }
+        if let listInfo = messageListInfo, emitter.count + reserveInputSlot < emitter.maxNodes {
+            let listReady = listInfo.handle == context.root
+                || emitter.emit(listInfo, parent: context.root, role: "container", text: nil)
+            if listReady {
+                let messageSlots = max(0, emitter.maxNodes - emitter.count - reserveInputSlot)
+                truncatedTail = extractTailMessages(
+                    context: context,
+                    listInfo: listInfo,
+                    messageSlots: messageSlots,
+                    emitter: &emitter
+                )
             }
         }
 
-        if let inputInfo, nodes.count < maxNodes, seen.insert(inputInfo.handle).inserted {
+        if let inputInfo, emitter.remainingSlots > 0, !emitter.contains(inputInfo.handle) {
             let draft = context.text(of: inputInfo.handle)
-            nodes.append(makeNode(inputInfo, parent: context.root, role: "editable", text: draft))
+            emitter.emit(inputInfo, parent: context.root, role: "editable", text: draft)
         }
 
         if context.isAborted { return nil }
-        return CustomSurfaceResult(nodes: nodes, complete: false, missingReasons: truncatedTail ? ["tree-output-budget"] : [])
+        return CustomSurfaceResult(
+            nodes: emitter.nodes,
+            complete: false,
+            missingReasons: truncatedTail ? ["tree-output-budget"] : []
+        )
+    }
+
+    private func extractTailMessages(
+        context: SafeAXContext,
+        listInfo: AXNodeInfo,
+        messageSlots: Int,
+        emitter: inout SurfaceNodeEmitter
+    ) -> Bool {
+        let tailLimit = min(Self.tailMessageLimit, listInfo.childCount)
+        var truncated = listInfo.childCount > tailLimit
+        guard tailLimit > 0, messageSlots > 0, context.canContinue else { return truncated }
+        let tailOffset = max(0, listInfo.childCount - tailLimit)
+        guard let tailChildren = context.children(of: listInfo.handle, offset: tailOffset, limit: tailLimit) else {
+            return truncated
+        }
+        var collected: [CustomSurfaceNode] = []
+
+        func appendTextLeaf(_ info: AXNodeInfo) {
+            guard collected.count < messageSlots,
+                  emitter.reserve(info.handle),
+                  let body = context.text(of: info.handle),
+                  !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            collected.append(emitter.buildNode(info, parent: listInfo.handle, role: "text", text: body))
+        }
+
+        for child in tailChildren.reversed() {
+            guard collected.count < messageSlots, context.canContinue else {
+                truncated = true
+                break
+            }
+            guard let childInfo = context.inspect(child),
+                  childInfo.identifier != "virtual_cell",
+                  !emitter.hasZeroSize(child) else { continue }
+            if childInfo.role == "AXStaticText" {
+                appendTextLeaf(childInfo)
+            } else if childInfo.childCount > 0, !Self.skippedContainerRoles.contains(childInfo.role) {
+                // Bounded unwrap for container-wrapped message cells (up to 8 children).
+                guard let nested = context.children(of: child, offset: 0, limit: min(childInfo.childCount, 8)) else { continue }
+                for sub in nested.reversed() {
+                    guard collected.count < messageSlots, context.canContinue else {
+                        truncated = true
+                        break
+                    }
+                    guard let subInfo = context.inspect(sub),
+                          subInfo.identifier != "virtual_cell",
+                          subInfo.role == "AXStaticText",
+                          !emitter.hasZeroSize(sub) else { continue }
+                    appendTextLeaf(subInfo)
+                }
+            }
+        }
+        emitter.appendPrepared(Array(collected.reversed()))
+        return truncated
     }
 }

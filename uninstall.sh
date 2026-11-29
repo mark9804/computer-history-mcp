@@ -244,6 +244,7 @@ collect_data_dirs() {
     local uid
     uid="$(id -u)"
     LOCK_DIRS=(
+      "/private/tmp/computer-history-$uid"
       "/private/tmp/dsh-computer-history-$uid"
       "/private/tmp/dsh-computer-access-$uid"
     )

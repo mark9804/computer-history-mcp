@@ -479,7 +479,7 @@ final class EventDrivenRuntimeTests: XCTestCase {
         let body = """
         #!/bin/sh
         IFS= read -r line || exit 0
-        token="$DSH_COLLECTOR_WORKER_TOKEN"
+        token="$COMPUTER_HISTORY_WORKER_TOKEN"
         printf '{"token":"%s","reason":"focus-unavailable","captureStartMs":100,"captureEndMs":100}\\n' "$token"
         """
         try body.write(to: script, atomically: true, encoding: .utf8)
@@ -523,7 +523,7 @@ final class EventDrivenRuntimeTests: XCTestCase {
         let body = """
         #!/bin/sh
         IFS= read -r req || exit 0
-        token="$DSH_COLLECTOR_WORKER_TOKEN"
+        token="$COMPUTER_HISTORY_WORKER_TOKEN"
         printf '{"token":"%s","reason":"focus-unavailable","captureStartMs":100,"captureEndMs":100}\\n' "$token"
         IFS= read -r retireLine || exit 0
         retireToken=$(printf '%s' "$retireLine" | sed -n 's/.*"retire":"\\([^"]*\\)".*/\\1/p')
@@ -583,8 +583,8 @@ final class EventDrivenRuntimeTests: XCTestCase {
     func testCLIOptionsPreservesWorkerParentPidAndRejectedConfigureDoesNotMutateMaxPending() throws {
         // R2-P1-2: Worker CLI parsing preserves the validated `--parent-pid`.
         let token = UUID().uuidString
-        setenv("DSH_COLLECTOR_WORKER_TOKEN", token, 1)
-        defer { unsetenv("DSH_COLLECTOR_WORKER_TOKEN") }
+        setenv("COMPUTER_HISTORY_WORKER_TOKEN", token, 1)
+        defer { unsetenv("COMPUTER_HISTORY_WORKER_TOKEN") }
         let ppid = getppid()
         if isatty(STDIN_FILENO) == 0 && isatty(STDOUT_FILENO) == 0 && ppid > 1 {
             let parsed = CLIOptions.parse([

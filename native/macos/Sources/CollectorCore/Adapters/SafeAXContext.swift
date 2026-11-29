@@ -1,0 +1,571 @@
+import Foundation
+
+public enum AXBackendInspection {
+    case allowed(
+        role: String,
+        subrole: TextSecurityGate.SubroleRead,
+        protectedContent: TextSecurityGate.ProtectedContentRead,
+        childCount: Int,
+        isFocused: Bool,
+        observedAtMs: Int64,
+        isEnabled: Bool? = nil,
+        displayText: String? = nil,
+        windowTitle: String? = nil,
+        absoluteRect: SurfaceAbsoluteRect? = nil,
+        identifier: String? = nil,
+        label: String? = nil
+    )
+    case pruned(WeightedSurfaceTraversalReason)
+    case fatal(SurfaceReadFailure)
+}
+
+public enum AXBackendTextRead {
+    case text(value: String, complete: Bool, reasons: [String])
+    case unavailable(reasons: [String])
+    case fatal(SurfaceReadFailure)
+}
+
+/// Platform backend supplying raw element observations behind `SafeAXContext` invariants.
+public protocol AXSurfaceBackend: AnyObject {
+    func bindSurfaceContext(_ context: SafeAXContext?)
+    func verifyDesktopAndApplication() -> SurfaceReadFailure?
+    func inspectBackendNode(_ index: Int, isRoot: Bool) -> AXBackendInspection
+    func parentBackendNode(of index: Int) -> Int?
+    func childrenBackendPage(of index: Int, expectedRole: String, offset: Int, limit: Int) -> WeightedSurfaceChildrenRead<Int>
+    func readBackendNodeText(_ index: Int, expectedRole: String, maxUnits: Int, staticTextProbe: StaticTextPolicy) -> AXBackendTextRead
+    func readBackendNodeBounds(_ index: Int, windowRect: SurfaceAbsoluteRect) -> (SurfaceBounds, Int64)?
+    func readBackendWindowRect() -> SurfaceAbsoluteRect?
+    func verifyFinalSurfaceBoundary() -> SurfaceReadFailure?
+    func resolveRegionParentRoot() -> Int?
+}
+
+public extension AXSurfaceBackend {
+    func bindSurfaceContext(_ context: SafeAXContext?) {}
+    func resolveRegionParentRoot() -> Int? { nil }
+}
+
+/// Kernel-enforced AX execution context. No adapter can bypass app denylist, desktop/Secure Input,
+/// password/protected field blocking, or `ReadBudget` limits.
+public final class SafeAXContext {
+    private struct VerifiedNode {
+        let role: String
+        let subrole: TextSecurityGate.SubroleRead
+        let safeSubrole: String?
+        let protectedContent: TextSecurityGate.ProtectedContentRead
+        let childCount: Int
+        let isFocused: Bool
+        let observedAtMs: Int64
+        let isEnabled: Bool?
+        let displayText: String?
+        let absoluteRect: SurfaceAbsoluteRect?
+        let identifier: String?
+        let label: String?
+    }
+
+    private enum NodeGateOutcome {
+        case allowed(VerifiedNode)
+        case pruned(WeightedSurfaceTraversalReason)
+        case aborted
+    }
+
+    public let application: ApplicationIdentity
+    public let policy: CapturePolicy
+    public let spec: AppAdapterSpec
+    public let scope: String
+    public let maxOutputNodes: Int
+    public private(set) var root: AXNodeHandle
+    public let focus: AXNodeHandle?
+    public private(set) var budget: ReadBudget
+    public let clock: CollectorClock
+    public let isBrowserCandidate: Bool
+
+    /// Strongly held only for the active capture scope and cleared via `detachBackend()`
+    /// on runner exit. `AXSurfaceBackendSession` holds `SafeAXContext` weakly, preventing cycles.
+    private var backend: (any AXSurfaceBackend)?
+    private var callCeilingOverride: Int?
+    private var deadlineOverrideMs: Int64?
+    internal private(set) var abortFailure: SurfaceReadFailure?
+    internal private(set) var extraReasons = Set<String>()
+    internal private(set) var inspectedNodes: [AXNodeHandle: AXNodeInfo] = [:]
+    internal private(set) var sampledBounds: [AXNodeHandle: (SurfaceBounds, Int64)] = [:]
+    internal private(set) var chargedDisplayText: [AXNodeHandle: String] = [:]
+    internal var initialWindowRect: SurfaceAbsoluteRect?
+
+    public init(
+        application: ApplicationIdentity,
+        policy: CapturePolicy,
+        spec: AppAdapterSpec,
+        scope: String,
+        maxOutputNodes: Int = 96,
+        root: AXNodeHandle = AXNodeHandle(index: 0),
+        focus: AXNodeHandle? = nil,
+        budget: ReadBudget,
+        clock: CollectorClock,
+        backend: AXSurfaceBackend,
+        isBrowserCandidate: Bool = false
+    ) {
+        self.application = application
+        self.policy = policy
+        self.spec = spec
+        self.scope = scope
+        self.maxOutputNodes = min(96, max(1, maxOutputNodes))
+        self.root = root
+        self.focus = focus
+        self.budget = budget
+        self.clock = clock
+        self.backend = backend
+        self.isBrowserCandidate = isBrowserCandidate
+    }
+
+    public var isAborted: Bool { abortFailure != nil }
+
+    public var effectiveDeadlineMs: Int64 {
+        min(budget.activeDeadlineMs, deadlineOverrideMs ?? Int64.max)
+    }
+
+    public var canContinue: Bool {
+        guard abortFailure == nil, !budget.textViolated, backend != nil else { return false }
+        let now = clock.monotonicMs
+        let limit = min(budget.activeCallLimit, callCeilingOverride ?? Int.max)
+        return now < effectiveDeadlineMs && budget.calls < limit
+    }
+
+    @discardableResult
+    public func recordBackendCalls(_ count: Int = 1) -> Bool {
+        guard abortFailure == nil, !budget.textViolated else { return false }
+        let now = clock.monotonicMs
+        guard now < effectiveDeadlineMs else {
+            if !budget.isFinalValidation { extraReasons.insert("tree-time-budget") }
+            return false
+        }
+        if let ceiling = callCeilingOverride, budget.calls + count > ceiling {
+            return false
+        }
+        let ok = budget.consumeCalls(count, nowMs: now)
+        if !ok && !budget.isFinalValidation {
+            extraReasons.insert("tree-call-budget")
+        }
+        return ok
+    }
+
+    @discardableResult
+    public func recordBackendText(_ units: Int, requested: Int? = nil) -> Bool {
+        let ok = budget.consumeText(units, requested: requested)
+        if !ok { abort(.boundaryUnverified) }
+        return ok
+    }
+
+    internal func detachBackend() {
+        backend = nil
+        inspectedNodes.removeAll()
+        sampledBounds.removeAll()
+        chargedDisplayText.removeAll()
+    }
+
+    private func verifyKernelGates() -> Bool {
+        guard abortFailure == nil, !budget.textViolated, let backend else { return false }
+        guard policy.enabled,
+              ApplicationPolicy.allows(application.applicationId, policy: policy),
+              BrowserGate.allows(application.applicationId, policy: policy, isBrowserCandidate: isBrowserCandidate) else {
+            abort(.securityExcluded)
+            return false
+        }
+        if let failure = backend.verifyDesktopAndApplication() {
+            abort(failure)
+            return false
+        }
+        return true
+    }
+
+    internal func abort(_ failure: SurfaceReadFailure) {
+        var diagnostics = SurfaceReadDiagnostics()
+        if let existing = abortFailure { diagnostics.note(existing) }
+        diagnostics.note(failure)
+        abortFailure = diagnostics.failure ?? failure
+        inspectedNodes.removeAll()
+        sampledBounds.removeAll()
+        chargedDisplayText.removeAll()
+    }
+
+    internal func withPreparationWindow<T>(maxCalls: Int, maxDurationMs: Int64, _ body: () -> T) -> T {
+        let savedCeiling = callCeilingOverride
+        let savedDeadline = deadlineOverrideMs
+        let now = clock.monotonicMs
+        callCeilingOverride = min(budget.activeCallLimit, budget.calls + max(0, maxCalls))
+        deadlineOverrideMs = min(budget.activeDeadlineMs, now + max(0, maxDurationMs))
+        defer {
+            callCeilingOverride = savedCeiling
+            deadlineOverrideMs = savedDeadline
+        }
+        return body()
+    }
+
+    internal func promoteRegionRootIfApplicable() {
+        guard scope == "region", inspectedNodes.isEmpty, verifyKernelGates(), canContinue, let backend else { return }
+        let before = budget.calls
+        if let parentIndex = backend.resolveRegionParentRoot() {
+            if budget.calls == before { _ = recordBackendCalls(1) }
+            root = AXNodeHandle(index: parentIndex)
+        }
+    }
+
+    internal func sampleWindowRect() -> SurfaceAbsoluteRect? {
+        guard verifyKernelGates(), canContinue, let backend else { return nil }
+        let before = budget.calls
+        let rect = backend.readBackendWindowRect()
+        if budget.calls == before { _ = recordBackendCalls(1) }
+        return abortFailure == nil ? rect : nil
+    }
+
+    internal func beginFinalValidation() {
+        callCeilingOverride = nil
+        deadlineOverrideMs = nil
+        budget.beginFinalValidation()
+    }
+
+    /// Unified kernel inspection and pre-read privacy gate shared by traversal,
+    /// text reads, and future non-text control-state read primitives.
+    private func fetchAndGateNode(_ node: AXNodeHandle, enforceIgnoredFilter: Bool) -> NodeGateOutcome {
+        guard verifyKernelGates() else { return .aborted }
+        guard canContinue else {
+            return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
+        }
+        guard let backend else { return .pruned(.providerRefused) }
+        let isRoot = node == root
+        let before = budget.calls
+        let outcome = backend.inspectBackendNode(node.index, isRoot: isRoot)
+        if budget.calls == before, !recordBackendCalls(1) {
+            return .pruned(.workBudget)
+        }
+        switch outcome {
+        case .fatal(let failure):
+            abort(failure)
+            return .aborted
+        case .pruned(let reason):
+            return .pruned(reason)
+        case let .allowed(role, subrole, protectedContent, childCount, isFocused, observedAtMs, isEnabled, displayText, windowTitle, absoluteRect, identifier, label):
+            if isRoot,
+               BrowserGate.shouldBlockPrivateWindows(applicationId: application.applicationId, spec: spec, isBrowserCandidate: isBrowserCandidate),
+               let title = windowTitle,
+               BrowserGate.isPrivateWindowTitle(title) {
+                abort(.securityExcluded)
+                return .aborted
+            }
+            if role == "AXSecureTextField" || protectedContent == .value(true) {
+                if isRoot || node == focus {
+                    abort(.securityExcluded)
+                    return .aborted
+                }
+                return .pruned(.securityPruned)
+            }
+            if case .value(let sub) = subrole, TextSecurityGate.isSensitiveSubrole(sub) {
+                if isRoot || node == focus {
+                    abort(.securityExcluded)
+                    return .aborted
+                }
+                return .pruned(.securityPruned)
+            }
+            guard TextSecurityGate.mayTraverse(subrole: subrole, protectedContent: protectedContent) else {
+                if isRoot {
+                    abort(.boundaryUnverified)
+                    return .aborted
+                }
+                return .pruned(.securityPruned)
+            }
+            let safeSubrole: String?
+            if case .value(let sub) = subrole, !sub.isEmpty {
+                safeSubrole = sub
+            } else {
+                safeSubrole = nil
+            }
+            if enforceIgnoredFilter, !isRoot, !isFocused,
+               spec.ignoredRoles.contains(role)
+                || (safeSubrole.map { spec.ignoredSubroles.contains($0) } ?? false) {
+                return .pruned(.unsupportedRole)
+            }
+            return .allowed(VerifiedNode(
+                role: role,
+                subrole: subrole,
+                safeSubrole: safeSubrole,
+                protectedContent: protectedContent,
+                childCount: childCount,
+                isFocused: isFocused,
+                observedAtMs: observedAtMs,
+                isEnabled: isEnabled,
+                displayText: displayText,
+                absoluteRect: absoluteRect,
+                identifier: identifier,
+                label: label
+            ))
+        }
+    }
+
+    public func inspect(_ node: AXNodeHandle) -> AXNodeInfo? {
+        switch inspectForTraversal(node) {
+        case .allowed:
+            return inspectedNodes[node]
+        case .pruned:
+            return nil
+        }
+    }
+
+    internal func inspectForTraversal(_ node: AXNodeHandle) -> WeightedSurfaceInspection {
+        let verified: VerifiedNode
+        switch fetchAndGateNode(node, enforceIgnoredFilter: true) {
+        case .aborted:
+            return .pruned(.securityPruned)
+        case .pruned(let reason):
+            return .pruned(reason)
+        case .allowed(let value):
+            verified = value
+        }
+
+        var boundedDisplayText: String? = chargedDisplayText[node]
+        if boundedDisplayText == nil,
+           let raw = verified.displayText,
+           !raw.isEmpty,
+           !isPrivateUseOnlyText(raw),
+           SafeAXDisplayText.allowedRoles.contains(verified.role) {
+            let cap = min(spec.maxNodeTextUnits, budget.remainingTextUnits)
+            if cap > 0,
+               let sliced = boundedUTF16Slice(raw, start: 0, length: min(raw.utf16.count, cap)),
+               !sliced.isEmpty {
+                if budget.consumeText(sliced.utf16.count, requested: cap) {
+                    boundedDisplayText = sliced
+                    chargedDisplayText[node] = sliced
+                }
+            } else if cap == 0 {
+                extraReasons.insert("text-budget")
+            }
+        }
+        let safeLabel = SafeAXDisplayText.label(
+            title: verified.label,
+            description: boundedDisplayText,
+            maxUnits: spec.maxNodeTextUnits
+        )
+        var relativeBounds: SurfaceBounds?
+        if let rect = verified.absoluteRect,
+           let windowRect = initialWindowRect,
+           let relative = rect.relative(to: windowRect) {
+            sampledBounds[node] = (relative, verified.observedAtMs)
+            relativeBounds = relative
+        }
+        inspectedNodes[node] = AXNodeInfo(
+            handle: node,
+            role: verified.role,
+            childCount: verified.childCount,
+            isFocused: verified.isFocused,
+            observedAtMs: verified.observedAtMs,
+            identifier: verified.identifier,
+            subrole: verified.safeSubrole,
+            label: safeLabel
+        )
+        return .allowed(WeightedSurfaceMetadata(
+            role: verified.role,
+            childCount: verified.childCount,
+            isFocused: verified.isFocused,
+            observedAtMs: verified.observedAtMs,
+            isEnabled: verified.isEnabled,
+            displayText: boundedDisplayText,
+            bounds: relativeBounds,
+            subrole: verified.safeSubrole
+        ))
+    }
+
+    public func parent(of node: AXNodeHandle) -> AXNodeHandle? {
+        guard verifyKernelGates(), canContinue, let backend else { return nil }
+        let before = budget.calls
+        guard let parentIndex = backend.parentBackendNode(of: node.index) else {
+            if budget.calls == before { _ = recordBackendCalls(1) }
+            return nil
+        }
+        if budget.calls == before, !recordBackendCalls(1) { return nil }
+        return abortFailure == nil ? AXNodeHandle(index: parentIndex) : nil
+    }
+
+    public func children(of node: AXNodeHandle, offset: Int = 0, limit: Int? = nil) -> [AXNodeHandle]? {
+        switch childrenForTraversal(of: node, offset: offset, limit: limit ?? spec.pageSize) {
+        case .values(let handles): return handles
+        case .unavailable: return nil
+        }
+    }
+
+    internal func childrenForTraversal(of node: AXNodeHandle, offset: Int, limit: Int) -> WeightedSurfaceChildrenRead<AXNodeHandle> {
+        guard verifyKernelGates() else { return .unavailable(.securityPruned) }
+        guard offset >= 0, limit > 0 else { return .unavailable(.inconsistentChildren) }
+        guard canContinue else {
+            return .unavailable(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
+        }
+        guard let backend else { return .unavailable(.providerRefused) }
+        let expectedInfo: AXNodeInfo
+        if let cached = inspectedNodes[node] {
+            expectedInfo = cached
+        } else if let fresh = inspect(node) {
+            expectedInfo = fresh
+        } else {
+            return .unavailable(.securityPruned)
+        }
+        let clampedLimit = min(64, limit)
+        let before = budget.calls
+        let page = backend.childrenBackendPage(of: node.index, expectedRole: expectedInfo.role, offset: offset, limit: clampedLimit)
+        if budget.calls == before, !recordBackendCalls(1) {
+            return .unavailable(.workBudget)
+        }
+        if abortFailure != nil { return .unavailable(.securityPruned) }
+        switch page {
+        case .unavailable(let reason):
+            return .unavailable(reason)
+        case .values(let rawHandles):
+            guard rawHandles.count <= clampedLimit else { return .unavailable(.inconsistentChildren) }
+            return .values(rawHandles.map(AXNodeHandle.init(index:)))
+        }
+    }
+
+    public func text(of node: AXNodeHandle, maxUnits: Int? = nil) -> String? {
+        readText(of: node, maxUnits: maxUnits)?.text
+    }
+
+    public func readText(of node: AXNodeHandle, maxUnits: Int? = nil) -> (text: String, complete: Bool, reasons: [String])? {
+        let verified: VerifiedNode
+        switch fetchAndGateNode(node, enforceIgnoredFilter: false) {
+        case .aborted:
+            return nil
+        case .pruned(let reason):
+            switch reason {
+            case .workBudget: extraReasons.insert("tree-call-budget")
+            case .timeBudget: extraReasons.insert("tree-time-budget")
+            case .securityPruned: extraReasons.insert("node-security-excluded")
+            default: extraReasons.insert("node-text-unavailable")
+            }
+            return nil
+        case .allowed(let value):
+            verified = value
+        }
+
+        if let prior = inspectedNodes[node], prior.role != verified.role {
+            if node == root { abort(.boundaryMismatch) }
+            else { extraReasons.insert("node-role-changed") }
+            return nil
+        }
+        let security = TextSecurityGate.classifyMetadata(
+            role: verified.role,
+            subrole: verified.subrole,
+            protectedContent: verified.protectedContent,
+            policy: policy
+        )
+        guard ["AXTextField", "AXTextArea", "AXStaticText"].contains(verified.role),
+              policy.allows(security) else {
+            extraReasons.insert("node-security-excluded")
+            return nil
+        }
+
+        let safeLabel = SafeAXDisplayText.label(
+            title: verified.label,
+            description: chargedDisplayText[node],
+            maxUnits: spec.maxNodeTextUnits
+        )
+        inspectedNodes[node] = AXNodeInfo(
+            handle: node,
+            role: verified.role,
+            childCount: verified.childCount,
+            isFocused: verified.isFocused,
+            observedAtMs: verified.observedAtMs,
+            identifier: verified.identifier,
+            subrole: verified.safeSubrole,
+            label: safeLabel
+        )
+
+        let nodeLimit = min(maxUnits ?? (scope == "window" ? spec.maxNodeTextUnits : budget.maxTextUnits), budget.remainingTextUnits)
+        guard nodeLimit > 0 else {
+            extraReasons.insert("text-budget")
+            return nil
+        }
+        guard canContinue, let backend else { return nil }
+
+        let beforeCalls = budget.calls
+        let beforeText = budget.textUnits
+        let result = backend.readBackendNodeText(
+            node.index,
+            expectedRole: verified.role,
+            maxUnits: nodeLimit,
+            staticTextProbe: spec.staticTextProbe
+        )
+        if budget.calls == beforeCalls, !recordBackendCalls(1) { return nil }
+
+        switch result {
+        case .fatal(let failure):
+            abort(failure)
+            return nil
+        case .unavailable(let reasons):
+            extraReasons.formUnion(reasons)
+            return nil
+        case let .text(value, complete, reasons):
+            if budget.textUnits == beforeText {
+                guard recordBackendText(value.utf16.count, requested: nodeLimit) else { return nil }
+            } else if value.utf16.count > nodeLimit || budget.textViolated {
+                abort(.boundaryUnverified)
+                return nil
+            }
+            guard verifyKernelGates() else { return nil }
+            extraReasons.formUnion(reasons)
+            if let windowRect = initialWindowRect, canContinue {
+                if let rect = verified.absoluteRect, let relative = rect.relative(to: windowRect) {
+                    sampledBounds[node] = (relative, verified.observedAtMs)
+                } else {
+                    let beforeBoundsCalls = budget.calls
+                    if let sampled = backend.readBackendNodeBounds(node.index, windowRect: windowRect) {
+                        if budget.calls == beforeBoundsCalls { _ = recordBackendCalls(1) }
+                        sampledBounds[node] = sampled
+                    } else {
+                        extraReasons.insert("geometry-unavailable")
+                    }
+                }
+            }
+            return (value, complete, reasons)
+        }
+    }
+
+    /// Returns already-charged display text (such as `AXWebArea` title + URL) or charges
+    /// and bounds the node's pre-fetched, security-gated `label` against `ReadBudget`.
+    public func displayText(of node: AXNodeHandle, maxUnits: Int? = nil) -> String? {
+        guard abortFailure == nil, !budget.textViolated else { return nil }
+        if let existing = chargedDisplayText[node] {
+            return existing
+        }
+        guard let raw = inspectedNodes[node]?.label, !raw.isEmpty else { return nil }
+        let cap = min(maxUnits ?? spec.maxNodeTextUnits, budget.remainingTextUnits)
+        guard cap > 0 else {
+            extraReasons.insert("text-budget")
+            return nil
+        }
+        guard let sliced = boundedUTF16Slice(raw, start: 0, length: min(raw.utf16.count, cap)),
+              !sliced.isEmpty else { return nil }
+        guard budget.consumeText(sliced.utf16.count, requested: cap) else {
+            abort(.boundaryUnverified)
+            return nil
+        }
+        chargedDisplayText[node] = sliced
+        return sliced
+    }
+
+    public func bounds(of node: AXNodeHandle) -> (bounds: SurfaceBounds, observedAtMs: Int64)? {
+        if let cached = sampledBounds[node] {
+            return (cached.0, cached.1)
+        }
+        guard let windowRect = initialWindowRect, verifyKernelGates(), canContinue, inspectedNodes[node] != nil, let backend else {
+            return nil
+        }
+        let before = budget.calls
+        guard let sampled = backend.readBackendNodeBounds(node.index, windowRect: windowRect) else {
+            extraReasons.insert("geometry-unavailable")
+            return nil
+        }
+        if budget.calls == before, !recordBackendCalls(1) { return nil }
+        sampledBounds[node] = sampled
+        return (sampled.0, sampled.1)
+    }
+
+    internal func noteExtraReason(_ reason: String) {
+        extraReasons.insert(reason)
+    }
+}

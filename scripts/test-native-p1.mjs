@@ -53,12 +53,14 @@ if (process.platform === 'darwin') {
   const build = spawnSync('swift', ['build', '--package-path', 'native/macos', '--show-bin-path'], { encoding: 'utf8' });
   if (build.status !== 0) { process.stderr.write(build.stderr); process.exit(build.status ?? 1); }
   const helper = join(build.stdout.trim(), 'computer-history-collector');
-  const navigation = spawnSync('python3', ['scripts/test-source-navigation-negative.py', '--binary', helper], { stdio: 'inherit' });
-  if (navigation.status !== 0) process.exit(navigation.status ?? 1);
-  const processes = spawnSync('python3', ['native/macos/Tests/fixture_process.py', helper], { stdio: 'inherit' });
-  if (processes.status !== 0) process.exit(processes.status ?? 1);
-  const result = spawnSync(process.execPath, ['--test', 'tests/integration/native-p1.test.ts'], { stdio: 'inherit', env: { ...process.env, DSH_TEST_FIXTURE_HELPER: helper } });
-  process.exit(result.status ?? 1);
+  const env = { ...process.env, COMPUTER_HISTORY_TEST_FIXTURE_HELPER: helper };
+  runInherit(process.execPath, [
+    '--test',
+    'tests/integration/source-navigation-negative.test.ts',
+    'tests/integration/fixture-process.test.ts',
+    'tests/integration/native-p1.test.ts',
+  ], env);
+  process.exit(0);
 } else if (process.platform === 'win32') {
   const cargo = resolveCargo();
   const workspaceManifest = 'native/windows/Cargo.toml';
@@ -107,7 +109,7 @@ if (process.platform === 'darwin') {
   const result = spawnSync(process.execPath, ['--test', 'tests/integration/native-p1.test.ts'], {
     cwd: root,
     stdio: 'inherit',
-    env: { ...cargo.env, DSH_TEST_FIXTURE_HELPER: helper },
+    env: { ...cargo.env, COMPUTER_HISTORY_TEST_FIXTURE_HELPER: helper },
   });
   process.exit(result.status ?? 1);
 } else {

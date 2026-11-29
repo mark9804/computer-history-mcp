@@ -1,11 +1,12 @@
 import XCTest
 import Foundation
+import ApplicationServices
 @testable import CollectorCore
 @testable import CollectorRuntime
 
 final class AXSurfaceCaptureTests: XCTestCase {
-    private let genericId = GenericAdapter().spec.id
-    private let vscodeId = VSCodeFamilyAdapter().spec.id
+    private let genericId = DeclarativeAdapter.generic.spec.id
+    private let vscodeId = DeclarativeAdapter.vscodeFamily.spec.id
 
     private func capture(_ adapterId: String, child: Int = 2, text: String = "synthetic") -> AXSurfaceCaptureValue<Int> {
         .init(
@@ -98,5 +99,63 @@ final class AXSurfaceCaptureTests: XCTestCase {
         var allocations = 0
         XCTAssertNil(invalid.materializeNodes(nodeID: { _ in allocations += 1; return "id" }))
         XCTAssertEqual(allocations, 0)
+    }
+
+    func testExtraObservedNotificationsScopeDeduplicateFilterReservedAndStayDirtyOnly() {
+        let specs: [ObservedAXNotification] = [
+            ObservedAXNotification(scope: .application, name: "AXApplicationShown"),
+            ObservedAXNotification(scope: .window, name: "AXLayoutChanged"),
+            ObservedAXNotification(scope: .window, name: "AXLayoutChanged"), // duplicate
+            ObservedAXNotification(scope: .focusedField, name: "AXTitleChanged"),
+            ObservedAXNotification(scope: .application, name: kAXMenuOpenedNotification), // reserved
+            ObservedAXNotification(scope: .window, name: kAXFocusedWindowChangedNotification), // reserved
+        ]
+
+        // When window & field are present, each scope resolves to its matching handle with duplicates and reserved names filtered.
+        let full = AXSessionObserver.resolveExtraNotifications(
+            from: specs,
+            application: 100,
+            window: 200,
+            field: 300,
+            equal: ==
+        )
+        XCTAssertEqual(full.map(\.0), [100, 200, 300])
+        XCTAssertEqual(full.map(\.1), ["AXApplicationShown", "AXLayoutChanged", "AXTitleChanged"])
+
+        // When window and field are absent, only application-scoped notifications resolve.
+        let appOnly = AXSessionObserver.resolveExtraNotifications(
+            from: specs,
+            application: 100,
+            window: nil,
+            field: nil,
+            equal: ==
+        )
+        XCTAssertEqual(appOnly.map(\.0), [100])
+        XCTAssertEqual(appOnly.map(\.1), ["AXApplicationShown"])
+
+        // Extra notifications strictly mark dirty (focusChanged == false), never reset focus or fire menu callbacks when disabled.
+        var invalidations: [Bool] = []
+        var menuCallbacks = 0
+        let observer = AXSessionObserver(callbacks: .init(
+            markOperation: { _, _ in },
+            onInvalidate: { focusChanged in invalidations.append(focusChanged) },
+            onMenuOpened: { _ in menuCallbacks += 1 },
+            onMenuClosed: { _ in menuCallbacks += 1 },
+            onMenuSelectionChanged: { _ in menuCallbacks += 1 },
+            fetchMenuBarHandles: { _, _, _ in (nil, nil) },
+            hasMenuBar: { false },
+            needsMenuBarHandles: { false },
+            setMenuBarHandles: { _, _ in },
+            detachMenuObservers: { _, _ in },
+            onObserverReleased: {}
+        ))
+        let element = AXUIElementCreateSystemWide()
+        observer.handleCallback(element: element, notification: "AXLayoutChanged")
+        observer.handleCallback(element: element, notification: "AXTitleChanged")
+        observer.handleCallback(element: element, notification: kAXMenuOpenedNotification)
+        observer.handleCallback(element: element, notification: kAXFocusedWindowChangedNotification)
+
+        XCTAssertEqual(menuCallbacks, 0, "Menu callbacks must not fire when menuActionsEnabled is false")
+        XCTAssertEqual(invalidations, [false, false, true])
     }
 }

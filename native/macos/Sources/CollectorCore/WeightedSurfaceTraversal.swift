@@ -1,5 +1,5 @@
-///Exploration reason codes for bounded surface tree traversal.
-public enum WeightedSurfaceTraversalReason: String, CaseIterable, Equatable {
+/// Exploration reason codes for bounded surface tree traversal.
+public enum WeightedSurfaceTraversalReason: String, CaseIterable, Equatable, Sendable {
     case workBudget = "weighted-work-budget"
     case probeBudget = "tree-probe-budget"
     case pendingBudget = "tree-pending-budget"
@@ -15,7 +15,7 @@ public enum WeightedSurfaceTraversalReason: String, CaseIterable, Equatable {
     case anchorParentUnconfirmed = "tree-anchor-parent-unconfirmed"
 }
 
-public enum WeightedSurfaceRolePolicy: Equatable {
+public enum WeightedSurfaceRolePolicy: Equatable, Sendable {
     case text
     case wrapper
     case semantic
@@ -208,8 +208,8 @@ private struct PaneHeaderBand {
     let minY: Double
     let maxY: Double
     let maxDepth: Int
-    let maxProbes: Int = 12
-    let maxTextHits: Int = 2
+    let maxProbes: Int
+    let maxTextHits: Int
     var probesUsed = 0
     var textHits = 0
 
@@ -235,6 +235,17 @@ private struct WeightedSurfaceObservation<Handle: Hashable> {
 }
 
 public enum WeightedSurfaceTraversal {
+    public static func isForbiddenExtraRole(_ role: String) -> Bool {
+        let normalized = role.lowercased()
+        return normalized.isEmpty
+            || normalized == "axsecuretextfield"
+            || normalized == "axpasswordfield"
+            || normalized == "axprotectedcontent"
+            || normalized.contains("password")
+            || normalized.contains("secure")
+            || normalized.contains("protected")
+    }
+
     public static func rolePolicy(for role: String) -> WeightedSurfaceRolePolicy? {
         switch role {
         case "AXTextField", "AXTextArea", "AXStaticText":
@@ -250,6 +261,23 @@ public enum WeightedSurfaceTraversal {
         }
     }
 
+    /// Resolves built-in role policies first, then optional non-text adapter
+    /// extensions. Adapters can never override built-in roles, grant `.text`,
+    /// or allow password/protected/secure roles.
+    public static func rolePolicy(
+        for role: String,
+        extraRolePolicies: [String: WeightedSurfaceRolePolicy]
+    ) -> WeightedSurfaceRolePolicy? {
+        if let builtIn = rolePolicy(for: role) { return builtIn }
+        guard !extraRolePolicies.isEmpty,
+              !isForbiddenExtraRole(role),
+              let extra = extraRolePolicies[role],
+              extra != .text else {
+            return nil
+        }
+        return extra
+    }
+
     static func run<Handle: Hashable>(
         root: Handle,
         limits: WeightedSurfaceTraversalLimits = .init(),
@@ -257,6 +285,8 @@ public enum WeightedSurfaceTraversal {
         ignoredRoles: Set<String> = [],
         ignoredSubroles: Set<String> = [],
         collapseEmptyContainers: Bool = false,
+        paneHeaderBand: PaneHeaderBandPolicy? = nil,
+        extraRolePolicies: [String: WeightedSurfaceRolePolicy] = [:],
         preparationWork: Int = 0,
         preparationProbes: Int = 0,
         focusAnchors: SurfaceFocusAnchorPlan<Handle>? = nil,
@@ -266,367 +296,415 @@ public enum WeightedSurfaceTraversal {
         shouldContinue: () -> Bool = { true },
         shouldContinueAfterWork: (() -> Bool)? = nil
     ) -> WeightedSurfaceTraversalResult<Handle> {
-        func acceptsCompletedWork() -> Bool {
-            if let shouldContinueAfterWork { return shouldContinueAfterWork() }
-            return shouldContinue()
+        var session = TraversalSession(
+            root: root,
+            limits: limits,
+            preferredRoles: preferredRoles,
+            ignoredRoles: ignoredRoles,
+            ignoredSubroles: ignoredSubroles,
+            collapseEmptyContainers: collapseEmptyContainers,
+            paneHeaderBandPolicy: paneHeaderBand,
+            extraRolePolicies: extraRolePolicies,
+            preparationWork: preparationWork,
+            preparationProbes: preparationProbes,
+            focusAnchors: focusAnchors
+        )
+        if preparationWork < 0 || preparationProbes < 0 {
+            session.note(.providerRefused)
+            return WeightedSurfaceTraversalResult(nodes: [], reasons: session.reasons, complete: false, counters: session.counters)
         }
+        session.seedAnchors()
+        session.stepWorkQueue(
+            inspect: inspect,
+            children: children,
+            text: text,
+            shouldContinue: shouldContinue,
+            acceptsCompletedWork: { shouldContinueAfterWork?() ?? shouldContinue() }
+        )
+        return session.selectAndPruneOutput()
+    }
+}
 
-        var reasons: [WeightedSurfaceTraversalReason] = []
-        var counters = WeightedSurfaceTraversalCounters()
-        var queue: [WeightedSurfaceJob<Handle>] = []
-        var discovered: Set<Handle> = []
-        var observations: [WeightedSurfaceObservation<Handle>] = []
-        var priorityBurst = 0
-        var observationsByHandle: [Handle: Int] = [:]
-        var seeded = Set<Handle>()
-        var confirmedSeedParents = Set<Handle>()
-        var compositeDepth: [Handle: Int] = [:]
-        var contexts: [Handle: Int] = [:]
-        var frontiers: [Int: SurfaceChildFrontier] = [:]
-        var headerBand: PaneHeaderBand?
+/// Stateful per-run driver splitting bounded traversal into three explicit stages:
+/// `seedAnchors` -> `stepWorkQueue` -> `selectAndPruneOutput`.
+private struct TraversalSession<Handle: Hashable> {
+    let root: Handle
+    let limits: WeightedSurfaceTraversalLimits
+    let preferredRoles: Set<String>
+    let ignoredRoles: Set<String>
+    let ignoredSubroles: Set<String>
+    let collapseEmptyContainers: Bool
+    let paneHeaderBandPolicy: PaneHeaderBandPolicy?
+    let extraRolePolicies: [String: WeightedSurfaceRolePolicy]
+    let anchors: SurfaceFocusAnchorPlan<Handle>?
+    let contentFirst: Bool
 
-        let anchors = focusAnchors.flatMap { plan in
+    var reasons: [WeightedSurfaceTraversalReason] = []
+    var counters = WeightedSurfaceTraversalCounters()
+    var queue: [WeightedSurfaceJob<Handle>] = []
+    var discovered: Set<Handle> = []
+    var observations: [WeightedSurfaceObservation<Handle>] = []
+    var priorityBurst = 0
+    var observationsByHandle: [Handle: Int] = [:]
+    var seeded = Set<Handle>()
+    var confirmedSeedParents = Set<Handle>()
+    var compositeDepth: [Handle: Int] = [:]
+    var contexts: [Handle: Int] = [:]
+    var frontiers: [Int: SurfaceChildFrontier] = [:]
+    var headerBand: PaneHeaderBand?
+
+    init(
+        root: Handle,
+        limits: WeightedSurfaceTraversalLimits,
+        preferredRoles: Set<String>,
+        ignoredRoles: Set<String>,
+        ignoredSubroles: Set<String>,
+        collapseEmptyContainers: Bool,
+        paneHeaderBandPolicy: PaneHeaderBandPolicy?,
+        extraRolePolicies: [String: WeightedSurfaceRolePolicy],
+        preparationWork: Int,
+        preparationProbes: Int,
+        focusAnchors: SurfaceFocusAnchorPlan<Handle>?
+    ) {
+        self.root = root
+        self.limits = limits
+        self.preferredRoles = preferredRoles
+        self.ignoredRoles = ignoredRoles
+        self.ignoredSubroles = ignoredSubroles
+        self.collapseEmptyContainers = collapseEmptyContainers
+        self.paneHeaderBandPolicy = paneHeaderBandPolicy
+        self.extraRolePolicies = extraRolePolicies
+        self.anchors = focusAnchors.flatMap { plan in
             plan.root == root && plan.nodes.first?.handle == root && plan.nodes.last?.handle == plan.focus &&
                 plan.nodes.count <= limits.maxDepth + 1 && plan.nodes.count <= limits.maxPending &&
                 plan.work <= limits.maxWork && plan.probes <= limits.maxProbes &&
                 plan.work == preparationWork && plan.probes == preparationProbes ? plan : nil
         }
-        let contentFirst = anchors != nil
-        counters.work = min(limits.maxWork, max(0, preparationWork))
-        counters.probes = min(limits.maxProbes, max(0, preparationProbes))
-
-        func note(_ reason: WeightedSurfaceTraversalReason) {
-            if !reasons.contains(reason) { reasons.append(reason) }
-        }
-        func spend(_ cost: Int) -> Bool {
-            guard cost >= 0, cost <= limits.maxWork - counters.work else {
-                note(.workBudget)
-                return false
-            }
-            counters.work += cost
-            return true
-        }
-        func enqueue(_ work: WeightedSurfaceWork<Handle>, priority: Int) -> Bool {
-            guard queue.count < limits.maxPending else {
-                note(.pendingBudget)
-                return false
-            }
-            queue.append(WeightedSurfaceJob(work: work, priority: priority))
-            counters.peakPending = max(counters.peakPending, queue.count)
-            return true
-        }
-        func roleBoost(_ role: String) -> Int {
-            preferredRoles.contains(role) ? 40 : 0
-        }
-        func pagePriority(_ metadata: WeightedSurfaceMetadata) -> Int {
-            let base: Int
-            if metadata.isFocused { base = 70 }
-            else if metadata.childCount == 1 { base = 60 }
-            else { base = 30 }
-            return base + roleBoost(metadata.role)
-        }
-        func contextPriority(_ context: Int, fallback: Int) -> Int {
-            context > 0 ? 80 + min(20, fallback / 3) : fallback
-        }
-        func childPagePriority(_ observation: WeightedSurfaceObservation<Handle>, continuation: Bool = false) -> Int {
-            let fallback = continuation ? (20 + roleBoost(observation.metadata.role)) : pagePriority(observation.metadata)
-            if contentFirst {
-                return SurfaceTextCoverage.priority(
-                    depth: observation.depth,
-                    context: observation.focusContext > 0,
-                    compositeAncestors: observation.compositeAncestors + (rolePolicy(for: observation.metadata.role) == .composite ? 1 : 0),
-                    fallback: fallback
-                )
-            }
-            return contextPriority(observation.focusContext, fallback: fallback)
-        }
-
-        if preparationWork < 0 || preparationProbes < 0 {
-            note(.providerRefused)
-            return WeightedSurfaceTraversalResult(nodes: [], reasons: reasons, complete: false, counters: counters)
-        }
+        self.contentFirst = self.anchors != nil
+        self.counters.work = min(limits.maxWork, max(0, preparationWork))
+        self.counters.probes = min(limits.maxProbes, max(0, preparationProbes))
         if preparationWork > limits.maxWork { note(.workBudget) }
         if preparationProbes > limits.maxProbes { note(.probeBudget) }
+    }
 
+    // MARK: - Stage 1: Anchor Seeding
+
+    mutating func seedAnchors() {
         if limits.maxOutputNodes == 0 {
             note(.outputBudget)
-        } else if let anchors {
-            for (depth, anchor) in anchors.nodes.enumerated() {
-                let index = observations.count
-                observations.append(.init(
-                    handle: anchor.handle,
-                    parent: nil,
-                    metadata: anchor.metadata,
-                    depth: depth,
-                    focusContext: anchors.nodes.count,
-                    compositeAncestors: 0,
-                    inHeaderBand: false
-                ))
-                observationsByHandle[anchor.handle] = index
-                seeded.insert(anchor.handle)
-                discovered.insert(anchor.handle)
-                counters.maxDepth = max(counters.maxDepth, depth)
-                counters.maxFanout = max(counters.maxFanout, anchor.metadata.childCount)
-                counters.inspectedChildren += anchor.metadata.childCount
+            return
+        }
+        guard let anchors else {
+            if enqueue(.inspect(root, parent: nil, depth: 0), priority: 30) {
+                discovered.insert(root)
             }
-            // Detect the closest enclosing pane header band above the main content container
-            // (e.g. QQ chat-header / Feishu chatContainer__headerWrapper) from cached geometry.
-            for childIndex in stride(from: observations.count - 1, through: 1, by: -1) {
-                let parentIndex = childIndex - 1
-                let parent = observations[parentIndex]
-                let child = observations[childIndex]
-                guard parent.metadata.childCount >= 2,
-                      let parentBounds = parent.metadata.bounds,
-                      let childBounds = child.metadata.bounds,
-                      childBounds.height >= 200 else { continue }
-                let headerHeight = childBounds.y - parentBounds.y
-                if headerHeight >= 24 && headerHeight <= 120 {
-                    headerBand = PaneHeaderBand(
-                        parentIndex: parentIndex,
-                        minY: parentBounds.y - 4,
-                        maxY: childBounds.y + 8,
-                        maxDepth: parent.depth + 6
-                    )
-                    break
+            return
+        }
+        for (depth, anchor) in anchors.nodes.enumerated() {
+            let index = observations.count
+            observations.append(.init(
+                handle: anchor.handle,
+                parent: nil,
+                metadata: anchor.metadata,
+                depth: depth,
+                focusContext: anchors.nodes.count,
+                compositeAncestors: 0,
+                inHeaderBand: false
+            ))
+            observationsByHandle[anchor.handle] = index
+            seeded.insert(anchor.handle)
+            discovered.insert(anchor.handle)
+            counters.maxDepth = max(counters.maxDepth, depth)
+            counters.maxFanout = max(counters.maxFanout, anchor.metadata.childCount)
+            counters.inspectedChildren += anchor.metadata.childCount
+        }
+        if let policy = paneHeaderBandPolicy {
+            detectPaneHeaderBand(using: policy)
+        }
+        counters.sampledNodes = observations.count
+        for index in observations.indices.reversed() {
+            let observation = observations[index]
+            if resolveRolePolicy(for: observation.metadata.role)?.readsText == true {
+                _ = enqueue(.text(index), priority: observation.metadata.isFocused ? 13_000 : 12_000)
+                if observation.metadata.childCount > 0 { note(.inconsistentChildren) }
+            } else if observation.metadata.childCount > 0 {
+                if observation.depth == limits.maxDepth {
+                    note(.depthBudget)
+                } else {
+                    let priority = headerBand?.parentIndex == index ? 11_600 : childPagePriority(observation)
+                    _ = enqueue(.children(index, offset: 0), priority: priority)
                 }
             }
-            counters.sampledNodes = observations.count
-            for index in observations.indices.reversed() {
-                let observation = observations[index]
-                if rolePolicy(for: observation.metadata.role)?.readsText == true {
-                    _ = enqueue(.text(index), priority: observation.metadata.isFocused ? 13_000 : 12_000)
-                    if observation.metadata.childCount > 0 { note(.inconsistentChildren) }
-                } else if observation.metadata.childCount > 0 {
-                    if observation.depth == limits.maxDepth { note(.depthBudget) }
-                    else {
-                        let priority = headerBand?.parentIndex == index ? 11_600 : childPagePriority(observation)
-                        _ = enqueue(.children(index, offset: 0), priority: priority)
-                    }
-                }
-            }
-        } else if enqueue(.inspect(root, parent: nil, depth: 0), priority: 30) {
-            discovered.insert(root)
         }
+    }
 
-        func effectivePriority(_ job: WeightedSurfaceJob<Handle>) -> Int {
-            if case let .inspect(_, _, depth, headerCandidate) = job.work,
-               headerCandidate, headerBand?.active != true {
-                return 8_000 + min(64, max(0, depth)) * 30
+    private mutating func detectPaneHeaderBand(using policy: PaneHeaderBandPolicy) {
+        guard observations.count >= 2 else { return }
+        for childIndex in stride(from: observations.count - 1, through: 1, by: -1) {
+            let parentIndex = childIndex - 1
+            let parent = observations[parentIndex]
+            let child = observations[childIndex]
+            guard parent.metadata.childCount >= 2,
+                  let parentBounds = parent.metadata.bounds,
+                  let childBounds = child.metadata.bounds,
+                  childBounds.height >= policy.minContentHeight else { continue }
+            let headerHeight = childBounds.y - parentBounds.y
+            if headerHeight >= policy.minHeaderHeight && headerHeight <= policy.maxHeaderHeight {
+                headerBand = PaneHeaderBand(
+                    parentIndex: parentIndex,
+                    minY: parentBounds.y - policy.topTolerance,
+                    maxY: childBounds.y + policy.bottomTolerance,
+                    maxDepth: parent.depth + policy.maxRelativeDepth,
+                    maxProbes: policy.maxProbes,
+                    maxTextHits: policy.maxTextHits
+                )
+                break
             }
-            return job.priority
         }
+    }
 
+    // MARK: - Stage 2: Priority Work Queue
+
+    mutating func stepWorkQueue(
+        inspect: (Handle) -> WeightedSurfaceInspection,
+        children: (Handle, Int, Int) -> WeightedSurfaceChildrenRead<Handle>,
+        text: (Handle) -> SurfaceNodeRead?,
+        shouldContinue: () -> Bool,
+        acceptsCompletedWork: () -> Bool
+    ) {
         while !queue.isEmpty {
             guard shouldContinue() else { note(.timeBudget); break }
-            var selected = 0
-            if priorityBurst < limits.maxPriorityBurst {
-                var selectedPriority = effectivePriority(queue[0])
-                for index in queue.indices.dropFirst() {
-                    let candidatePriority = effectivePriority(queue[index])
-                    if candidatePriority > selectedPriority {
-                        selected = index
-                        selectedPriority = candidatePriority
-                    }
-                }
-            }
-            priorityBurst = selected == 0 ? 0 : priorityBurst + 1
-            let job = queue.remove(at: selected)
+            let job = dequeueNextJob()
             switch job.work {
             case let .inspect(handle, parent, depth, headerCandidate):
-                guard depth <= limits.maxDepth else { note(.depthBudget); continue }
-                guard counters.probes < limits.maxProbes else { note(.probeBudget); continue }
-                guard spend(1) else { continue }
-                counters.probes += 1
-                let inspection = inspect(handle)
-                guard acceptsCompletedWork() else { note(.timeBudget); continue }
-                let metadata: WeightedSurfaceMetadata
-                switch inspection {
-                case let .pruned(reason): note(reason); continue
-                case let .allowed(value): metadata = value
-                }
-                let insideHeader: Bool
-                if headerCandidate,
-                   let band = headerBand,
-                   band.active,
-                   depth <= band.maxDepth,
-                   metadata.role != "AXToolbar",
-                   band.contains(metadata.bounds) {
-                    headerBand?.probesUsed += 1
-                    insideHeader = true
-                } else {
-                    insideHeader = false
-                }
-                if depth > 0, !metadata.isFocused,
-                   ignoredRoles.contains(metadata.role)
-                    || (metadata.subrole.map { ignoredSubroles.contains($0) } ?? false) {
-                    note(.unsupportedRole)
-                    continue
-                }
-                guard let policy = rolePolicy(for: metadata.role) else { note(.unsupportedRole); continue }
-                guard (0...1_000_000).contains(metadata.childCount) else { note(.invalidChildCount); continue }
-                if depth > 0, !metadata.isFocused, metadata.isEnabled == false, metadata.childCount == 0,
-                   !policy.readsText, metadata.displayText?.isEmpty != false {
-                    continue
-                }
-                guard spend(policy.inspectionCost(childCount: metadata.childCount) - 1) else { continue }
-                if insideHeader,
-                   let displayText = metadata.displayText,
-                   !isPrivateUseOnlyText(displayText),
-                   displayText.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) {
-                    headerBand?.textHits += 1
-                }
-                let index = observations.count
-                observations.append(WeightedSurfaceObservation(
+                stepInspect(
                     handle: handle,
                     parent: parent,
-                    metadata: metadata,
                     depth: depth,
-                    focusContext: contexts[handle] ?? 0,
-                    compositeAncestors: compositeDepth[handle] ?? 0,
-                    inHeaderBand: insideHeader
-                ))
-                observationsByHandle[handle] = index
-                counters.sampledNodes = observations.count
-                counters.maxDepth = max(counters.maxDepth, depth)
-                counters.maxFanout = max(counters.maxFanout, metadata.childCount)
-                counters.inspectedChildren += metadata.childCount
-                if policy.readsText {
-                    let boost = roleBoost(metadata.role)
-                    let textPriority: Int
-                    if insideHeader {
-                        textPriority = 12_500
-                    } else {
-                        textPriority = (contentFirst ? (metadata.isFocused ? 13_000 : 12_000) : (metadata.isFocused ? 130 : 120)) + boost
-                    }
-                    _ = enqueue(.text(index), priority: textPriority)
-                    if metadata.childCount > 0 { note(.inconsistentChildren) }
-                }
-                if !policy.readsText && metadata.childCount > 0 {
-                    if depth == limits.maxDepth { note(.depthBudget) }
-                    else {
-                        let childrenPriority: Int
-                        if insideHeader, let band = headerBand, band.active, depth < band.maxDepth {
-                            childrenPriority = 11_000 + min(48, depth) * 10 + 5
-                        } else {
-                            childrenPriority = childPagePriority(observations[index])
-                        }
-                        _ = enqueue(.children(index, offset: 0), priority: childrenPriority)
-                    }
-                }
-
+                    headerCandidate: headerCandidate,
+                    inspect: inspect,
+                    acceptsCompletedWork: acceptsCompletedWork
+                )
             case let .text(index):
-                guard spend(2) else { continue }
-                counters.textReads += 1
-                let value = text(observations[index].handle)
-                guard acceptsCompletedWork() else { note(.timeBudget); continue }
-                guard let value, value.text != nil else { note(.providerRefused); continue }
-                observations[index].textRead = value
-                if observations[index].inHeaderBand,
-                   let readText = value.text,
-                   !isPrivateUseOnlyText(readText),
-                   readText.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) {
-                    headerBand?.textHits += 1
-                }
-
+                stepText(index: index, text: text, acceptsCompletedWork: acceptsCompletedWork)
             case let .children(index, offset):
-                guard counters.probes < limits.maxProbes else { note(.probeBudget); continue }
-                let observation = observations[index]
-                let remaining = observation.metadata.childCount - offset
-                guard remaining > 0 else { note(.inconsistentChildren); continue }
-                let capacity = limits.maxPending - queue.count
-                guard capacity > 0 else { note(.pendingBudget); continue }
-                let slots = capacity > 1 && remaining > 1 ? capacity - 1 : capacity
-                let count = min(limits.pageSize, min(remaining, slots))
-                var requestOffset = offset
-                var requestCount = count
-                var reversePage = false
-                let headFirstFrontier = observation.inHeaderBand || headerBand?.parentIndex == index
-                if contentFirst {
-                    var frontier = frontiers[index] ?? SurfaceChildFrontier(count: observation.metadata.childCount, headFirst: headFirstFrontier)
-                    guard let page = frontier.next(maxCount: count) else { note(.inconsistentChildren); continue }
-                    frontiers[index] = frontier
-                    requestOffset = page.offset
-                    requestCount = page.count
-                    reversePage = page.reverse
-                }
-                guard spend(1) else { continue }
-                counters.childPages += 1
-                let page = children(observation.handle, requestOffset, requestCount)
-                guard acceptsCompletedWork() else { note(.timeBudget); continue }
-                let handles: [Handle]
-                switch page {
-                case let .unavailable(reason): note(reason); continue
-                case let .values(values): handles = values
-                }
-                guard handles.count <= requestCount else { note(.inconsistentChildren); continue }
-                if handles.count != requestCount { note(.inconsistentChildren) }
-                let orderedHandles = reversePage ? Array(handles.reversed()) : handles
-                let emitHeaderCandidate: Bool
-                if let band = headerBand, band.active {
-                    emitHeaderCandidate = (band.parentIndex == index && offset == 0)
-                        || (observation.inHeaderBand && observation.depth < band.maxDepth)
-                } else {
-                    emitHeaderCandidate = false
-                }
-                for (childPos, handle) in orderedHandles.enumerated() {
-                    if discovered.contains(handle) {
-                        if seeded.contains(handle), let seededIndex = observationsByHandle[handle],
-                           let anchors, seededIndex > 0, anchors.nodes[seededIndex - 1].handle == observation.handle,
-                           !confirmedSeedParents.contains(handle) {
-                            observations[seededIndex].parent = observation.handle
-                            confirmedSeedParents.insert(handle)
-                        } else {
-                            note(.repeatedNode)
-                        }
-                        continue
-                    }
-                    let context = observation.focusContext
-                    let compositeAncestors = observation.compositeAncestors + (rolePolicy(for: observation.metadata.role) == .composite ? 1 : 0)
-                    let priority: Int
-                    if emitHeaderCandidate {
-                        priority = 11_000 + min(48, observation.depth + 1) * 10 - min(9, childPos)
-                    } else if contentFirst {
-                        priority = SurfaceTextCoverage.priority(depth: observation.depth + 1, context: context > 0, compositeAncestors: compositeAncestors, fallback: pagePriority(observation.metadata))
-                    } else {
-                        priority = contextPriority(context, fallback: pagePriority(observation.metadata))
-                    }
-                    if enqueue(.inspect(handle, parent: observation.handle, depth: observation.depth + 1, headerCandidate: emitHeaderCandidate), priority: priority) {
-                        discovered.insert(handle)
-                        contexts[handle] = context
-                        compositeDepth[handle] = compositeAncestors
-                    }
-                }
-                let nextOffset = offset + handles.count
-                let hasRemaining = contentFirst ? (frontiers[index]?.remaining ?? 0) > 0 : nextOffset < observation.metadata.childCount
-                if handles.count == requestCount, hasRemaining {
-                    _ = enqueue(.children(index, offset: nextOffset), priority: childPagePriority(observation, continuation: true))
-                }
+                stepChildren(index: index, offset: offset, children: children, acceptsCompletedWork: acceptsCompletedWork)
             }
         }
-
         if let anchors, anchors.nodes.dropFirst().contains(where: { !confirmedSeedParents.contains($0.handle) }) {
             note(.anchorParentUnconfirmed)
         }
+    }
 
-        func isExcludedLeaf(_ observation: WeightedSurfaceObservation<Handle>) -> Bool {
-            guard observation.depth > 0, !observation.metadata.isFocused else { return false }
-            if observation.metadata.role == "AXStaticText",
-               let readText = observation.textRead?.text,
-               isPrivateUseOnlyText(readText) {
-                return true
+    private mutating func dequeueNextJob() -> WeightedSurfaceJob<Handle> {
+        var selected = 0
+        if priorityBurst < limits.maxPriorityBurst {
+            var selectedPriority = effectivePriority(queue[0])
+            for index in queue.indices.dropFirst() {
+                let candidatePriority = effectivePriority(queue[index])
+                if candidatePriority > selectedPriority {
+                    selected = index
+                    selectedPriority = candidatePriority
+                }
             }
-            return observation.metadata.isEnabled == false &&
-                observation.metadata.childCount == 0 &&
-                (observation.textRead?.text?.isEmpty != false) &&
-                (observation.metadata.displayText?.isEmpty != false)
         }
+        priorityBurst = selected == 0 ? 0 : priorityBurst + 1
+        return queue.remove(at: selected)
+    }
 
-        func isCollapsibleEmptyWrapper(_ observation: WeightedSurfaceObservation<Handle>) -> Bool {
-            guard collapseEmptyContainers, observation.depth > 0, !observation.metadata.isFocused else { return false }
-            guard rolePolicy(for: observation.metadata.role) == .wrapper else { return false }
-            return observation.textRead == nil && observation.metadata.displayText == nil
+    private mutating func stepInspect(
+        handle: Handle,
+        parent: Handle?,
+        depth: Int,
+        headerCandidate: Bool,
+        inspect: (Handle) -> WeightedSurfaceInspection,
+        acceptsCompletedWork: () -> Bool
+    ) {
+        guard depth <= limits.maxDepth else { note(.depthBudget); return }
+        guard counters.probes < limits.maxProbes else { note(.probeBudget); return }
+        guard spend(1) else { return }
+        counters.probes += 1
+        let inspection = inspect(handle)
+        guard acceptsCompletedWork() else { note(.timeBudget); return }
+        let metadata: WeightedSurfaceMetadata
+        switch inspection {
+        case let .pruned(reason): note(reason); return
+        case let .allowed(value): metadata = value
         }
+        let insideHeader: Bool
+        if headerCandidate,
+           let band = headerBand,
+           band.active,
+           depth <= band.maxDepth,
+           metadata.role != "AXToolbar",
+           band.contains(metadata.bounds) {
+            headerBand?.probesUsed += 1
+            insideHeader = true
+        } else {
+            insideHeader = false
+        }
+        if depth > 0, !metadata.isFocused,
+           ignoredRoles.contains(metadata.role)
+            || (metadata.subrole.map { ignoredSubroles.contains($0) } ?? false) {
+            note(.unsupportedRole)
+            return
+        }
+        guard let policy = resolveRolePolicy(for: metadata.role) else { note(.unsupportedRole); return }
+        guard (0...1_000_000).contains(metadata.childCount) else { note(.invalidChildCount); return }
+        if depth > 0, !metadata.isFocused, metadata.isEnabled == false, metadata.childCount == 0,
+           !policy.readsText, metadata.displayText?.isEmpty != false {
+            return
+        }
+        guard spend(policy.inspectionCost(childCount: metadata.childCount) - 1) else { return }
+        if insideHeader,
+           let displayText = metadata.displayText,
+           !isPrivateUseOnlyText(displayText),
+           displayText.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) {
+            headerBand?.textHits += 1
+        }
+        let index = observations.count
+        observations.append(WeightedSurfaceObservation(
+            handle: handle,
+            parent: parent,
+            metadata: metadata,
+            depth: depth,
+            focusContext: contexts[handle] ?? 0,
+            compositeAncestors: compositeDepth[handle] ?? 0,
+            inHeaderBand: insideHeader
+        ))
+        observationsByHandle[handle] = index
+        counters.sampledNodes = observations.count
+        counters.maxDepth = max(counters.maxDepth, depth)
+        counters.maxFanout = max(counters.maxFanout, metadata.childCount)
+        counters.inspectedChildren += metadata.childCount
+        if policy.readsText {
+            let boost = roleBoost(metadata.role)
+            let textPriority: Int
+            if insideHeader {
+                textPriority = 12_500
+            } else {
+                textPriority = (contentFirst ? (metadata.isFocused ? 13_000 : 12_000) : (metadata.isFocused ? 130 : 120)) + boost
+            }
+            _ = enqueue(.text(index), priority: textPriority)
+            if metadata.childCount > 0 { note(.inconsistentChildren) }
+        }
+        if !policy.readsText && metadata.childCount > 0 {
+            if depth == limits.maxDepth {
+                note(.depthBudget)
+            } else {
+                let childrenPriority: Int
+                if insideHeader, let band = headerBand, band.active, depth < band.maxDepth {
+                    childrenPriority = 11_000 + min(48, depth) * 10 + 5
+                } else {
+                    childrenPriority = childPagePriority(observations[index])
+                }
+                _ = enqueue(.children(index, offset: 0), priority: childrenPriority)
+            }
+        }
+    }
 
+    private mutating func stepText(
+        index: Int,
+        text: (Handle) -> SurfaceNodeRead?,
+        acceptsCompletedWork: () -> Bool
+    ) {
+        guard spend(2) else { return }
+        counters.textReads += 1
+        let value = text(observations[index].handle)
+        guard acceptsCompletedWork() else { note(.timeBudget); return }
+        guard let value, value.text != nil else { note(.providerRefused); return }
+        observations[index].textRead = value
+        if observations[index].inHeaderBand,
+           let readText = value.text,
+           !isPrivateUseOnlyText(readText),
+           readText.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) {
+            headerBand?.textHits += 1
+        }
+    }
+
+    private mutating func stepChildren(
+        index: Int,
+        offset: Int,
+        children: (Handle, Int, Int) -> WeightedSurfaceChildrenRead<Handle>,
+        acceptsCompletedWork: () -> Bool
+    ) {
+        guard counters.probes < limits.maxProbes else { note(.probeBudget); return }
+        let observation = observations[index]
+        let remaining = observation.metadata.childCount - offset
+        guard remaining > 0 else { note(.inconsistentChildren); return }
+        let capacity = limits.maxPending - queue.count
+        guard capacity > 0 else { note(.pendingBudget); return }
+        let slots = capacity > 1 && remaining > 1 ? capacity - 1 : capacity
+        let count = min(limits.pageSize, min(remaining, slots))
+        var requestOffset = offset
+        var requestCount = count
+        var reversePage = false
+        let headFirstFrontier = observation.inHeaderBand || headerBand?.parentIndex == index
+        if contentFirst {
+            var frontier = frontiers[index] ?? SurfaceChildFrontier(count: observation.metadata.childCount, headFirst: headFirstFrontier)
+            guard let page = frontier.next(maxCount: count) else { note(.inconsistentChildren); return }
+            frontiers[index] = frontier
+            requestOffset = page.offset
+            requestCount = page.count
+            reversePage = page.reverse
+        }
+        guard spend(1) else { return }
+        counters.childPages += 1
+        let page = children(observation.handle, requestOffset, requestCount)
+        guard acceptsCompletedWork() else { note(.timeBudget); return }
+        let handles: [Handle]
+        switch page {
+        case let .unavailable(reason): note(reason); return
+        case let .values(values): handles = values
+        }
+        guard handles.count <= requestCount else { note(.inconsistentChildren); return }
+        if handles.count != requestCount { note(.inconsistentChildren) }
+        let orderedHandles = reversePage ? Array(handles.reversed()) : handles
+        let emitHeaderCandidate: Bool
+        if let band = headerBand, band.active {
+            emitHeaderCandidate = (band.parentIndex == index && offset == 0)
+                || (observation.inHeaderBand && observation.depth < band.maxDepth)
+        } else {
+            emitHeaderCandidate = false
+        }
+        for (childPos, handle) in orderedHandles.enumerated() {
+            if discovered.contains(handle) {
+                if seeded.contains(handle), let seededIndex = observationsByHandle[handle],
+                   let anchors, seededIndex > 0, anchors.nodes[seededIndex - 1].handle == observation.handle,
+                   !confirmedSeedParents.contains(handle) {
+                    observations[seededIndex].parent = observation.handle
+                    confirmedSeedParents.insert(handle)
+                } else {
+                    note(.repeatedNode)
+                }
+                continue
+            }
+            let context = observation.focusContext
+            let compositeAncestors = observation.compositeAncestors + (resolveRolePolicy(for: observation.metadata.role) == .composite ? 1 : 0)
+            let priority: Int
+            if emitHeaderCandidate {
+                priority = 11_000 + min(48, observation.depth + 1) * 10 - min(9, childPos)
+            } else if contentFirst {
+                priority = SurfaceTextCoverage.priority(depth: observation.depth + 1, context: context > 0, compositeAncestors: compositeAncestors, fallback: pagePriority(observation.metadata))
+            } else {
+                priority = contextPriority(context, fallback: pagePriority(observation.metadata))
+            }
+            if enqueue(.inspect(handle, parent: observation.handle, depth: observation.depth + 1, headerCandidate: emitHeaderCandidate), priority: priority) {
+                discovered.insert(handle)
+                contexts[handle] = context
+                compositeDepth[handle] = compositeAncestors
+            }
+        }
+        let nextOffset = offset + handles.count
+        let hasRemaining = contentFirst ? (frontiers[index]?.remaining ?? 0) > 0 : nextOffset < observation.metadata.childCount
+        if handles.count == requestCount, hasRemaining {
+            _ = enqueue(.children(index, offset: nextOffset), priority: childPagePriority(observation, continuation: true))
+        }
+    }
+
+    // MARK: - Stage 3: Output Selection and Pruning
+
+    mutating func selectAndPruneOutput() -> WeightedSurfaceTraversalResult<Handle> {
         let eligibleIndices = observations.indices.filter { !isExcludedLeaf(observations[$0]) }
         let outputEligibleIndices = collapseEmptyContainers
             ? eligibleIndices.filter { !isCollapsibleEmptyWrapper(observations[$0]) }
@@ -682,5 +760,90 @@ public enum WeightedSurfaceTraversal {
             )
         }
         return WeightedSurfaceTraversalResult(nodes: nodes, reasons: reasons, complete: reasons.isEmpty && queue.isEmpty, counters: counters)
+    }
+
+    // MARK: - Helpers
+
+    mutating func note(_ reason: WeightedSurfaceTraversalReason) {
+        if !reasons.contains(reason) { reasons.append(reason) }
+    }
+
+    private mutating func spend(_ cost: Int) -> Bool {
+        guard cost >= 0, cost <= limits.maxWork - counters.work else {
+            note(.workBudget)
+            return false
+        }
+        counters.work += cost
+        return true
+    }
+
+    private mutating func enqueue(_ work: WeightedSurfaceWork<Handle>, priority: Int) -> Bool {
+        guard queue.count < limits.maxPending else {
+            note(.pendingBudget)
+            return false
+        }
+        queue.append(WeightedSurfaceJob(work: work, priority: priority))
+        counters.peakPending = max(counters.peakPending, queue.count)
+        return true
+    }
+
+    private func resolveRolePolicy(for role: String) -> WeightedSurfaceRolePolicy? {
+        WeightedSurfaceTraversal.rolePolicy(for: role, extraRolePolicies: extraRolePolicies)
+    }
+
+    private func roleBoost(_ role: String) -> Int {
+        preferredRoles.contains(role) ? 40 : 0
+    }
+
+    private func pagePriority(_ metadata: WeightedSurfaceMetadata) -> Int {
+        let base: Int
+        if metadata.isFocused { base = 70 }
+        else if metadata.childCount == 1 { base = 60 }
+        else { base = 30 }
+        return base + roleBoost(metadata.role)
+    }
+
+    private func contextPriority(_ context: Int, fallback: Int) -> Int {
+        context > 0 ? 80 + min(20, fallback / 3) : fallback
+    }
+
+    private func childPagePriority(_ observation: WeightedSurfaceObservation<Handle>, continuation: Bool = false) -> Int {
+        let fallback = continuation ? (20 + roleBoost(observation.metadata.role)) : pagePriority(observation.metadata)
+        if contentFirst {
+            return SurfaceTextCoverage.priority(
+                depth: observation.depth,
+                context: observation.focusContext > 0,
+                compositeAncestors: observation.compositeAncestors + (resolveRolePolicy(for: observation.metadata.role) == .composite ? 1 : 0),
+                fallback: fallback
+            )
+        }
+        return contextPriority(observation.focusContext, fallback: fallback)
+    }
+
+    private func effectivePriority(_ job: WeightedSurfaceJob<Handle>) -> Int {
+        if case let .inspect(_, _, depth, headerCandidate) = job.work,
+           headerCandidate, headerBand?.active != true {
+            return 8_000 + min(64, max(0, depth)) * 30
+        }
+        return job.priority
+    }
+
+    private func isExcludedLeaf(_ observation: WeightedSurfaceObservation<Handle>) -> Bool {
+        guard observation.depth > 0, !observation.metadata.isFocused else { return false }
+        if observation.metadata.role == "AXStaticText",
+           let readText = observation.textRead?.text,
+           isPrivateUseOnlyText(readText) {
+            return true
+        }
+        return observation.metadata.isEnabled == false &&
+            observation.metadata.childCount == 0 &&
+            (observation.textRead?.text?.isEmpty != false) &&
+            (observation.metadata.displayText?.isEmpty != false)
+    }
+
+    private func isCollapsibleEmptyWrapper(_ observation: WeightedSurfaceObservation<Handle>) -> Bool {
+        guard collapseEmptyContainers, observation.depth > 0, !observation.metadata.isFocused else { return false }
+        guard resolveRolePolicy(for: observation.metadata.role) == .wrapper else { return false }
+        return observation.textRead == nil && observation.metadata.displayText == nil
     }
 }

@@ -57,9 +57,11 @@ final class SurfaceTextCoverageTests: XCTestCase {
         }
 
         func run(root: Int = 0, limits: WeightedSurfaceTraversalLimits = .init(),
+                 paneHeaderBand: PaneHeaderBandPolicy? = nil,
                  preparation: SurfaceFocusAnchorResult<Int>? = nil,
                  shouldContinue: () -> Bool = { true }) -> WeightedSurfaceTraversalResult<Int> {
             WeightedSurfaceTraversal.run(root: root, limits: limits,
+                                         paneHeaderBand: paneHeaderBand,
                                          preparationWork: preparation?.work ?? 0,
                                          preparationProbes: preparation?.probes ?? 0,
                                          focusAnchors: preparation?.plan, inspect: inspect,
@@ -517,7 +519,7 @@ final class SurfaceTextCoverageTests: XCTestCase {
         let preparation = SurfaceFocusAnchors.collect(root: 0, focus: 27, inspect: provider.inspect, parent: { nodes[$0]?.parent })
         _ = try XCTUnwrap(preparation.plan)
         let limits = WeightedSurfaceTraversalLimits(maxOutputNodes: 24, pageSize: 16)
-        let result = provider.run(limits: limits, preparation: preparation)
+        let result = provider.run(limits: limits, paneHeaderBand: .chatHeader, preparation: preparation)
 
         // Both focused composer and top pane header title must be captured and retained ahead of 60 bubbles.
         XCTAssertTrue(result.nodes.contains { $0.handle == 27 && $0.textRead?.text == "draft message" })
@@ -531,11 +533,17 @@ final class SurfaceTextCoverageTests: XCTestCase {
         // Under a tight output cap, the true pane header (rank 1) must outrank the short composer icon bar ("表情", rank 2),
         // proving the 157px composer did not hijack PaneHeaderBand from the 634px chat pane.
         let tightLimits = WeightedSurfaceTraversalLimits(maxOutputNodes: 3, maxWork: 128, maxProbes: 96, pageSize: 16)
-        let tightResult = provider.run(limits: tightLimits, preparation: preparation)
+        let tightResult = provider.run(limits: tightLimits, paneHeaderBand: .chatHeader, preparation: preparation)
         XCTAssertTrue(tightResult.nodes.contains { $0.handle == 27 && $0.textRead?.text == "draft message" })
         XCTAssertTrue(tightResult.nodes.contains { ($0.handle == 12 || $0.handle == 13) && ($0.textRead?.text == "Project Alpha" || $0.metadata.displayText == "Project Alpha") })
         XCTAssertFalse(tightResult.nodes.contains { $0.handle == 28 })
         assertBounded(tightResult, tightLimits)
+
+        // Without an opt-in PaneHeaderBandPolicy, core traversal stays neutral and does not apply chat header promotion.
+        let neutralResult = provider.run(limits: tightLimits, paneHeaderBand: nil, preparation: preparation)
+        XCTAssertTrue(neutralResult.nodes.contains { $0.handle == 27 && $0.textRead?.text == "draft message" })
+        XCTAssertFalse(neutralResult.nodes.contains { $0.handle == 12 || $0.handle == 13 })
+        assertBounded(neutralResult, tightLimits)
     }
 
     func testPaneHeaderBandPreservesCompletenessOnSmallWindowTrees() throws {
@@ -549,7 +557,7 @@ final class SurfaceTextCoverageTests: XCTestCase {
         let provider = Provider(nodes)
         let preparation = SurfaceFocusAnchors.collect(root: 0, focus: 20, inspect: provider.inspect, parent: { nodes[$0]?.parent })
         _ = try XCTUnwrap(preparation.plan)
-        let result = provider.run(limits: WeightedSurfaceTraversalLimits(maxOutputNodes: 48), preparation: preparation)
+        let result = provider.run(limits: WeightedSurfaceTraversalLimits(maxOutputNodes: 48), paneHeaderBand: .chatHeader, preparation: preparation)
         XCTAssertTrue(result.complete, "Small window with pane header must remain complete")
         XCTAssertTrue(result.nodes.contains { $0.handle == 10 && $0.textRead?.text == "Direct Message" })
         XCTAssertTrue(result.nodes.contains { $0.handle == 20 && $0.textRead?.text == "hello" })

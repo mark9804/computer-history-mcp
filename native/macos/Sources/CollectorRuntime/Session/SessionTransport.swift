@@ -288,7 +288,7 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
     var retirementStarted: Int64?
     var fatalSent = false
     var secureSent = false
-    let launchToken = ProcessInfo.processInfo.environment["DSH_COLLECTOR_WORKER_TOKEN"] ?? ""
+    let launchToken = ProcessInfo.processInfo.environment["COMPUTER_HISTORY_WORKER_TOKEN"] ?? ""
     while getppid() == parent, clock.monotonicMs < idleUntil {
         watchdogDeadline.beginIdle(clock.monotonicMs + 5_500)
         let count = Darwin.read(STDIN_FILENO, &readChunk, readChunk.count)
@@ -327,7 +327,7 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
             } else {
             guard let json = try? JSONValue.parse(frame),
                   let request = try? JSONDecoder().decode(ReadTicket.self, from: json.canonicalData()),
-                  !initial || request.token == ProcessInfo.processInfo.environment["DSH_COLLECTOR_WORKER_TOKEN"],
+                  !initial || request.token == ProcessInfo.processInfo.environment["COMPUTER_HISTORY_WORKER_TOKEN"],
                   request.policy.enabled, request.policy.hasValidTextSettings, request.policy.usesSessionWorker,
                   (1...8192).contains(request.policy.maxTextCodeUnits),
                   request.deadlineMonotonicMs > clock.monotonicMs, request.deadlineMonotonicMs - clock.monotonicMs <= 5_000,

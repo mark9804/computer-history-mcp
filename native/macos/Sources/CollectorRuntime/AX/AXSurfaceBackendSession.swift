@@ -259,7 +259,10 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
             return .fatal(role.isEmpty ? .boundaryAXFailed : .boundaryMismatch)
         }
         var childCount: CFIndex = 0
-        if WeightedSurfaceTraversal.rolePolicy(for: role)?.readsText == false {
+        if WeightedSurfaceTraversal.rolePolicy(
+            for: role,
+            extraRolePolicies: provider.adapter.spec.extraRolePolicies
+        )?.readsText == false {
             guard provider.permitCall(on: element) else {
                 return .pruned(budgetExhaustionReason() == "tree-time-budget" ? .timeBudget : .workBudget)
             }
@@ -331,7 +334,10 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         }
         guard !facts.hasSensitiveEvidence,
               let role = facts.role, role == expectedRole,
-              (WeightedSurfaceTraversal.rolePolicy(for: role)?.readsText == false || role == "AXStaticText"),
+              (WeightedSurfaceTraversal.rolePolicy(
+                  for: role,
+                  extraRolePolicies: provider.adapter.spec.extraRolePolicies
+              )?.readsText == false || role == "AXStaticText"),
               TextSecurityGate.mayTraverse(subrole: facts.subroleRead, protectedContent: facts.protectedRead) else {
             return .unavailable(.securityPruned)
         }

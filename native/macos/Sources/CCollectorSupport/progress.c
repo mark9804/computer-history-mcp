@@ -9,7 +9,7 @@
 #include <errno.h>
 #include <string.h>
 
-#define PROGRESS_MAGIC UINT64_C(0x4453485052473031)
+#define PROGRESS_MAGIC UINT64_C(0x43484D5052473032)
 #define PROGRESS_VERSION UINT64_C(2)
 #define PROGRESS_FIELDS 11
 
@@ -51,8 +51,8 @@ collector_progress_page *collector_progress_create(int *output_fd) {
     uint64_t random[2];
     arc4random_buf(random, sizeof(random));
     char name[32];
-    snprintf(name, sizeof(name), "/cam-%016llx%08x",
-             (unsigned long long)random[0], (unsigned int)random[1]);
+    snprintf(name, sizeof(name), "/chmcp-%016llx%06x",
+             (unsigned long long)random[0], (unsigned int)(random[1] & 0xFFFFFFu));
     int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return NULL;
     if (shm_unlink(name) != 0) { close(fd); return NULL; }

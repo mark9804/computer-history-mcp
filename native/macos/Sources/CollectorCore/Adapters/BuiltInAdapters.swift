@@ -1,16 +1,16 @@
 /// Registry list of all built-in application adapters shipped with `computer-history-collector`.
 public enum BuiltInAdapters {
     public static let specialized: [any AppAdapter] = [
-        VSCodeFamilyAdapter(),
-        BrowserFamilyAdapter(),
-        TerminalFamilyAdapter(),
-        QQAdapter(),
-        FeishuAdapter(),
+        DeclarativeAdapter.vscodeFamily,
+        DeclarativeAdapter.browserFamily,
+        DeclarativeAdapter.terminalFamily,
+        DeclarativeAdapter.qq,
+        DeclarativeAdapter.feishu,
         WeChatAdapter(),
-        SlackAdapter(),
-        TyporaAdapter(),
+        DeclarativeAdapter.slack,
+        DeclarativeAdapter.typora,
         FigmaAdapter(),
     ]
 
-    public static let all: [any AppAdapter] = [GenericAdapter()] + specialized
+    public static let all: [any AppAdapter] = [DeclarativeAdapter.generic] + specialized
 }
