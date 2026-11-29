@@ -46,6 +46,10 @@ final class MenuActionMonitor {
 
     @discardableResult
     func begin() -> Bool {
+        // Reconcile an already-active tap first so a tap disabled by macOS while
+        // the worker was blocked in AX IPC latches `disabledByTapFault` instead
+        // of being silently recreated and resetting `timeoutRecoveryBudget`.
+        if active { poll() }
         guard !secureInputBlocked, !disabledByTapFault else { return false }
         if isActive { return true }
         end()
@@ -96,13 +100,15 @@ final class MenuActionMonitor {
             suppressSecureInput()
             return
         }
-        guard let tap, tap.isValidAndEnabled else {
-            // Stay dormant for the remainder of this worker lifecycle without faulting capture.
-            disabledByTapFault = true
+        // Check TCC before tap health so temporary Input Monitoring revocation
+        // never gets misclassified as a sticky `disabledByTapFault`.
+        guard CGPreflightListenEventAccess() else {
             end()
             return
         }
-        guard CGPreflightListenEventAccess() else {
+        guard let tap, tap.isValidAndEnabled else {
+            // Stay dormant for the remainder of this worker lifecycle without faulting capture.
+            disabledByTapFault = true
             end()
             return
         }
@@ -120,9 +126,12 @@ final class MenuActionMonitor {
                 suppressSecureInput()
                 return
             }
+            guard CGPreflightListenEventAccess() else {
+                end()
+                return
+            }
             let nowNanos = DispatchTime.now().uptimeNanoseconds
             if let tap,
-               CGPreflightListenEventAccess(),
                timeoutRecoveryBudget.allowRecovery(nowNanoseconds: nowNanos),
                tap.reenable() {
                 // Fence events timestamped during the disabled transition window,
@@ -143,12 +152,12 @@ final class MenuActionMonitor {
         }
         // Fast path: do not inspect event fields when no top-menu-bar menu is open.
         guard isMenuOpen() else { return }
-        guard let tap, tap.isValidAndEnabled else {
-            disabledByTapFault = true
+        guard CGPreflightListenEventAccess() else {
             end()
             return
         }
-        guard CGPreflightListenEventAccess() else {
+        guard let tap, tap.isValidAndEnabled else {
+            disabledByTapFault = true
             end()
             return
         }

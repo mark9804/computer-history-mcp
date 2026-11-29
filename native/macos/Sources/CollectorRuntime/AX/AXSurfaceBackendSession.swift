@@ -209,7 +209,12 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         guard let facts = factsResult, let role = facts.role else {
             rects.removeValue(forKey: index)
             staticLabels.removeValue(forKey: index)
-            if provider.secureInputObserved || provider.privateWindowBlocked {
+            if isRoot && CFEqual(element, window) &&
+                (factsResult?.hasSensitiveEvidence == true || evidence.failure == .securityExcluded) {
+                provider.markSensitiveWindowBlocked()
+                return .fatal(.securityExcluded)
+            }
+            if provider.secureInputObserved || provider.privateWindowBlocked || provider.sensitiveWindowBlocked {
                 return .fatal(.securityExcluded)
             }
             if isRoot {
@@ -234,7 +239,12 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         if facts.hasSensitiveEvidence {
             rects.removeValue(forKey: index)
             staticLabels.removeValue(forKey: index)
-            if isRoot { return .fatal(.securityExcluded) }
+            if isRoot {
+                if role == "AXWindow" || CFEqual(element, window) {
+                    provider.markSensitiveWindowBlocked()
+                }
+                return .fatal(.securityExcluded)
+            }
             return .pruned(.securityPruned)
         }
         if isRoot && (role == "AXWindow" || CFEqual(element, window)) &&
@@ -314,6 +324,10 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         let facts = provider.metadata(element)
         if facts.status == .notPermitted || isExplorationBudgetExhausted() {
             return .unavailable(budgetExhaustionReason() == "tree-time-budget" ? .timeBudget : .workBudget)
+        }
+        if facts.hasSensitiveEvidence && CFEqual(element, window) {
+            provider.markSensitiveWindowBlocked()
+            return .unavailable(.securityPruned)
         }
         guard !facts.hasSensitiveEvidence,
               let role = facts.role, role == expectedRole,

@@ -686,9 +686,10 @@ final class AXFieldProvider: TextFieldProvider {
                 activeBudget = nil
                 return false
             }
-            // Fail closed if the focused element's security metadata could not
+            // Fail closed if the focused element's security metadata or role could not
             // be proven safe (e.g. cross-process AutoFill/password helper view).
             guard focusedFacts.status == .success,
+                  let focusedRole = focusedFacts.role, !focusedRole.isEmpty,
                   TextSecurityGate.mayTraverse(subrole: focusedFacts.subroleRead, protectedContent: focusedFacts.protectedRead) else {
                 activeBudget = nil
                 return false
@@ -1248,6 +1249,7 @@ final class AXFieldProvider: TextFieldProvider {
                             return false
                         }
                         guard facts.status == .success,
+                              let role = facts.role, !role.isEmpty,
                               TextSecurityGate.mayTraverse(subrole: facts.subroleRead, protectedContent: facts.protectedRead) else {
                             return false
                         }

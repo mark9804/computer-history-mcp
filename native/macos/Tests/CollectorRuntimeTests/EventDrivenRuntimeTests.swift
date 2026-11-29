@@ -540,12 +540,14 @@ final class EventDrivenRuntimeTests: XCTestCase {
         var eventCount = 0
         var postRetireEvents = 0
         var retiring = false
+        var faults: [String] = []
         worker.onEvent = { [weak worker] in
             eventCount += 1
             if retiring { postRetireEvents += 1 }
             worker?.poll()
         }
         worker.completed = { _ in completedCount += 1 }
+        worker.inputDisabled = { faults.append($0) }
 
         let now = SystemCollectorClock().monotonicMs
         let ticket = ReadTicket(
@@ -572,6 +574,7 @@ final class EventDrivenRuntimeTests: XCTestCase {
             _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
         }
         XCTAssertTrue(worker.readyForRead, "Retired session worker should reap cleanly")
+        XCTAssertTrue(faults.isEmpty, "Clean retirement must not emit inputDisabled faults: \(faults)")
         XCTAssertLessThan(postRetireEvents, 20, "Post-ACK stdout EV_EOF must not spin the main run loop (\(postRetireEvents) events)")
         worker.cancel()
         _ = CFRunLoopRunInMode(.defaultMode, 0.02, false)
