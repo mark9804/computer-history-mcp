@@ -3,7 +3,7 @@ import { execFileSync, spawn, type ChildProcessByStdio } from 'node:child_proces
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import type { Readable, Writable } from 'node:stream';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { performance } from 'node:perf_hooks';
 
 // Synthetic subprocess checks. Never launches --serve or reads live AX/TCC.
@@ -74,6 +74,8 @@ class SyntheticFixture {
   private waiters: Array<{ resolve: (frame: WireFrame) => void; reject: (err: Error) => void }> = [];
   private stderrChunks: Buffer[] = [];
   private exited = false;
+  private stdoutEnded = false;
+  private streamError: Error | null = null;
   private exitPromise: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
   private stderrDone: Promise<Buffer>;
 
@@ -97,51 +99,88 @@ class SyntheticFixture {
       // Backpressure/exit tests may observe EPIPE when child exits first.
     });
     this.exitPromise = new Promise((resolve, reject) => {
-      this.proc.once('error', reject);
+      this.proc.once('error', (err) => {
+        this.failStream(err);
+        reject(err);
+      });
       this.proc.once('exit', (code, signal) => {
         this.exited = true;
-        const err = new Error(`fixture exited code=${code} signal=${signal}`);
-        while (this.waiters.length > 0) {
-          this.waiters.shift()!.reject(err);
-        }
         resolve({ code, signal });
       });
     });
     this.stderrDone = new Promise((resolve) => {
       this.proc.stderr.on('data', (chunk: Buffer) => this.stderrChunks.push(chunk));
+      this.proc.stderr.once('error', () => resolve(Buffer.concat(this.stderrChunks)));
       this.proc.stderr.once('end', () => resolve(Buffer.concat(this.stderrChunks)));
     });
+    this.proc.stdout.once('error', (err) => {
+      this.failStream(err);
+    });
+    this.proc.stdout.once('end', () => {
+      this.stdoutEnded = true;
+      if (this.queued.length === 0) {
+        const err = this.streamError ?? new Error('fixture stdout ended before expected frame');
+        while (this.waiters.length > 0) {
+          this.waiters.shift()!.reject(err);
+        }
+      }
+    });
     this.proc.stdout.on('data', (chunk: Buffer) => {
-      this.buffer = Buffer.concat([this.buffer, chunk]);
-      assert.ok(this.buffer.length <= 524_288, `stdout buffer overflow: ${this.buffer.length}`);
-      while (true) {
-        const nl = this.buffer.indexOf(0x0a);
-        if (nl < 0) break;
-        const line = this.buffer.subarray(0, nl);
-        this.buffer = this.buffer.subarray(nl + 1);
-        assert.ok(line.length + 1 <= 65_536, `wire frame too large: ${line.length + 1}`);
-        const frame = JSON.parse(line.toString('utf8')) as WireFrame;
-        assert.ok(['hello', 'configured', 'state', 'observation', 'error'].includes(frame.type), `unexpected type: ${frame.type}`);
-        if (frame.type === 'observation') {
-          assert.equal(frame.eventId, `${this.instance}:${frame.seq}`);
-          assert.equal(frame.actor, 'unknown');
+      if (this.streamError) return;
+      try {
+        this.buffer = Buffer.concat([this.buffer, chunk]);
+        assert.ok(this.buffer.length <= 524_288, `stdout buffer overflow: ${this.buffer.length}`);
+        while (true) {
+          const nl = this.buffer.indexOf(0x0a);
+          if (nl < 0) break;
+          const line = this.buffer.subarray(0, nl);
+          this.buffer = this.buffer.subarray(nl + 1);
+          assert.ok(line.length + 1 <= 65_536, `wire frame too large: ${line.length + 1}`);
+          const frame = JSON.parse(line.toString('utf8')) as WireFrame;
+          assert.ok(['hello', 'configured', 'state', 'observation', 'error'].includes(frame.type), `unexpected type: ${frame.type}`);
+          if (frame.type === 'observation') {
+            assert.equal(frame.eventId, `${this.instance}:${frame.seq}`);
+            assert.equal(frame.actor, 'unknown');
+          }
+          if (this.waiters.length > 0) {
+            this.waiters.shift()!.resolve(frame);
+          } else {
+            this.queued.push(frame);
+          }
         }
-        this.frames.push(frame);
-        if (this.waiters.length > 0) {
-          this.waiters.shift()!.resolve(frame);
-        } else {
-          this.queued.push(frame);
-        }
+      } catch (err) {
+        this.failStream(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
 
-  static async start(binary: string, scenario = 'allowed', lock?: string, waitForHello = true): Promise<SyntheticFixture> {
-    const fixture = new SyntheticFixture(binary, scenario, lock);
-    if (waitForHello) {
-      await fixture.wait((frame) => frame.type === 'hello');
+  private failStream(err: Error): void {
+    if (!this.streamError) {
+      this.streamError = err;
     }
+    while (this.waiters.length > 0) {
+      this.waiters.shift()!.reject(this.streamError);
+    }
+  }
+
+  static async start(t: TestContext, binary: string, scenario = 'allowed', lock?: string): Promise<SyntheticFixture> {
+    const fixture = new SyntheticFixture(binary, scenario, lock);
+    t.after(() => fixture.forceClose());
+    await fixture.wait((frame) => frame.type === 'hello');
     return fixture;
+  }
+
+  forceClose(): void {
+    if (!this.exited && this.proc.exitCode === null && this.proc.signalCode === null) {
+      try {
+        this.proc.kill('SIGKILL');
+      } catch {
+        // Process already exited.
+      }
+    }
+    this.proc.stdin.destroy();
+    this.proc.stdout.destroy();
+    this.proc.stderr.destroy();
   }
 
   send(kind: string, fields: Record<string, unknown> = {}): string {
@@ -182,16 +221,21 @@ class SyntheticFixture {
 
   private async readOne(timeoutMs: number): Promise<WireFrame> {
     if (this.queued.length > 0) {
-      return this.queued.shift()!;
+      const frame = this.queued.shift()!;
+      this.frames.push(frame);
+      return frame;
     }
-    if (this.exited) {
-      throw new Error('fixture already exited');
+    if (this.streamError) {
+      throw this.streamError;
     }
-    return await new Promise<WireFrame>((resolve, reject) => {
+    if (this.stdoutEnded) {
+      throw new Error('fixture stdout ended');
+    }
+    const frame = await new Promise<WireFrame>((resolve, reject) => {
       const waiter = {
-        resolve: (frame: WireFrame) => {
+        resolve: (value: WireFrame) => {
           clearTimeout(timer);
-          resolve(frame);
+          resolve(value);
         },
         reject: (err: Error) => {
           clearTimeout(timer);
@@ -205,6 +249,8 @@ class SyntheticFixture {
       }, Math.max(1, timeoutMs));
       this.waiters.push(waiter);
     });
+    this.frames.push(frame);
+    return frame;
   }
 
   async wait(predicate: (frame: WireFrame) => boolean, timeoutMs = 3_000): Promise<WireFrame> {
@@ -220,45 +266,51 @@ class SyntheticFixture {
   }
 
   async waitExit(timeoutMs = 2_000): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
-    return await Promise.race([
-      this.exitPromise,
-      sleep(timeoutMs).then(() => {
-        throw new Error('fixture waitExit timeout');
-      }),
-    ]);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        this.exitPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('fixture waitExit timeout')), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async finish(options: { eof?: boolean; expectEmptyStderr?: boolean } = {}): Promise<void> {
     const { eof = false, expectEmptyStderr = true } = options;
-    if (!this.exited) {
-      if (eof) {
-        this.proc.stdin.end();
+    try {
+      if (!this.exited) {
+        if (eof) {
+          this.proc.stdin.end();
+        } else {
+          await this.control('stop');
+        }
+        const exit = await this.waitExit(2_000);
+        assert.equal(exit.code, 0);
       } else {
-        await this.control('stop');
+        await this.exitPromise;
       }
-      const exit = await this.waitExit(2_000);
-      assert.equal(exit.code, 0);
-    } else {
-      await this.exitPromise;
+      // Resume stdout in case a test paused it for backpressure so process pipes drain cleanly.
+      this.proc.stdout.resume();
+      const stderr = await this.stderrDone;
+      if (expectEmptyStderr) {
+        assert.equal(stderr.length, 0, `unexpected stderr: ${stderr.toString('utf8')}`);
+      }
+    } finally {
+      this.forceClose();
     }
-    // Resume stdout in case a test paused it for backpressure so process pipes drain cleanly.
-    this.proc.stdout.resume();
-    const stderr = await this.stderrDone;
-    if (expectEmptyStderr) {
-      assert.equal(stderr.length, 0, `unexpected stderr: ${stderr.toString('utf8')}`);
-    }
-    this.proc.stdin.destroy();
-    this.proc.stdout.destroy();
-    this.proc.stderr.destroy();
   }
 }
 
-test('synthetic fixture scenarios cover text, context, gaps, locked/unknown, empty, partial/value, pause/resume, and policy gates', opts, async () => {
+test('synthetic fixture scenarios cover text, context, gaps, locked/unknown, empty, partial/value, pause/resume, and policy gates', opts, async (t) => {
   const binary = resolveCollectorBinary();
 
   // 1. Allowed text + context.changed ordering + heartbeat stamp parity.
   {
-    const f = await SyntheticFixture.start(binary, 'allowed');
+    const f = await SyntheticFixture.start(t, binary, 'allowed');
     assert.equal(f.frames[0]?.type, 'hello');
     await f.configure();
     assert.equal((await f.control('start')).state, 'running');
@@ -282,7 +334,7 @@ test('synthetic fixture scenarios cover text, context, gaps, locked/unknown, emp
     ['focus-loss', true],
     ['readerror', true],
   ] as const) {
-    const f = await SyntheticFixture.start(binary, scenario);
+    const f = await SyntheticFixture.start(t, binary, scenario);
     await f.configure({ allowed });
     await f.control('start');
     await f.wait((frame) => frame.payload?.kind === 'gap');
@@ -292,7 +344,7 @@ test('synthetic fixture scenarios cover text, context, gaps, locked/unknown, emp
 
   // 7-8. Locked & unknown desktop states pause immediately with zero children.
   for (const scenario of ['locked', 'unknown']) {
-    const f = await SyntheticFixture.start(binary, scenario);
+    const f = await SyntheticFixture.start(t, binary, scenario);
     await f.configure();
     assert.equal((await f.control('start')).state, 'paused');
     assert.deepEqual(listChildren(f.proc.pid!), []);
@@ -301,7 +353,7 @@ test('synthetic fixture scenarios cover text, context, gaps, locked/unknown, emp
 
   // 9. Successful initial empty read emits context.changed without blank text.snapshot or gap.
   {
-    const f = await SyntheticFixture.start(binary, 'empty');
+    const f = await SyntheticFixture.start(t, binary, 'empty');
     await f.configure();
     await f.control('start');
     await f.wait((frame) => frame.payload?.kind === 'context.changed');
@@ -315,7 +367,7 @@ test('synthetic fixture scenarios cover text, context, gaps, locked/unknown, emp
 
   // 10-11. Partial and value scenarios.
   for (const scenario of ['partial', 'value']) {
-    const f = await SyntheticFixture.start(binary, scenario);
+    const f = await SyntheticFixture.start(t, binary, scenario);
     await f.configure();
     await f.control('start');
     const payload = (await f.text()).payload;
@@ -328,7 +380,7 @@ test('synthetic fixture scenarios cover text, context, gaps, locked/unknown, emp
 
   // 12. Pause fences heartbeats/workers/start until explicit resume.
   {
-    const f = await SyntheticFixture.start(binary, 'allowed');
+    const f = await SyntheticFixture.start(t, binary, 'allowed');
     await f.configure();
     await f.control('start');
     await f.text();
@@ -350,7 +402,7 @@ test('synthetic fixture scenarios cover text, context, gaps, locked/unknown, emp
 
   // 13. Disabled policy refuses start with permission-denied and zero children.
   {
-    const f = await SyntheticFixture.start(binary, 'allowed');
+    const f = await SyntheticFixture.start(t, binary, 'allowed');
     await f.configure({ enabled: false });
     assert.equal((await f.control('start')).code, 'permission-denied');
     assert.deepEqual(listChildren(f.proc.pid!), []);
@@ -358,12 +410,12 @@ test('synthetic fixture scenarios cover text, context, gaps, locked/unknown, emp
   }
 });
 
-test('synthetic workerhang boundaries, timeout, invalid control, orphan watchdog, backpressure, lock contention, and inert session retirement', opts, async () => {
+test('synthetic workerhang boundaries, timeout, invalid control, orphan watchdog, backpressure, lock contention, and inert session retirement', opts, async (t) => {
   const binary = resolveCollectorBinary();
 
   // 14-17. Hung worker reaped on EOF, stop, pause, and lease expiry.
   for (const boundary of ['eof', 'stop', 'pause', 'lease'] as const) {
-    const f = await SyntheticFixture.start(binary, 'workerhang');
+    const f = await SyntheticFixture.start(t, binary, 'workerhang');
     await f.configure({ timeout: 5_000 });
     await f.control('start', boundary === 'lease' ? 300 : 3_000);
     const childPid = await waitForWorkerStart(f.proc.pid!);
@@ -387,7 +439,7 @@ test('synthetic workerhang boundaries, timeout, invalid control, orphan watchdog
 
   // 18. Hung worker hits readTimeoutMs and emits timeout gap while reaping child.
   {
-    const f = await SyntheticFixture.start(binary, 'workerhang');
+    const f = await SyntheticFixture.start(t, binary, 'workerhang');
     await f.configure({ timeout: 200 });
     await f.control('start');
     const childPid = await waitForWorkerStart(f.proc.pid!);
@@ -398,7 +450,7 @@ test('synthetic workerhang boundaries, timeout, invalid control, orphan watchdog
 
   // 19. Owner swap, invalid lease duration, and unsupported protocolVersion are rejected cleanly.
   {
-    const f = await SyntheticFixture.start(binary, 'allowed');
+    const f = await SyntheticFixture.start(t, binary, 'allowed');
     await f.configure();
     const ownerSwapReq = f.send('control', { command: 'start', leaseDurationMs: 1_000, ownerId: 'other-owner' });
     assert.equal((await f.wait((frame) => frame.requestId === ownerSwapReq)).code, 'permission-denied');
@@ -412,7 +464,7 @@ test('synthetic workerhang boundaries, timeout, invalid control, orphan watchdog
 
   // 20. SIGKILL parent triggers orphan watchdog in hung child worker.
   {
-    const f = await SyntheticFixture.start(binary, 'workerhang');
+    const f = await SyntheticFixture.start(t, binary, 'workerhang');
     await f.configure({ timeout: 5_000 });
     await f.control('start');
     const childPid = await waitForWorkerStart(f.proc.pid!);
@@ -424,7 +476,7 @@ test('synthetic workerhang boundaries, timeout, invalid control, orphan watchdog
 
   // 21. Unread stdout backpressure exits collector cleanly with code 74.
   {
-    const f = await SyntheticFixture.start(binary, 'allowed');
+    const f = await SyntheticFixture.start(t, binary, 'allowed');
     await f.configure();
     // Stop reading stdout so collector outbound pipe fills up.
     f.proc.stdout.pause();
@@ -444,16 +496,25 @@ test('synthetic workerhang boundaries, timeout, invalid control, orphan watchdog
       exited = true;
       return res;
     });
+    const exitSettled = exitPromise.then(() => undefined, () => undefined);
     const deadline = performance.now() + 2_500;
     while (!exited && performance.now() < deadline) {
       if (!f.proc.stdin.writable) break;
       const ok = f.proc.stdin.write(batch);
       if (!ok) {
-        await Promise.race([
-          new Promise<void>((resolve) => f.proc.stdin.once('drain', resolve)),
-          exitPromise.then(() => {}),
-          sleep(20),
-        ]);
+        let onDrain: (() => void) | undefined;
+        try {
+          await Promise.race([
+            new Promise<void>((resolve) => {
+              onDrain = resolve;
+              f.proc.stdin.once('drain', resolve);
+            }),
+            exitSettled,
+            sleep(20),
+          ]);
+        } finally {
+          if (onDrain) f.proc.stdin.off('drain', onDrain);
+        }
       } else {
         await sleep(1);
       }
@@ -464,11 +525,11 @@ test('synthetic workerhang boundaries, timeout, invalid control, orphan watchdog
     await f.finish();
   }
 
-  // 22. Duplicate --fixture-lock-id fails fast with exit 73.
+  // 22. Duplicate --fixture-lock-id emits hello then fails fast with exit 73.
   {
     const lock = `process-test-${randomUUID()}`;
-    const first = await SyntheticFixture.start(binary, 'allowed', lock);
-    const second = await SyntheticFixture.start(binary, 'allowed', lock, false);
+    const first = await SyntheticFixture.start(t, binary, 'allowed', lock);
+    const second = await SyntheticFixture.start(t, binary, 'allowed', lock);
     const secondExit = await second.waitExit(2_000);
     assert.equal(secondExit.code, 73);
     await second.finish();

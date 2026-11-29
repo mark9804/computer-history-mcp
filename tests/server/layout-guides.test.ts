@@ -12,6 +12,11 @@ import {
   MAX_LAYOUT_GUIDE_FILE_BYTES,
 } from '../../src/server/layout-guides.ts';
 import { MCP_SERVER_INSTRUCTIONS } from '../../src/server/mcp-handler.ts';
+import {
+  BUILT_IN_ADAPTERS,
+  isSystemUiApplicationId,
+  mandatoryApplicationDenied,
+} from '../../src/shared/app-policy.ts';
 import { createMockHistoryService, makeSampleSurfaceSnapshot } from './mock-service.ts';
 
 async function mcpPost(mcpUrl: string, token: string, body: unknown): Promise<Response> {
@@ -43,11 +48,24 @@ test('loadLayoutGuides parses built-in guides, supports user overrides, and reje
     'wechat',
   ]);
 
-  // Validate cross-platform frontmatter metadata across all 10 built-in guides.
+  // Validate cross-platform frontmatter metadata and SSOT parity with BUILT_IN_ADAPTERS
+  // across all 10 built-in guides, ensuring no excluded or system-UI app ever leaks in.
   for (const guide of builtIn.list()) {
     assert.equal(guide.platform, 'all');
     assert.equal(guide.source, 'built-in');
     assert.ok(guide.summary.length > 0);
+    for (const bundleId of guide.bundleIds) {
+      assert.equal(mandatoryApplicationDenied(bundleId), false, `${guide.id} must not list mandatory excluded ${bundleId}`);
+      assert.equal(isSystemUiApplicationId(bundleId), false, `${guide.id} must not list system UI ${bundleId}`);
+    }
+  }
+  for (const adapter of BUILT_IN_ADAPTERS) {
+    if (adapter.id === 'generic') continue;
+    const guide = builtIn.findById(adapter.id);
+    assert.ok(guide, `missing built-in layout guide for adapter ${adapter.id}`);
+    const expectedIds = [...new Set(adapter.bundleIds.map((id) => id.toLowerCase()))].sort();
+    const actualIds = [...new Set(guide.bundleIds.map((id) => id.toLowerCase()))].sort();
+    assert.deepEqual(actualIds, expectedIds, `bundleIds drift between policy-catalog.json and layout-guides/${adapter.id}.md`);
   }
 
   const figmaGuide = builtIn.findById('figma');
@@ -142,6 +160,21 @@ test('loadLayoutGuides parses built-in guides, supports user overrides, and reje
   assert.equal(builtIn.findByApplicationId('microsoft.windowsterminal')?.id, 'terminal-family');
   assert.equal(builtIn.findByApplicationId('typora.exe')?.id, 'typora');
   assert.equal(builtIn.findByApplicationId('notepad.exe'), null);
+
+  // Additional non-excluded browser families route to browser-family (mirroring native adapter registries),
+  // while mandatory excluded Safari remains unmatched.
+  for (const extraBrowser of [
+    'com.kagi.kagimacos',
+    'org.torproject.torbrowser',
+    'net.waterfox',
+    'org.mozilla.librewolf',
+    'waterfox.exe',
+    'librewolf.exe',
+    'tor.exe',
+  ]) {
+    assert.equal(builtIn.findByApplicationId(extraBrowser)?.id, 'browser-family', `expected browser-family fallback for ${extraBrowser}`);
+  }
+  assert.equal(builtIn.findByApplicationId('com.apple.Safari'), null);
 
   // URI resolution enforces strict prefix and identifier validation.
   assert.equal(builtIn.findByUri(`${LAYOUT_GUIDE_URI_PREFIX}qq`)?.id, 'qq');

@@ -43,6 +43,7 @@ const knownFailures = new Set([
   'unsafe-native-file', 'unsafe-native-manifest',
   'native-lock-unavailable', 'helper-hello-timeout', 'helper-response-timeout',
   'storage-commit-failed', 'authentication-failed', 'invalid-store',
+  'secure-input-active',
 ]);
 function failureCode(error) {
   return error instanceof Error && (ownFailures.has(error.message) || knownFailures.has(error.message))
@@ -77,10 +78,11 @@ function visibleSnapshot(payload) {
     && payload.coverage.status === 'partial'
     && payload.coverage.missingReasons.includes('visible-range-only');
 }
-let tempBase; let temp; let key; let store; let supervisor; let timer; let navigator;
+let tempBase; let temp; let key; let store; let supervisor; let timer; let emptyQuietTimer; let navigator;
 let result; let failure; let observationFailure; let finish;
 let secureInputBlockedStart = false;
 let secureInputSuppressed = false;
+let seenSecureFieldGap = false;
 let beforeSeen = false; let afterSeen = false; let seenText = 0; let seenContext = 0;
 const gaps = Object.create(null);
 try {
@@ -117,14 +119,26 @@ try {
         }
         await store.append(record, { generation: store.generation, isCurrent });
         const payload = record.payload;
-        if (payload.kind === 'gap') gaps[payload.reason] = (gaps[payload.reason] ?? 0) + 1;
+        if (payload.kind === 'gap') {
+          gaps[payload.reason] = (gaps[payload.reason] ?? 0) + 1;
+          if (payload.reason === 'policy-boundary'
+            && (payload.diagnostic?.code === 'secure-field' || payload.diagnostic?.code === 'surface-security-excluded')) {
+            seenSecureFieldGap = true;
+          }
+          if (mode === 'empty') check(false, 'empty-field-unexpected-snapshot-or-gap');
+        }
         if (payload.kind === 'context.changed') {
           seenContext++;
-          if (mode === 'empty') finish(true);
+          // Observe a quiet window covering same-turn trailing frames and at least
+          // one sample interval so a regressed blank text.snapshot/gap cannot be dropped by stop().
+          if (mode === 'empty' && !emptyQuietTimer) {
+            emptyQuietTimer = setTimeout(() => finish(true), 1500);
+          }
           return;
         }
         if (payload.kind !== 'text.snapshot') return;
         seenText++;
+        if (mode === 'empty') check(false, 'empty-field-unexpected-snapshot-or-gap');
         if (mode === 'plain' && payload.text === PLAIN) finish(true);
         if (mode === 'visible' && visibleSnapshot(payload)) finish(true);
         if (mode === 'async') {
@@ -160,9 +174,11 @@ try {
       if (mode === 'async') await prepareFixture('async', Math.min(6000, CASE_WAIT_MS));
       const found = await observed;
       clearTimeout(timer); timer = undefined;
+      if (emptyQuietTimer) { clearTimeout(emptyQuietTimer); emptyQuietTimer = undefined; }
       check(!observationFailure, observationFailure ?? 'observation-failed');
       check(mode === 'secure' || found, `${mode}-evidence-timeout`);
       const finalStatus = supervisor.status();
+      if (mode === 'empty') check(finalStatus.dropped === 0, 'empty-field-dropped-observations');
       if (mode === 'secure' && finalStatus.state === 'paused' && finalStatus.reason === 'secure-input-suppressed') {
         secureInputSuppressed = true;
       } else {
@@ -213,7 +229,7 @@ try {
   }
   if (mode === 'secure') {
     check(status.counts.text === 0 && seenText === 0, 'secure-field-produced-text');
-    check(secureInputBlockedStart || secureInputSuppressed || (gaps['policy-boundary'] ?? 0) > 0, 'secure-refusal-not-observed');
+    check(secureInputBlockedStart || secureInputSuppressed || seenSecureFieldGap, 'secure-refusal-not-observed');
   }
   if (mode === 'visible') {
     const record = snapshots.find(record => visibleSnapshot(record.payload));
@@ -260,6 +276,7 @@ try {
   failure = failureCode(error);
 } finally {
   if (timer) clearTimeout(timer);
+  if (emptyQuietTimer) clearTimeout(emptyQuietTimer);
   let cleanupConfirmed = false;
   try {
     const stopped = await supervisor?.stop();

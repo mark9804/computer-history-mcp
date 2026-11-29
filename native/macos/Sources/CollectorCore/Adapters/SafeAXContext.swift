@@ -132,7 +132,7 @@ public final class SafeAXContext {
 
     @discardableResult
     public func recordBackendCalls(_ count: Int = 1) -> Bool {
-        guard abortFailure == nil, !budget.textViolated else { return false }
+        guard abortFailure == nil, !budget.textViolated, backend != nil else { return false }
         let now = clock.monotonicMs
         guard now < effectiveDeadlineMs else {
             if !budget.isFinalValidation { extraReasons.insert("tree-time-budget") }
@@ -234,12 +234,15 @@ public final class SafeAXContext {
         let isRoot = node == root
         let before = budget.calls
         let outcome = backend.inspectBackendNode(node.index, isRoot: isRoot)
+        if case .fatal(let failure) = outcome {
+            abort(failure)
+            return .aborted
+        }
         if budget.calls == before, !recordBackendCalls(1) {
-            return .pruned(.workBudget)
+            return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
         }
         switch outcome {
-        case .fatal(let failure):
-            abort(failure)
+        case .fatal:
             return .aborted
         case .pruned(let reason):
             return .pruned(reason)
@@ -408,10 +411,10 @@ public final class SafeAXContext {
         let clampedLimit = min(64, limit)
         let before = budget.calls
         let page = backend.childrenBackendPage(of: node.index, expectedRole: expectedInfo.role, offset: offset, limit: clampedLimit)
-        if budget.calls == before, !recordBackendCalls(1) {
-            return .unavailable(.workBudget)
-        }
         if abortFailure != nil { return .unavailable(.securityPruned) }
+        if budget.calls == before, !recordBackendCalls(1) {
+            return .unavailable(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
+        }
         switch page {
         case .unavailable(let reason):
             return .unavailable(reason)
@@ -490,11 +493,14 @@ public final class SafeAXContext {
             maxUnits: nodeLimit,
             staticTextProbe: spec.staticTextProbe
         )
+        if case .fatal(let failure) = result {
+            abort(failure)
+            return nil
+        }
         if budget.calls == beforeCalls, !recordBackendCalls(1) { return nil }
 
         switch result {
-        case .fatal(let failure):
-            abort(failure)
+        case .fatal:
             return nil
         case .unavailable(let reasons):
             extraReasons.formUnion(reasons)

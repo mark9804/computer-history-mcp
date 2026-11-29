@@ -126,6 +126,9 @@ test('navigation CLI enforces stdin timeout and SIGTERM cancellation', opts, asy
 
   for (const cancel of [false, true]) {
     const child = spawn(binary, ['--navigate-source'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    child.stdin.on('error', () => {
+      // Child may exit before incomplete stdin write completes on SIGTERM.
+    });
     const stdoutPromise = collectStream(child.stdout);
     const stderrPromise = collectStream(child.stderr);
     try {
@@ -149,6 +152,7 @@ test('navigation CLI enforces stdin timeout and SIGTERM cancellation', opts, asy
       if (child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL');
       }
+      child.stdin.destroy();
     }
   }
 });
@@ -197,20 +201,28 @@ test('navigation CLI exits with parent-unavailable when intermediary parent is S
     const exit = await waitForExit(parent, 6_000);
     assert.equal(exit.signal, 'SIGKILL');
 
-    const [stdout, stderr] = await Promise.all([stdoutPromise, stderrPromise]);
+    let drainTimer: NodeJS.Timeout | undefined;
+    const [stdout, stderr] = await Promise.race([
+      Promise.all([stdoutPromise, stderrPromise]),
+      new Promise<never>((_, reject) => {
+        drainTimer = setTimeout(() => reject(new Error('orphan collector did not close stdio after parent SIGKILL')), 6_000);
+      }),
+    ]).finally(() => {
+      if (drainTimer) clearTimeout(drainTimer);
+    });
     assert.equal(stderr.length, 0, stderr.toString('utf8'));
     assertRefusalReceipt(stdout, 'parent-unavailable');
-  } catch (error) {
+  } finally {
     if (parent.pid) {
       try {
         process.kill(-parent.pid, 'SIGKILL');
       } catch {
-        // Group already exited.
+        // Process group already exited.
       }
     }
-    throw error;
-  } finally {
     parent.stdin.destroy();
+    parent.stdout.destroy();
+    parent.stderr.destroy();
   }
 });
 

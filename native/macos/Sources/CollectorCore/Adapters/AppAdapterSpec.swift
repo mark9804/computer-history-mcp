@@ -163,16 +163,22 @@ public struct AppAdapterSpec: Equatable, Sendable {
         return sanitized
     }
 
+    /// Single validator shared by `AppAdapterSpec` and `AXSessionObserver` for
+    /// optional adapter-declared notification names.
+    public static func isValidExtraNotificationName(_ name: String) -> Bool {
+        !name.isEmpty
+            && name.utf16.count <= 128
+            && !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || $0.properties.isWhitespace })
+            && !reservedNotificationNames.contains(name)
+    }
+
     private static func sanitizeObservedNotifications(
         _ raw: [ObservedAXNotification]
     ) -> [ObservedAXNotification] {
         var seen = Set<ObservedAXNotification>()
         var sanitized: [ObservedAXNotification] = []
         for item in raw {
-            guard !item.name.isEmpty,
-                  item.name.utf16.count <= 128,
-                  !item.name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || $0.properties.isWhitespace }),
-                  !reservedNotificationNames.contains(item.name),
+            guard isValidExtraNotificationName(item.name),
                   seen.insert(item).inserted else {
                 continue
             }

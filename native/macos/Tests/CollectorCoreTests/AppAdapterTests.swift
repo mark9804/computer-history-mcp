@@ -1627,6 +1627,12 @@ final class AppAdapterTests: XCTestCase {
                 "AXValueIndicator": .text, // must be stripped (never grant .text via extraRolePolicies)
                 "AXSecureTextField": .composite, // must be stripped (forbidden sensitive role)
                 "AXPasswordField": .wrapper, // must be stripped (forbidden sensitive role)
+                "AXApplication": .wrapper, // must be stripped (forbidden structural role)
+                "AXSystemWide": .wrapper, // must be stripped (forbidden structural role)
+                "AXMenuBar": .composite, // must be stripped (forbidden menu role)
+                "AXMenuBarItem": .composite, // must be stripped (forbidden menu role)
+                "AXMenu": .composite, // must be stripped (forbidden menu role)
+                "AXMenuItem": .composite, // must be stripped (forbidden menu role)
                 "AXButton": .wrapper, // must be stripped (cannot override built-in role)
             ],
             extraObservedNotifications: [
@@ -1645,16 +1651,29 @@ final class AppAdapterTests: XCTestCase {
             ObservedAXNotification(scope: .window, name: "AXLayoutChanged"),
             ObservedAXNotification(scope: .window, name: "AXTitleChanged"),
         ])
+
+        // Verify the 8-item cap on extraObservedNotifications.
+        let overCapSpec = AppAdapterSpec(
+            id: "many-notes",
+            displayName: "Many Notes",
+            extraObservedNotifications: (1...10).map { ObservedAXNotification(scope: .window, name: "AXCustomNote\($0)") }
+        )
+        XCTAssertEqual(overCapSpec.extraObservedNotifications.count, AppAdapterSpec.maxExtraObservedNotifications)
+        XCTAssertEqual(overCapSpec.extraObservedNotifications.first?.name, "AXCustomNote1")
+        XCTAssertEqual(overCapSpec.extraObservedNotifications.last?.name, "AXCustomNote8")
+
         XCTAssertNil(WeightedSurfaceTraversal.rolePolicy(for: "AXSlider"))
         XCTAssertEqual(
             WeightedSurfaceTraversal.rolePolicy(for: "AXSlider", extraRolePolicies: customAdapter.spec.extraRolePolicies),
             .composite
         )
-        // Direct bypass attempt to WeightedSurfaceTraversal.rolePolicy(for:extraRolePolicies:) must also fail closed.
-        XCTAssertNil(WeightedSurfaceTraversal.rolePolicy(
-            for: "AXSecureTextField",
-            extraRolePolicies: ["AXSecureTextField": .composite]
-        ))
+        // Direct bypass attempts to WeightedSurfaceTraversal.rolePolicy(for:extraRolePolicies:) must also fail closed.
+        for forbidden in ["AXSecureTextField", "AXApplication", "AXSystemWide", "AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"] {
+            XCTAssertNil(WeightedSurfaceTraversal.rolePolicy(
+                for: forbidden,
+                extraRolePolicies: [forbidden: .composite]
+            ), "\(forbidden) must be forbidden in extraRolePolicies")
+        }
         XCTAssertNil(WeightedSurfaceTraversal.rolePolicy(
             for: "AXSlider",
             extraRolePolicies: ["AXSlider": .text]
@@ -1709,5 +1728,167 @@ final class AppAdapterTests: XCTestCase {
         XCTAssertTrue(customTree.nodes.contains { $0.text == "-3.5 dB" })
         XCTAssertFalse(customBackend.textReads.contains(1), "Extra composite role must never read AXValue text directly")
         XCTAssertFalse(customBackend.textReads.contains(3), "Protected field must stay blocked even with extraRolePolicies")
+
+        // Verify SurfaceFocusAnchors.collect honors extraRolePolicies when focus sits inside or on AXSlider.
+        for focusedIndex in [1, 2] {
+            let anchorResult = SurfaceFocusAnchors.collect(
+                root: 0,
+                focus: focusedIndex,
+                extraRolePolicies: customAdapter.spec.extraRolePolicies,
+                inspect: { idx in
+                    guard let node = graph[idx] else { return .pruned(.providerRefused) }
+                    return .allowed(WeightedSurfaceMetadata(
+                        role: node.role,
+                        childCount: node.children.count,
+                        isFocused: idx == focusedIndex,
+                        observedAtMs: 1_000,
+                        displayText: node.label,
+                        bounds: nil
+                    ))
+                },
+                parent: { graph[$0]?.parent }
+            )
+            XCTAssertNotNil(anchorResult.plan, "Focus anchor plan must succeed for focused node \(focusedIndex) under extraRolePolicies")
+            XCTAssertEqual(anchorResult.plan?.nodes.last?.handle, focusedIndex)
+        }
+
+        // End-to-end focused capture through SurfaceCaptureRunner must seed and prioritize the focused
+        // AXSlider branch via SurfaceFocusAnchors even behind 40 decoy siblings under a tight call budget
+        // (64 total - 32 validation reserve = 32 exploration calls, insufficient for linear scan past 40 decoys).
+        var wideGraph: [Int: MockNode] = [
+            0: MockNode(role: "AXWindow", children: Array(10..<50) + [1]),
+            1: MockNode(role: "AXSlider", children: [2], parent: 0, label: "Master Gain"),
+            2: MockNode(role: "AXStaticText", parent: 1, text: "-3.5 dB", isFocused: true),
+        ]
+        for idx in 10..<50 {
+            wideGraph[idx] = MockNode(role: "AXGroup", parent: 0)
+        }
+        let focusedBackend = MockAXBackend(wideGraph)
+        let focusedOutcome = SurfaceCaptureRunner.run(
+            adapter: customAdapter,
+            application: app,
+            policy: policy,
+            scope: "window",
+            maxOutputNodes: 8,
+            focus: AXNodeHandle(index: 2),
+            budget: ReadBudget(deadlineMs: 5_000, maxCalls: 64),
+            clock: clock,
+            backend: focusedBackend
+        )
+        guard case .success(let focusedTree) = focusedOutcome else {
+            return XCTFail("Expected focused slider capture to succeed, got \(focusedOutcome)")
+        }
+        XCTAssertTrue(focusedTree.nodes.contains { $0.axRole == "AXSlider" })
+        XCTAssertTrue(focusedTree.nodes.contains { $0.text == "-3.5 dB" && $0.focused == true })
+    }
+
+    func testSafeAXContextDetachBackendReleasesBackendAndFailsClosed() {
+        final class ContextBox: @unchecked Sendable {
+            var context: SafeAXContext?
+        }
+        struct EscapingAdapter: AppAdapter {
+            let spec = AppAdapterSpec(id: "escaping", displayName: "Escaping")
+            let box: ContextBox
+            func extractSurface(context: SafeAXContext) -> CustomSurfaceResult? {
+                box.context = context
+                return nil
+            }
+        }
+
+        let box = ContextBox()
+        weak var weakBackend: MockAXBackend?
+        let app = ApplicationIdentity(applicationId: "org.example.escaping", processId: 911, processStartTime: "birth")
+        let policy = CapturePolicy(allowedApplicationIds: ["org.example.escaping"], captureScope: "window", fieldSecurity: "denylist")
+
+        do {
+            let backend = MockAXBackend([
+                0: MockNode(role: "AXWindow", children: [1]),
+                1: MockNode(role: "AXStaticText", parent: 0, text: "Hello"),
+            ])
+            weakBackend = backend
+            let outcome = SurfaceCaptureRunner.run(
+                adapter: EscapingAdapter(box: box),
+                application: app,
+                policy: policy,
+                scope: "window",
+                maxOutputNodes: 16,
+                focus: nil,
+                budget: ReadBudget(deadlineMs: 5_000),
+                clock: clock,
+                backend: backend
+            )
+            if case .failure(let failure) = outcome {
+                XCTFail("Expected capture to succeed, got \(failure)")
+            }
+        }
+
+        XCTAssertNil(weakBackend, "SafeAXContext must release its strong backend reference on runner exit")
+        guard let escaped = box.context else { return XCTFail("Expected adapter to capture SafeAXContext") }
+        XCTAssertFalse(escaped.canContinue)
+        XCTAssertFalse(escaped.recordBackendCalls(1))
+        XCTAssertNil(escaped.inspect(AXNodeHandle(index: 0)))
+        XCTAssertNil(escaped.children(of: AXNodeHandle(index: 0), offset: 0, limit: 4))
+        XCTAssertNil(escaped.text(of: AXNodeHandle(index: 1)))
+        XCTAssertNil(escaped.bounds(of: AXNodeHandle(index: 0)))
+    }
+
+    func testBoundedBFSRespectsMaxVisitsOneAndMaxDepthOnExpandChildren() {
+        let graph: [Int: MockNode] = [
+            0: MockNode(role: "AXWindow", children: [1]),
+            1: MockNode(role: "AXStaticText", children: [2], parent: 0, text: "Container"),
+            2: MockNode(role: "AXStaticText", parent: 1, text: "Nested"),
+        ]
+        let backend = MockAXBackend(graph)
+        let app = ApplicationIdentity(applicationId: "org.example.bfs", processId: 912, processStartTime: "birth")
+        let policy = CapturePolicy(allowedApplicationIds: ["org.example.bfs"], captureScope: "window", fieldSecurity: "denylist")
+        let context = SafeAXContext(
+            application: app,
+            policy: policy,
+            spec: DeclarativeAdapter.generic.spec,
+            scope: "window",
+            maxOutputNodes: 16,
+            root: AXNodeHandle(index: 0),
+            focus: nil,
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: backend,
+            isBrowserCandidate: false
+        )
+        guard let rootInfo = context.inspect(AXNodeHandle(index: 0)) else {
+            return XCTFail("Expected root inspect")
+        }
+
+        // maxVisits == 1 must visit root once without off-by-one skip.
+        var singleVisited: [Int] = []
+        AXSubtreeHelper.boundedBFS(context: context, rootInfo: rootInfo, maxDepth: 4, maxVisits: 1) { info, _, _ in
+            singleVisited.append(info.handle.index)
+            return .expand(limit: 8)
+        }
+        XCTAssertEqual(singleVisited, [0])
+
+        // .expandChildren at depth == maxDepth must not exceed maxDepth.
+        var depthBoundedVisited: [Int] = []
+        AXSubtreeHelper.boundedBFS(context: context, rootInfo: rootInfo, maxDepth: 1, maxVisits: 16) { info, depth, _ in
+            depthBoundedVisited.append(info.handle.index)
+            if depth == 0 { return .expand(limit: 8) }
+            return .expandChildren([AXNodeHandle(index: 2)])
+        }
+        XCTAssertEqual(depthBoundedVisited, [0, 1])
+    }
+
+    func testWeightedSurfaceTraversalNegativePreparationReturnsOnlyProviderRefused() {
+        let result = WeightedSurfaceTraversal.run(
+            root: 0,
+            limits: .init(maxOutputNodes: 4, maxWork: 100, maxProbes: 50),
+            preparationWork: -1,
+            preparationProbes: 500,
+            inspect: { _ in .pruned(.providerRefused) },
+            children: { _, _, _ in .unavailable(.providerRefused) },
+            text: { _ in nil }
+        )
+        XCTAssertEqual(result.reasons, [.providerRefused])
+        XCTAssertFalse(result.complete)
+        XCTAssertEqual(result.counters.work, 0)
+        XCTAssertEqual(result.counters.probes, 50)
     }
 }

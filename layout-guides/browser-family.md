@@ -56,5 +56,5 @@ Chromium- and Gecko-based desktop browsers share a top-chrome plus document-view
 ## Privacy Boundaries
 
 - **Private / Incognito windows are never captured**: Private, Incognito, InPrivate, and Tor windows are blocked fail-closed before reading page content (producing zero `text.snapshot` / `surface.snapshot` content).
-- **Opt-in browser policy**: Browser capture requires `allowBrowserContent: true` in policy (or explicit allowlist entry); absence of browser records does not imply the user had no browser open.
+- **Opt-in browser policy**: Browser capture requires `applicationScope: "denylist"` with `allowBrowserContent: true` in policy (`allowlist` mode keeps browser capture disabled even if browser IDs are listed); absence of browser records does not imply the user had no browser open.
 - **Safari on macOS**: `com.apple.Safari` is mandatorily excluded at the kernel policy layer on macOS and never appears in captured history.

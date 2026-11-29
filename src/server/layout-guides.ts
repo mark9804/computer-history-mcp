@@ -2,6 +2,11 @@ import { constants } from 'node:fs';
 import { lstat, open, readdir } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  isBrowserApplicationId,
+  isSystemUiApplicationId,
+  mandatoryApplicationDenied,
+} from '../shared/app-policy.ts';
 
 export const LAYOUT_GUIDE_URI_PREFIX = 'computer-history://layout-guides/';
 export const GENERIC_LAYOUT_GUIDE_ID = '_generic';
@@ -307,7 +312,17 @@ export async function loadLayoutGuides(options: LayoutGuideStoreOptions = {}): P
     findByApplicationId: (applicationId: string) => {
       const normalized = applicationId.trim().toLowerCase();
       if (normalized.length === 0) return null;
-      return byBundleId.get(normalized) ?? null;
+      const exact = byBundleId.get(normalized);
+      if (exact) return exact;
+      // Match macOS/Windows adapter routing for non-excluded browser families.
+      if (
+        !mandatoryApplicationDenied(normalized) &&
+        !isSystemUiApplicationId(normalized) &&
+        isBrowserApplicationId(normalized)
+      ) {
+        return byId.get('browser-family') ?? null;
+      }
+      return null;
     },
     findByUri: (uri: string) => {
       if (!uri.startsWith(LAYOUT_GUIDE_URI_PREFIX)) return null;

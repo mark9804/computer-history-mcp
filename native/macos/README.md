@@ -2,11 +2,11 @@
 
 Single unified SwiftPM workspace (`native/macos/Package.swift`, Swift 6.0 strict concurrency, macOS 15+):
 
-- `HistoryContract` (`Sources/HistoryContract/`, `contract-check`) — Foundation-only wire protocol validator and JSON framing library with compile-time embedded `GeneratedWireSchema.swift` (zero runtime `.bundle` resources).
+- `HistoryContract` (`Sources/HistoryContract/`, `Sources/ContractCheck/` / `contract-check`) — Foundation-only wire protocol validator and JSON framing library with compile-time embedded `GeneratedWireSchema.swift` (zero runtime `.bundle` resources).
 - `KeyStoreRequest` / `computer-history-key-store` (`Sources/KeyStoreRequest/`, `Sources/ComputerHistoryKeyStore/`) — Command-driven macOS Keychain helper managing the 32-byte AES-256 master key (`service: com.computer-history.mcp`) over `stdin`/`stdout` with `LAContext` non-interactive auth and explicit secret buffer zeroing (`memset_s`).
 - `CCollectorSupport` (`Sources/CCollectorSupport/`) — POSIX shared-memory progress fence (`/chmcp-*`, magic `CHMPRG02`) and audit-session C helpers.
-- `CollectorCore` (`Sources/CollectorCore/`) — Pure Swift `Sendable` policy SSOT (`Policy/AppPolicy.swift` + `Policy/GeneratedPolicyCatalog.swift` generated from `src/shared/policy/policy-catalog.json`), `CollectorEngine` state machine (`Engine/`), staged `WeightedSurfaceTraversal`, and the split `AppAdapter` framework (`Adapters/ReadBudget.swift`, `AppAdapterSpec.swift`, `SafeAXContext.swift`, `SurfaceCaptureRunner.swift`, data-table `DeclarativeAdapters.swift`, `AXSubtreeHelper.swift`, `WeChatAdapter.swift`, `FigmaAdapter.swift`).
-- `CollectorRuntime` / `computer-history-collector` (`Sources/CollectorRuntime/`, `Sources/CollectorCLI/`) — Event-driven (`DispatchSourceRead`/`Write`/`Process`) parent daemon, isolated AX/input workers, `AppIdentityGate`, `AXValueCodec`, `PassiveEventTap` RAII wrappers, `AXSessionObserver`, and `AXSurfaceBackendSession`.
+- `CollectorCore` (`Sources/CollectorCore/`) — Pure Swift `Sendable` policy SSOT (`Policy/AppPolicy.swift` + `Policy/GeneratedPolicyCatalog.swift` generated from `src/shared/policy/policy-catalog.json`), `CollectorEngine` state machine (`Engine/`), staged `WeightedSurfaceTraversal`, and the split `AppAdapter` framework (`Adapters/ReadBudget.swift`, `AppAdapterSpec.swift`, `SafeAXContext.swift`, `SurfaceCaptureRunner.swift`, `BuiltInAdapters.swift`, data-table `DeclarativeAdapters.swift`, `AXSubtreeHelper.swift`, `WeChatAdapter.swift`, `FigmaAdapter.swift`).
+- `CollectorRuntime` / `computer-history-collector` (`Sources/CollectorRuntime/`, `Sources/ComputerHistoryCollector/`) — Event-driven (`DispatchSourceRead`/`Write`/`Process`) parent daemon, isolated AX/input workers, `AppIdentityGate`, `AXValueCodec`, `PassiveEventTap` RAII wrappers, `AXSessionObserver`, and `AXSurfaceBackendSession`.
 
 Cross-platform file locking lives one level up in [native/storage-lock/](../storage-lock/README.md).
 

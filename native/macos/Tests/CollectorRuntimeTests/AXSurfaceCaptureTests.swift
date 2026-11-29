@@ -109,6 +109,8 @@ final class AXSurfaceCaptureTests: XCTestCase {
             ObservedAXNotification(scope: .focusedField, name: "AXTitleChanged"),
             ObservedAXNotification(scope: .application, name: kAXMenuOpenedNotification), // reserved
             ObservedAXNotification(scope: .window, name: kAXFocusedWindowChangedNotification), // reserved
+            ObservedAXNotification(scope: .window, name: "AX Bad\nName"), // whitespace/control rejected
+            ObservedAXNotification(scope: .window, name: String(repeating: "A", count: 129)), // >128 rejected
         ]
 
         // When window & field are present, each scope resolves to its matching handle with duplicates and reserved names filtered.
@@ -121,6 +123,47 @@ final class AXSurfaceCaptureTests: XCTestCase {
         )
         XCTAssertEqual(full.map(\.0), [100, 200, 300])
         XCTAssertEqual(full.map(\.1), ["AXApplicationShown", "AXLayoutChanged", "AXTitleChanged"])
+
+        // Direct resolution enforces the 8-item cap even when specs bypass AppAdapterSpec.
+        let overCap = (1...12).map { ObservedAXNotification(scope: .window, name: "AXExtra\($0)") }
+        let capped = AXSessionObserver.resolveExtraNotifications(
+            from: overCap,
+            application: 100,
+            window: 200,
+            field: nil,
+            equal: ==
+        )
+        XCTAssertEqual(capped.count, AppAdapterSpec.maxExtraObservedNotifications)
+        XCTAssertEqual(capped.first?.1, "AXExtra1")
+        XCTAssertEqual(capped.last?.1, "AXExtra8")
+
+        // Reuse check distinguishes menuActionsEnabled, window/field presence, and extra notification changes.
+        let baseExtra: [(Int, String)] = [(200, "AXLayoutChanged"), (300, "AXTitleChanged")]
+        XCTAssertTrue(AXSessionObserver.canReuseTarget(
+            observedApp: 100, observedWindow: 200, observedField: 300, observedMenuActions: false, observedExtra: baseExtra,
+            targetApp: 100, targetWindow: 200, targetField: 300, targetMenuActions: false, targetExtra: baseExtra,
+            equalElement: ==, equalName: ==
+        ))
+        XCTAssertFalse(AXSessionObserver.canReuseTarget(
+            observedApp: 100, observedWindow: 200, observedField: 300, observedMenuActions: false, observedExtra: baseExtra,
+            targetApp: 100, targetWindow: 200, targetField: 300, targetMenuActions: true, targetExtra: baseExtra,
+            equalElement: ==, equalName: ==
+        ))
+        XCTAssertFalse(AXSessionObserver.canReuseTarget(
+            observedApp: 100, observedWindow: 200, observedField: 300, observedMenuActions: false, observedExtra: baseExtra,
+            targetApp: 100, targetWindow: 200, targetField: 300, targetMenuActions: false, targetExtra: Array(baseExtra.reversed()),
+            equalElement: ==, equalName: ==
+        ))
+        XCTAssertFalse(AXSessionObserver.canReuseTarget(
+            observedApp: 100, observedWindow: 200, observedField: 300, observedMenuActions: false, observedExtra: baseExtra,
+            targetApp: 100, targetWindow: 200, targetField: 300, targetMenuActions: false, targetExtra: [],
+            equalElement: ==, equalName: ==
+        ))
+        XCTAssertFalse(AXSessionObserver.canReuseTarget(
+            observedApp: 100, observedWindow: 200, observedField: 300, observedMenuActions: false, observedExtra: baseExtra,
+            targetApp: 100, targetWindow: 200, targetField: nil, targetMenuActions: false, targetExtra: baseExtra,
+            equalElement: ==, equalName: ==
+        ))
 
         // When window and field are absent, only application-scoped notifications resolve.
         let appOnly = AXSessionObserver.resolveExtraNotifications(

@@ -148,7 +148,7 @@ What `uninstall.sh` removes:
 2. **All Keys & Credentials**:
    - Deletes all macOS Login Keychain master key entries under `com.computer-history.mcp` and legacy `com.computer-access.mcp` (all accounts, including `master-key` and `history.<deviceId>`).
    - Revokes `admin.token`, `auth-leases.json` (invalidating all issued `chmcp_*` and legacy `camcp_*` MCP client tokens), `restart-resume.json`, and Windows `master.key.dpapi` inside each data directory.
-3. **Current & Legacy Data Stores**: Deletes `~/Library/Application Support/computer-history-mcp` and `~/Library/Application Support/computer-access-mcp` on macOS (or `$XDG_DATA_HOME` / `~/.local/share` on Linux, `%LOCALAPPDATA%` under Git Bash, plus `$COMPUTER_HISTORY_DATA_DIR`, `$COMPUTER_ACCESS_DATA_DIR`, and any `--data-dir` path), along with macOS runtime lock directories in `/private/tmp/dsh-computer-{history,access}-<uid>`.
+3. **Current & Legacy Data Stores**: Deletes `~/Library/Application Support/computer-history-mcp` and `~/Library/Application Support/computer-access-mcp` on macOS (or `$XDG_DATA_HOME` / `~/.local/share` on Linux, `%LOCALAPPDATA%` under Git Bash, plus `$COMPUTER_HISTORY_DATA_DIR`, `$COMPUTER_ACCESS_DATA_DIR`, and any `--data-dir` path), along with macOS runtime lock directories in `/private/tmp/computer-history-<uid>` and legacy `/private/tmp/dsh-computer-{history,access}-<uid>`.
 4. **Installed CLI & Build Outputs**: Uninstalls global `pnpm` / `npm` links for `computer-history-mcp` / `computer-access-mcp` if present, and removes local `dist/`, `native-bin/`, and native build directories (unless `--keep-build` is passed).
 
 ### Windows (PowerShell)

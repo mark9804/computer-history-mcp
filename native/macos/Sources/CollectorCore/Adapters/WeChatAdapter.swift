@@ -152,14 +152,16 @@ public struct WeChatAdapter: AppAdapter {
         guard let tailChildren = context.children(of: listInfo.handle, offset: tailOffset, limit: tailLimit) else {
             return truncated
         }
-        var collected: [CustomSurfaceNode] = []
+        var collected: [(info: AXNodeInfo, text: String)] = []
+        var localSeen = Set<AXNodeHandle>()
 
         func appendTextLeaf(_ info: AXNodeInfo) {
             guard collected.count < messageSlots,
-                  emitter.reserve(info.handle),
+                  !emitter.contains(info.handle),
+                  localSeen.insert(info.handle).inserted,
                   let body = context.text(of: info.handle),
                   !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            collected.append(emitter.buildNode(info, parent: listInfo.handle, role: "text", text: body))
+            collected.append((info: info, text: body))
         }
 
         for child in tailChildren.reversed() {
@@ -188,7 +190,9 @@ public struct WeChatAdapter: AppAdapter {
                 }
             }
         }
-        emitter.appendPrepared(Array(collected.reversed()))
+        for item in collected.reversed() {
+            emitter.emit(item.info, parent: listInfo.handle, role: "text", text: item.text)
+        }
         return truncated
     }
 }

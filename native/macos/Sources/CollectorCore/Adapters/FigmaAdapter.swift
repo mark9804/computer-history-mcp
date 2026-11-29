@@ -137,7 +137,7 @@ public struct FigmaAdapter: AppAdapter {
         // Zone 1: Root container + Main AXWebArea (title + Figma URL) + Open File Tabs.
         let rootText = webAreas.main.handle == context.root ? context.displayText(of: webAreas.main.handle) : nil
         emitter.emit(rootInfo, parent: nil, role: "container", text: rootText)
-        if webAreas.main.handle != context.root {
+        if webAreas.main.handle != context.root, emitter.remainingSlots > 0 {
             emitter.emit(
                 webAreas.main,
                 parent: context.root,
@@ -595,7 +595,7 @@ public struct FigmaAdapter: AppAdapter {
         emitter: inout SurfaceNodeEmitter,
         truncated: inout Bool
     ) {
-        guard emitter.remainingSlots > 0, context.canContinue else { return }
+        guard emitter.remainingSlots > 0, !emitter.contains(leftSidebar.handle), context.canContinue else { return }
         let leftSidebarBounds = context.bounds(of: leftSidebar.handle)?.bounds
         guard emitter.emit(
             leftSidebar,

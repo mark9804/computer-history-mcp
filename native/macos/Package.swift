@@ -56,7 +56,7 @@ let package = Package(
         ),
         .testTarget(
             name: "CollectorRuntimeTests",
-            dependencies: ["CollectorRuntime", "CollectorCore", "CCollectorSupport"]
+            dependencies: ["CollectorRuntime", "CollectorCore", "CCollectorSupport", "ComputerHistoryCollector"]
         ),
     ]
 )

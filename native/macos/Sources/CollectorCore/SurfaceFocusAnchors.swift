@@ -56,6 +56,7 @@ enum SurfaceFocusAnchors {
         maxHops: Int = maximumHops,
         maxWork: Int = maximumWork,
         maxProbes: Int = maximumProbes,
+        extraRolePolicies: [String: WeightedSurfaceRolePolicy] = [:],
         inspect: (Handle) -> WeightedSurfaceInspection,
         parent: (Handle) -> Handle?,
         shouldContinue: () -> Bool = { true }
@@ -84,7 +85,10 @@ enum SurfaceFocusAnchors {
             guard shouldContinue() else { return failed(.budget) }
             guard case let .allowed(metadata) = inspection,
                   (0...1_000_000).contains(metadata.childCount),
-                  let policy = WeightedSurfaceTraversal.rolePolicy(for: metadata.role),
+                  let policy = WeightedSurfaceTraversal.rolePolicy(
+                      for: metadata.role,
+                      extraRolePolicies: extraRolePolicies
+                  ),
                   reversed.isEmpty || !policy.readsText else {
                 return failed(.unavailable)
             }

@@ -21,7 +21,7 @@ internal enum AXSubtreeHelper {
         var queue: [(handle: AXNodeHandle, depth: Int)] = [(rootInfo.handle, 0)]
         var visited: Set<AXNodeHandle> = [rootInfo.handle]
         var cursor = 0
-        var visits = 1
+        var visits = 0
 
         while cursor < queue.count,
               visits < maxVisits,
@@ -29,12 +29,12 @@ internal enum AXSubtreeHelper {
               !context.isAborted {
             let entry = queue[cursor]
             cursor += 1
+            visits += 1
             let isRoot = entry.handle == rootInfo.handle
             let info: AXNodeInfo
             if isRoot {
                 info = rootInfo
             } else {
-                visits += 1
                 guard let fresh = context.inspect(entry.handle) else { continue }
                 info = fresh
             }
@@ -45,6 +45,7 @@ internal enum AXSubtreeHelper {
             case .skipChildren:
                 continue
             case .expandChildren(let children):
+                guard entry.depth < maxDepth else { continue }
                 for child in children where visited.insert(child).inserted {
                     queue.append((child, entry.depth + 1))
                 }
@@ -87,46 +88,29 @@ internal struct SurfaceNodeEmitter {
         return rect.width <= 0 || rect.height <= 0
     }
 
-    mutating func reserve(_ handle: AXNodeHandle) -> Bool {
-        seen.insert(handle).inserted
-    }
-
-    mutating func buildNode(
-        _ info: AXNodeInfo,
-        parent: AXNodeHandle?,
-        role: String,
-        text: String?
-    ) -> CustomSurfaceNode {
-        let bounds = context.bounds(of: info.handle)
-        let isFocused = !focusAssigned && (context.focus.map { $0 == info.handle } ?? info.isFocused)
-        if isFocused { focusAssigned = true }
-        return CustomSurfaceNode(
-            handle: info.handle,
-            parent: parent,
-            role: role,
-            axRole: info.role,
-            text: text,
-            isFocused: isFocused,
-            observedAtMs: info.observedAtMs,
-            bounds: bounds?.bounds,
-            boundsObservedAtMs: bounds?.observedAtMs
-        )
-    }
-
     @discardableResult
     mutating func emit(
         _ info: AXNodeInfo,
         parent: AXNodeHandle?,
         role: String,
-        text: String?
+        text: @autoclosure () -> String?
     ) -> Bool {
         guard nodes.count < maxNodes, seen.insert(info.handle).inserted else { return false }
-        nodes.append(buildNode(info, parent: parent, role: role, text: text))
+        let resolvedText = text()
+        let bounds = context.bounds(of: info.handle)
+        let isFocused = !focusAssigned && (context.focus.map { $0 == info.handle } ?? info.isFocused)
+        if isFocused { focusAssigned = true }
+        nodes.append(CustomSurfaceNode(
+            handle: info.handle,
+            parent: parent,
+            role: role,
+            axRole: info.role,
+            text: resolvedText,
+            isFocused: isFocused,
+            observedAtMs: info.observedAtMs,
+            bounds: bounds?.bounds,
+            boundsObservedAtMs: bounds?.observedAtMs
+        ))
         return true
-    }
-
-    mutating func appendPrepared(_ prepared: [CustomSurfaceNode]) {
-        guard !prepared.isEmpty, nodes.count < maxNodes else { return }
-        nodes.append(contentsOf: prepared.prefix(maxNodes - nodes.count))
     }
 }

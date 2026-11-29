@@ -69,8 +69,7 @@ final class AXSessionObserver {
     ) -> [(Element, String)] {
         var resolved: [(Element, String)] = []
         for spec in specs {
-            guard !spec.name.isEmpty,
-                  !AppAdapterSpec.reservedNotificationNames.contains(spec.name) else {
+            guard AppAdapterSpec.isValidExtraNotificationName(spec.name) else {
                 continue
             }
             let target: Element?
@@ -109,8 +108,7 @@ final class AXSessionObserver {
         var sanitized: [(AXUIElement, CFString)] = []
         for (element, name) in raw {
             let nameString = name as String
-            guard !nameString.isEmpty,
-                  !AppAdapterSpec.reservedNotificationNames.contains(nameString) else {
+            guard AppAdapterSpec.isValidExtraNotificationName(nameString) else {
                 continue
             }
             if !sanitized.contains(where: { CFEqual($0.0, element) && CFEqual($0.1, name) }) {
@@ -119,6 +117,36 @@ final class AXSessionObserver {
             }
         }
         return sanitized
+    }
+
+    static func canReuseTarget<Element, Name>(
+        observedApp: Element?,
+        observedWindow: Element?,
+        observedField: Element?,
+        observedMenuActions: Bool,
+        observedExtra: [(Element, Name)],
+        targetApp: Element,
+        targetWindow: Element?,
+        targetField: Element?,
+        targetMenuActions: Bool,
+        targetExtra: [(Element, Name)],
+        equalElement: (Element, Element) -> Bool,
+        equalName: (Name, Name) -> Bool
+    ) -> Bool {
+        guard observedMenuActions == targetMenuActions,
+              observedApp.map({ equalElement($0, targetApp) }) == true else {
+            return false
+        }
+        let sameWindow = (observedWindow == nil && targetWindow == nil) ||
+            observedWindow.flatMap { old in targetWindow.map { equalElement(old, $0) } } == true
+        let sameField = (observedField == nil && targetField == nil) ||
+            observedField.flatMap { old in targetField.map { equalElement(old, $0) } } == true
+        guard sameWindow, sameField, observedExtra.count == targetExtra.count else {
+            return false
+        }
+        return zip(observedExtra, targetExtra).allSatisfy { lhs, rhs in
+            equalElement(lhs.0, rhs.0) && equalName(lhs.1, rhs.1)
+        }
     }
 
     var refcon: UnsafeMutableRawPointer {
@@ -136,17 +164,22 @@ final class AXSessionObserver {
     ) {
         guard target.menuActionsEnabled || target.window != nil else { return }
         let sanitizedExtra = Self.sanitizeExtraRegistrations(target.extraNotifications)
-        let sameApp = observedApp.map { CFEqual($0, target.application) } == true
-        let sameWindow = (observedWindow == nil && target.window == nil) ||
-            observedWindow.flatMap { old in target.window.map { CFEqual(old, $0) } } == true
-        let sameField = (observedField == nil && target.field == nil) ||
-            observedField.flatMap { old in target.field.map { CFEqual(old, $0) } } == true
-        let sameExtra = observedExtraNotifications.count == sanitizedExtra.count &&
-            zip(observedExtraNotifications, sanitizedExtra).allSatisfy { lhs, rhs in
-                CFEqual(lhs.0, rhs.0) && CFEqual(lhs.1, rhs.1)
-            }
+        let reusable = Self.canReuseTarget(
+            observedApp: observedApp,
+            observedWindow: observedWindow,
+            observedField: observedField,
+            observedMenuActions: observedMenuActions,
+            observedExtra: observedExtraNotifications,
+            targetApp: target.application,
+            targetWindow: target.window,
+            targetField: target.field,
+            targetMenuActions: target.menuActionsEnabled,
+            targetExtra: sanitizedExtra,
+            equalElement: { CFEqual($0, $1) },
+            equalName: { CFEqual($0, $1) }
+        )
 
-        if sameApp, sameWindow, sameField, observedMenuActions == target.menuActionsEnabled, sameExtra,
+        if reusable,
            let existing = observer, !registrations.isEmpty {
             if target.menuActionsEnabled, callbacks.needsMenuBarHandles(),
                let observerDeadline = AXPhaseBudget.observerDeadline(

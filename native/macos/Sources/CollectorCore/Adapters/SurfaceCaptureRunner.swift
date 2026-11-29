@@ -128,6 +128,7 @@ public enum SurfaceCaptureRunner {
                             maxHops: SurfaceFocusAnchors.maximumHops,
                             maxWork: min(SurfaceFocusAnchors.maximumWork, limits.maxWork / 2),
                             maxProbes: min(SurfaceFocusAnchors.maximumProbes, limits.maxProbes / 4),
+                            extraRolePolicies: adapter.spec.extraRolePolicies,
                             inspect: { handle in
                                 let res = context.inspectForTraversal(handle)
                                 if case .allowed(let meta) = res,

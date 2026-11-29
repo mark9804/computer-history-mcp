@@ -235,12 +235,22 @@ private struct WeightedSurfaceObservation<Handle: Hashable> {
 }
 
 public enum WeightedSurfaceTraversal {
+    private static let forbiddenExtraRoles: Set<String> = [
+        "axsecuretextfield",
+        "axpasswordfield",
+        "axprotectedcontent",
+        "axapplication",
+        "axsystemwide",
+        "axmenubar",
+        "axmenubaritem",
+        "axmenu",
+        "axmenuitem",
+    ]
+
     public static func isForbiddenExtraRole(_ role: String) -> Bool {
         let normalized = role.lowercased()
         return normalized.isEmpty
-            || normalized == "axsecuretextfield"
-            || normalized == "axpasswordfield"
-            || normalized == "axprotectedcontent"
+            || forbiddenExtraRoles.contains(normalized)
             || normalized.contains("password")
             || normalized.contains("secure")
             || normalized.contains("protected")
@@ -296,6 +306,17 @@ public enum WeightedSurfaceTraversal {
         shouldContinue: () -> Bool = { true },
         shouldContinueAfterWork: (() -> Bool)? = nil
     ) -> WeightedSurfaceTraversalResult<Handle> {
+        if preparationWork < 0 || preparationProbes < 0 {
+            var counters = WeightedSurfaceTraversalCounters()
+            counters.work = min(limits.maxWork, max(0, preparationWork))
+            counters.probes = min(limits.maxProbes, max(0, preparationProbes))
+            return WeightedSurfaceTraversalResult(
+                nodes: [],
+                reasons: [.providerRefused],
+                complete: false,
+                counters: counters
+            )
+        }
         var session = TraversalSession(
             root: root,
             limits: limits,
@@ -309,10 +330,6 @@ public enum WeightedSurfaceTraversal {
             preparationProbes: preparationProbes,
             focusAnchors: focusAnchors
         )
-        if preparationWork < 0 || preparationProbes < 0 {
-            session.note(.providerRefused)
-            return WeightedSurfaceTraversalResult(nodes: [], reasons: session.reasons, complete: false, counters: session.counters)
-        }
         session.seedAnchors()
         session.stepWorkQueue(
             inspect: inspect,
