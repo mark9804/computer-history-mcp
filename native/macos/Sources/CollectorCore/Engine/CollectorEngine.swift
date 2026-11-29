@@ -503,6 +503,11 @@ public final class CollectorEngine {
                   (record.privateState == "user-authorized" && policy.applicationScope == "denylist" && policy.allowBrowserContent == true) else { return }
         }
         let fresh = environment.validateBeforeAccept()
+        // Re-check lifecycle/epoch before mutating desktop or dispatching boundaries
+        // in case `validateBeforeAccept()` synchronously stopped/paused the engine.
+        guard !shouldExit, lifecycle.isRunning,
+              record.captureEpoch == captureEpoch,
+              record.policyRevision == policyRevision else { return }
         if fresh.accessibility, environment.secureInputBlocked {
             desktop = fresh.desktop
             secureInputDetected()

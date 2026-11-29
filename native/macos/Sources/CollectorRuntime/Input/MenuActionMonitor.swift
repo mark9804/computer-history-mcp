@@ -21,10 +21,12 @@ final class MenuActionMonitor {
     private var tap: PassiveEventTap?
     private var active = false
     private var secureInputBlocked = false
+    private var disabledByTapFault = false
     private var acceptAfterNanoseconds: UInt64 = 0
+    private var timeoutRecoveryBudget = TapTimeoutRecoveryBudget()
 
     var isActive: Bool {
-        guard active, !secureInputBlocked, let tap else { return false }
+        guard active, !secureInputBlocked, !disabledByTapFault, let tap else { return false }
         return tap.isValidAndEnabled
     }
 
@@ -44,7 +46,7 @@ final class MenuActionMonitor {
 
     @discardableResult
     func begin() -> Bool {
-        guard !secureInputBlocked else { return false }
+        guard !secureInputBlocked, !disabledByTapFault else { return false }
         if isActive { return true }
         end()
         // Degrade gracefully without prompting or pausing capture when Input Monitoring is absent.
@@ -56,6 +58,7 @@ final class MenuActionMonitor {
         let mask = (CGEventMask(1) << CGEventType.leftMouseUp.rawValue) |
             (CGEventMask(1) << CGEventType.keyDown.rawValue)
         invalidate()
+        timeoutRecoveryBudget.reset()
         active = true
         switch PassiveEventTap.create(eventsOfInterest: mask, runLoop: CFRunLoopGetCurrent(), handler: { [weak self] type, event in
             self?.receive(type, event)
@@ -93,16 +96,22 @@ final class MenuActionMonitor {
             suppressSecureInput()
             return
         }
-        guard let tap, tap.isValidAndEnabled, CGPreflightListenEventAccess() else {
-            // Stay dormant without faulting the collector.
+        guard let tap, tap.isValidAndEnabled else {
+            // Stay dormant for the remainder of this worker lifecycle without faulting capture.
+            disabledByTapFault = true
+            end()
+            return
+        }
+        guard CGPreflightListenEventAccess() else {
             end()
             return
         }
     }
 
     private func receive(_ type: CGEventType, _ event: CGEvent) {
-        guard active, !secureInputBlocked else { return }
+        guard active, !secureInputBlocked, !disabledByTapFault else { return }
         if type == .tapDisabledByUserInput {
+            disabledByTapFault = true
             end()
             return
         }
@@ -111,7 +120,11 @@ final class MenuActionMonitor {
                 suppressSecureInput()
                 return
             }
-            if let tap, CGPreflightListenEventAccess(), tap.reenable() {
+            let nowNanos = DispatchTime.now().uptimeNanoseconds
+            if let tap,
+               CGPreflightListenEventAccess(),
+               timeoutRecoveryBudget.allowRecovery(nowNanoseconds: nowNanos),
+               tap.reenable() {
                 // Fence events timestamped during the disabled transition window,
                 // then re-verify Secure Input and TCC after re-enabling.
                 invalidate()
@@ -124,11 +137,21 @@ final class MenuActionMonitor {
                 }
                 return
             }
+            disabledByTapFault = true
             end()
             return
         }
         // Fast path: do not inspect event fields when no top-menu-bar menu is open.
         guard isMenuOpen() else { return }
+        guard let tap, tap.isValidAndEnabled else {
+            disabledByTapFault = true
+            end()
+            return
+        }
+        guard CGPreflightListenEventAccess() else {
+            end()
+            return
+        }
         if IsSecureEventInputEnabled() {
             suppressSecureInput()
             return

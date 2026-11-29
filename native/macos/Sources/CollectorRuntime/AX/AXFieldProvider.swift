@@ -63,6 +63,7 @@ final class AXFieldProvider: TextFieldProvider {
     private var verifiedNormalBrowserWindows: [AXUIElement] = []
     private(set) var focusObservation: FocusElementRead<AXUIElement> = .failure
     private(set) var privateWindowBlocked = false
+    private(set) var sensitiveWindowBlocked = false
     private var windowBoundaryFailed = false
     private var ownershipBoundaryFailed = false
     private var surfaceFailures = SurfaceReadDiagnostics()
@@ -92,7 +93,7 @@ final class AXFieldProvider: TextFieldProvider {
     }
 
     var canFallbackToUnfocusedWindow: Bool {
-        guard !privateWindowBlocked, !secureInputObserved, surfaceFailure != .securityExcluded else { return false }
+        guard !privateWindowBlocked, !sensitiveWindowBlocked, !secureInputObserved, surfaceFailure != .securityExcluded else { return false }
         if focusObservation.isExplicitlyAbsent { return true }
         return lastFocusResolveStatus != .notPermitted && !lastFocusResolveDeadlineExceeded
     }
@@ -660,6 +661,12 @@ final class AXFieldProvider: TextFieldProvider {
         return observed
     }
 
+    func markSensitiveWindowBlocked() {
+        sensitiveWindowBlocked = true
+        noteSurfaceFailure(.securityExcluded)
+        boundaryDiagnostic?.note(.securityExcluded)
+    }
+
     func resolveUnfocusedWindow() -> Bool {
         guard policy.captureScope == "window",
               adapter.spec.windowAnchor.allowsUnfocusedWindow,
@@ -676,6 +683,13 @@ final class AXFieldProvider: TextFieldProvider {
             let focusedFacts = metadata(focused)
             if focusedFacts.hasSensitiveEvidence {
                 noteSurfaceFailure(.securityExcluded)
+                activeBudget = nil
+                return false
+            }
+            // Fail closed if the focused element's security metadata could not
+            // be proven safe (e.g. cross-process AutoFill/password helper view).
+            guard focusedFacts.status == .success,
+                  TextSecurityGate.mayTraverse(subrole: focusedFacts.subroleRead, protectedContent: focusedFacts.protectedRead) else {
                 activeBudget = nil
                 return false
             }
@@ -749,11 +763,11 @@ final class AXFieldProvider: TextFieldProvider {
     func inspectValidUnfocusedWindow(_ element: AXUIElement) -> (valid: Bool, rect: SurfaceAbsoluteRect?) {
         var safeRect: SurfaceAbsoluteRect?
         let accepted = checkRequiredBoundary {
-            guard !windowBoundaryFailed, !privateWindowBlocked, application() != nil,
+            guard !windowBoundaryFailed, !privateWindowBlocked, !sensitiveWindowBlocked, application() != nil,
                   let pid = readBoundaryPID(element), boundaryPIDMatches(pid) else { return false }
             let facts = metadata(element)
             if facts.hasSensitiveEvidence {
-                noteSurfaceFailure(.securityExcluded)
+                markSensitiveWindowBlocked()
                 return false
             }
             if rejectIfPrivateWindow(element, facts: facts) { return false }
@@ -782,7 +796,10 @@ final class AXFieldProvider: TextFieldProvider {
     func role(of element: AXUIElement) -> String? {
         guard let value = attribute(element, kAXRoleAttribute as CFString) else { return nil }
         guard let role = AXValueCodec.string(value) else { boundaryDiagnostic?.note(.boundaryAXFailed); return nil }
-        if requiredSurfaceBoundary && role == "AXSecureTextField" { noteSurfaceFailure(.securityExcluded) }
+        if role == "AXSecureTextField" {
+            boundaryDiagnostic?.note(.securityExcluded)
+            if requiredSurfaceBoundary { noteSurfaceFailure(.securityExcluded) }
+        }
         return role
     }
 
@@ -991,7 +1008,7 @@ final class AXFieldProvider: TextFieldProvider {
             // Non-root descendants come from walking kAXChildrenAttribute of an
             // already-verified root window; verify local PID match without
             // redundant per-child window/workspace IPCs.
-            guard !secureInputObserved, !privateWindowBlocked else { return false }
+            guard !secureInputObserved, !privateWindowBlocked, !sensitiveWindowBlocked else { return false }
             guard let pid = readBoundaryPID(element), boundaryPIDMatches(pid) else { return false }
             return true
         }
@@ -1026,19 +1043,27 @@ final class AXFieldProvider: TextFieldProvider {
             return nil
         }
 
-        let alreadyUsedCalls = isWindowOnly ? (activeBudget?.calls ?? 0) : 0
-        let surfaceBudget = ReadBudget(
-            deadlineMs: deadlineMonotonicMs,
-            finalValidationReserveMs: ReadBudget.defaultFinalValidationReserveMs,
-            maxCalls: max(1, 768 - alreadyUsedCalls),
-            validationReserveCalls: ReadBudget.defaultFinalValidationReserveCalls,
-            maxTextUnits: maxText
-        )
-        guard surfaceBudget.hasExplorationHeadroom(nowMs: SystemCollectorClock().monotonicMs) else {
+        // Reserve calls for Session.readUnfocusedWindow's outer hard-phase
+        // `remainsSameFocusAndWindow` check (7-11 calls) so a saturated surface
+        // traversal can neither exceed 768 total calls nor starve final validation.
+        let outerFinalReserveCalls = isWindowOnly ? 24 : 0
+        let preEntryUsedCalls = isWindowOnly ? (activeBudget?.calls ?? 0) : 0
+        let preEntryRemaining = 768 - preEntryUsedCalls - outerFinalReserveCalls
+        guard preEntryRemaining > ReadBudget.defaultFinalValidationReserveCalls,
+              ReadBudget(
+                  deadlineMs: deadlineMonotonicMs,
+                  finalValidationReserveMs: ReadBudget.defaultFinalValidationReserveMs,
+                  maxCalls: preEntryRemaining,
+                  validationReserveCalls: ReadBudget.defaultFinalValidationReserveCalls,
+                  maxTextUnits: maxText
+              ).hasExplorationHeadroom(nowMs: SystemCollectorClock().monotonicMs) else {
             noteSurfaceFailure(.notStartedBudget)
             return nil
         }
 
+        // Scope `requiredSurfaceBoundary` strictly to entry boundary checks so
+        // pruning non-root sensitive descendants during traversal never poisons
+        // `surfaceFailures` with `.securityExcluded`.
         requiredSurfaceBoundary = true
         defer {
             requiredSurfaceBoundary = false
@@ -1049,7 +1074,7 @@ final class AXFieldProvider: TextFieldProvider {
         if shouldBlockPrivateWindows {
             let windowFacts = metadata(targetWindow)
             if windowFacts.hasSensitiveEvidence {
-                noteSurfaceFailure(.securityExcluded)
+                markSensitiveWindowBlocked()
                 return nil
             }
             if rejectIfPrivateWindow(targetWindow, facts: windowFacts) { return nil }
@@ -1067,6 +1092,27 @@ final class AXFieldProvider: TextFieldProvider {
                 else { noteSurfaceFailure(.boundaryUnverified) }
                 return nil
             }
+        }
+        requiredSurfaceBoundary = false
+
+        // Re-snapshot `activeBudget.calls` AFTER entry checks so pre-traversal
+        // calls are deducted accurately and total window-sampling calls stay <= 768.
+        let usedCallsAfterEntry = isWindowOnly ? (activeBudget?.calls ?? 0) : 0
+        let availableSurfaceCalls = 768 - usedCallsAfterEntry - outerFinalReserveCalls
+        guard availableSurfaceCalls > ReadBudget.defaultFinalValidationReserveCalls else {
+            noteSurfaceFailure(.notStartedBudget)
+            return nil
+        }
+        let surfaceBudget = ReadBudget(
+            deadlineMs: deadlineMonotonicMs,
+            finalValidationReserveMs: ReadBudget.defaultFinalValidationReserveMs,
+            maxCalls: availableSurfaceCalls,
+            validationReserveCalls: ReadBudget.defaultFinalValidationReserveCalls,
+            maxTextUnits: maxText
+        )
+        guard surfaceBudget.hasExplorationHeadroom(nowMs: SystemCollectorClock().monotonicMs) else {
+            noteSurfaceFailure(.notStartedBudget)
+            return nil
         }
 
         let session = AXSurfaceBackendSession(
@@ -1103,6 +1149,10 @@ final class AXFieldProvider: TextFieldProvider {
             noteSurfaceFailure(failure)
             return nil
         case .success(let captured):
+            guard !privateWindowBlocked, !sensitiveWindowBlocked else {
+                noteSurfaceFailure(.securityExcluded)
+                return nil
+            }
             surfaceReadUnits = captured.nodes.reduce(0) { $0 + ($1.text?.utf16.count ?? 0) }
             let alreadyAccounted = max(0, sampleTextBudget.textUnits - beforeSurfaceSampleUnits)
             let displayOnlyUnits = max(0, surfaceReadUnits - alreadyAccounted)
@@ -1162,11 +1212,11 @@ final class AXFieldProvider: TextFieldProvider {
         let allowMainFallback = policy.captureScope == "window" && adapter.spec.windowAnchor.allowsTopLevelFallback
         switch anchor {
         case .unresolved:
-            if privateWindowBlocked { boundaryDiagnostic?.note(.securityExcluded) }
+            if privateWindowBlocked || sensitiveWindowBlocked { boundaryDiagnostic?.note(.securityExcluded) }
             return false
         case .unfocusedWindow(let window, let requiresAbsentFocusAnchor):
-            guard !windowBoundaryFailed, !privateWindowBlocked, let app else {
-                if privateWindowBlocked { boundaryDiagnostic?.note(.securityExcluded) }
+            guard !windowBoundaryFailed, !privateWindowBlocked, !sensitiveWindowBlocked, let app else {
+                if privateWindowBlocked || sensitiveWindowBlocked { boundaryDiagnostic?.note(.securityExcluded) }
                 windowBoundaryFailed = true
                 return false
             }
@@ -1181,18 +1231,28 @@ final class AXFieldProvider: TextFieldProvider {
                     window: { self.activeWindowAttribute(app, allowMainFallback: allowMainFallback) },
                     inspectWindow: { self.validUnfocusedWindow($0) },
                     sameWindow: { self.sameBoundaryHandle($0, $1) },
-                    shouldContinue: { !self.windowBoundaryFailed && !self.privateWindowBlocked && self.boundaryBeforeDeadline() }
+                    shouldContinue: { !self.windowBoundaryFailed && !self.privateWindowBlocked && !self.sensitiveWindowBlocked && self.boundaryBeforeDeadline() }
                 )
             } else {
-                // Revalidate unfocused fallback window and ensure no sensitive field gained focus.
+                // Revalidate unfocused fallback window and fail closed if focus read fails
+                // or focused element cannot be proven non-sensitive and traversable.
                 valid = {
                     guard self.boundaryBeforeDeadline(), self.application() == self.expected else { return false }
-                    if case .element(let currentFocus) = self.focusedElementRead(app) {
+                    switch self.focusedElementRead(app) {
+                    case .noValue, .attributeUnsupported:
+                        break
+                    case .element(let currentFocus):
                         let facts = self.metadata(currentFocus)
                         if facts.hasSensitiveEvidence {
                             self.noteSurfaceFailure(.securityExcluded)
                             return false
                         }
+                        guard facts.status == .success,
+                              TextSecurityGate.mayTraverse(subrole: facts.subroleRead, protectedContent: facts.protectedRead) else {
+                            return false
+                        }
+                    case .failure, .malformed:
+                        return false
                     }
                     guard self.boundaryBeforeDeadline(),
                           let freshWindow = self.activeWindowAttribute(app, allowMainFallback: allowMainFallback),
@@ -1209,7 +1269,7 @@ final class AXFieldProvider: TextFieldProvider {
             }
             return valid
         case .focused(let field, let window, let topLevel):
-            if privateWindowBlocked {
+            if privateWindowBlocked || sensitiveWindowBlocked {
                 boundaryDiagnostic?.note(.securityExcluded)
                 return false
             }

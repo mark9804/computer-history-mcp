@@ -211,9 +211,13 @@ func sessionWorkerRunLoopWaitSeconds(
 
 func runSessionWorker(_ options: CLIOptions) -> Int32 {
     guard !options.fixture else { return 64 }
+    guard let parent = options.parentPid, parent > 1, getppid() == parent else {
+        CollectorDebugTrace.record("session-parent-lost", stack: true)
+        _exit(70)
+    }
     WorkerProgress.attachFromEnvironment()
     defer { WorkerProgress.detach() }
-    let parent = getppid(), clock = SystemCollectorClock()
+    let clock = SystemCollectorClock()
     let watchdogQueue = DispatchQueue(label: "computer-history.session-watchdog", qos: .userInitiated)
     let watchdogDeadline = WorkerDeadline(clock.monotonicMs + 5_500)
 

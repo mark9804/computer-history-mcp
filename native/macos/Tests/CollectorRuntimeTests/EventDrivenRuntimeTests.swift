@@ -155,9 +155,16 @@ final class EventDrivenRuntimeTests: XCTestCase {
         ]))
         let writeFD = inPipe[1]
         _ = configureFrame.withUnsafeBytes { Darwin.write(writeFD, $0.baseAddress, $0.count) }
-        writerQueue.asyncAfter(deadline: .now() + .milliseconds(1_200)) {
+        let stopWorkItem = DispatchWorkItem {
             _ = stopFrame.withUnsafeBytes { Darwin.write(writeFD, $0.baseAddress, $0.count) }
         }
+        defer {
+            // Cancel and drain the writer queue before the outer defer closes `inPipe[1]`
+            // so an early exit can never write into a closed/reused FD.
+            stopWorkItem.cancel()
+            writerQueue.sync {}
+        }
+        writerQueue.asyncAfter(deadline: .now() + .milliseconds(1_200), execute: stopWorkItem)
 
         let exitCode = daemon.run()
         XCTAssertEqual(exitCode, 0)
@@ -455,6 +462,7 @@ final class EventDrivenRuntimeTests: XCTestCase {
             return calls == 1 // Alive on entry, dead by the time EOF/invalid arrives.
         })
         XCTAssertTrue(daemon.engine.shouldExit)
+        close(outPipe[1]); outPipe[1] = -1
         var buf = [UInt8](repeating: 0, count: 4096)
         let n = Darwin.read(outPipe[0], &buf, buf.count)
         let text = n > 0 ? String(decoding: buf.prefix(n), as: UTF8.self) : ""
@@ -503,5 +511,118 @@ final class EventDrivenRuntimeTests: XCTestCase {
         worker.cancel()
         // Pump main queue once so setCancelHandler { Darwin.close(fd) } executes cleanly.
         _ = CFRunLoopRunInMode(.defaultMode, 0.02, false)
+    }
+
+    func testEventDrivenWorkerRetirementPostACKDoesNotSpinOnStdoutEOF() throws {
+        // R2-P1-1: After sending retirement ACK and closing stdout before exit
+        // finishes, closing outputReadSource prevents a 100% CPU EV_EOF spin loop.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("chmcp-retire-eof-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("retire-worker.sh")
+        let body = """
+        #!/bin/sh
+        IFS= read -r req || exit 0
+        token="$DSH_COLLECTOR_WORKER_TOKEN"
+        printf '{"token":"%s","reason":"focus-unavailable","captureStartMs":100,"captureEndMs":100}\\n' "$token"
+        IFS= read -r retireLine || exit 0
+        retireToken=$(printf '%s' "$retireLine" | sed -n 's/.*"retire":"\\([^"]*\\)".*/\\1/p')
+        printf '{"retired":"%s","sessionToken":"%s","inputHealthy":true}\\n' "$retireToken" "$token"
+        exec 1>&-
+        sleep 0.15
+        exit 0
+        """
+        try body.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+        let worker = WorkerManager(executable: script.path, fixture: false, scenario: "allowed", eventQueue: .main)
+        var completedCount = 0
+        var eventCount = 0
+        var postRetireEvents = 0
+        var retiring = false
+        worker.onEvent = { [weak worker] in
+            eventCount += 1
+            if retiring { postRetireEvents += 1 }
+            worker?.poll()
+        }
+        worker.completed = { _ in completedCount += 1 }
+
+        let now = SystemCollectorClock().monotonicMs
+        let ticket = ReadTicket(
+            token: UUID().uuidString,
+            policyRevision: 1,
+            captureEpoch: 1,
+            policy: CapturePolicy(enabled: true, inputText: true),
+            deadlineMonotonicMs: now + 3_000,
+            deviceId: "test-device",
+            osSessionId: "test-session",
+            desktopId: "test-desktop"
+        )
+        worker.launch(ticket)
+        let replyDeadline = Date().addingTimeInterval(2.0)
+        while completedCount == 0 && Date() < replyDeadline {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+        }
+        XCTAssertEqual(completedCount, 1)
+
+        retiring = true
+        worker.retire()
+        let retireDeadline = Date().addingTimeInterval(2.0)
+        while !worker.readyForRead && Date() < retireDeadline {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+        }
+        XCTAssertTrue(worker.readyForRead, "Retired session worker should reap cleanly")
+        XCTAssertLessThan(postRetireEvents, 20, "Post-ACK stdout EV_EOF must not spin the main run loop (\(postRetireEvents) events)")
+        worker.cancel()
+        _ = CFRunLoopRunInMode(.defaultMode, 0.02, false)
+    }
+
+    func testCLIOptionsPreservesWorkerParentPidAndRejectedConfigureDoesNotMutateMaxPending() throws {
+        // R2-P1-2: Worker CLI parsing preserves the validated `--parent-pid`.
+        let token = UUID().uuidString
+        setenv("DSH_COLLECTOR_WORKER_TOKEN", token, 1)
+        defer { unsetenv("DSH_COLLECTOR_WORKER_TOKEN") }
+        let ppid = getppid()
+        if isatty(STDIN_FILENO) == 0 && isatty(STDOUT_FILENO) == 0 && ppid > 1 {
+            let parsed = CLIOptions.parse([
+                "--ax-worker",
+                "--parent-pid", String(ppid),
+                "--worker-token", token,
+                "--session-worker", "yes",
+            ])
+            XCTAssertEqual(parsed?.parentPid, ppid)
+        }
+
+        // R2-P2-5: A rejected stale configure frame must never mutate `output.maxPending`.
+        var inPipe: [Int32] = [-1, -1]
+        var outPipe: [Int32] = [-1, -1]
+        XCTAssertEqual(pipe(&inPipe), 0)
+        XCTAssertEqual(pipe(&outPipe), 0)
+        defer { for fd in inPipe + outPipe where fd >= 0 { close(fd) } }
+        let validator = try ContractValidator()
+        let daemon = CollectorDaemon(
+            options: makeOptions(),
+            executable: "/usr/bin/true",
+            osSessionId: "test-session",
+            validator: validator,
+            inputFD: inPipe[0],
+            outputFD: outPipe[1],
+            eventQueue: nil,
+            installSignalSources: false
+        )
+        let validCfg = try validator.encodeFrame(.object([
+            "protocolVersion": .number(1), "type": .string("configure"), "requestId": .string("cfg-1"),
+            "ownerId": .string("test-owner"), "instanceId": .string("test-instance"), "policyRevision": .number(2),
+            "policy": try JSONValue.parse(JSONEncoder().encode(CapturePolicy(enabled: false, maxPending: 32))),
+        ]))
+        let staleCfg = try validator.encodeFrame(.object([
+            "protocolVersion": .number(1), "type": .string("configure"), "requestId": .string("cfg-stale"),
+            "ownerId": .string("test-owner"), "instanceId": .string("test-instance"), "policyRevision": .number(1),
+            "policy": try JSONValue.parse(JSONEncoder().encode(CapturePolicy(enabled: false, maxPending: 1))),
+        ]))
+        _ = (validCfg + staleCfg).withUnsafeBytes { Darwin.write(inPipe[1], $0.baseAddress, $0.count) }
+        daemon.handleParentExitAndDrain(parentAlive: true)
+        XCTAssertEqual(daemon.engine.policyRevision, 2)
+        XCTAssertEqual(daemon.output.maxPending, 32, "Rejected configure revision must not overwrite output.maxPending")
     }
 }

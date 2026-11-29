@@ -457,7 +457,7 @@ struct SnapshotDeduplicator {
         target: WireTarget,
         gate: ContentGate
     ) -> Int {
-        var bytes = 640 // keys, punctuation, numeric fields, newline
+        var bytes = 768 // proven worst-case outer envelope + TargetRef + Stamp + ContentGate + newline is 632 bytes
         bytes += encodedJSONStringByteCount(instanceId) * 2 // instanceId + eventId prefix
         if case let .resolved(deviceId, osSessionId, desktopId, app, windowId, _) = target {
             bytes += encodedJSONStringByteCount(deviceId)
@@ -607,7 +607,7 @@ struct SnapshotDeduplicator {
             return false
         }
         var upperBytes = resolvedEnvelopeUpperBoundBytes(instanceId: instanceId, target: target, gate: gate)
-        upperBytes += 384 + encodedJSONStringByteCount(nodeId) + encodedJSONStringByteCount(read.text)
+        upperBytes += 640 + encodedJSONStringByteCount(nodeId) + encodedJSONStringByteCount(read.text)
         for reason in read.missingReasons { upperBytes += 4 + encodedJSONStringByteCount(reason) }
         return fitsMaxFrameBytes(conservativeUpperBound: upperBytes, buildExactMessage: buildExactMessage)
     }
@@ -638,7 +638,7 @@ struct SnapshotDeduplicator {
             return false
         }
         var upperBytes = resolvedEnvelopeUpperBoundBytes(instanceId: instanceId, target: target, gate: gate)
-        upperBytes += 320 + encodedJSONStringByteCount(surfaceId) + encodedJSONStringByteCount(selection.text)
+        upperBytes += 400 + encodedJSONStringByteCount(surfaceId) + encodedJSONStringByteCount(selection.text)
         for reason in selection.missingReasons { upperBytes += 4 + encodedJSONStringByteCount(reason) }
         return fitsMaxFrameBytes(conservativeUpperBound: upperBytes, buildExactMessage: buildExactMessage)
     }
@@ -673,7 +673,7 @@ struct SnapshotDeduplicator {
                   geometry.observedAtMs <= captureEndMs else { return false }
         }
         var upperBytes = resolvedEnvelopeUpperBoundBytes(instanceId: instanceId, target: target, gate: gate)
-        upperBytes += 512 + encodedJSONStringByteCount(surface.surfaceId)
+        upperBytes += 640 + encodedJSONStringByteCount(surface.surfaceId)
         for reason in surface.missingReasons { upperBytes += 4 + encodedJSONStringByteCount(reason) }
         var focusedCount = 0
         var byID: [[UInt16]: SurfaceNodeRead] = [:]
@@ -707,7 +707,7 @@ struct SnapshotDeduplicator {
             let key = Array(node.id.utf16)
             guard byID[key] == nil else { return false }
             byID[key] = node
-            upperBytes += 280 + encodedJSONStringByteCount(node.id)
+            upperBytes += 304 + encodedJSONStringByteCount(node.id)
             if let parentId = node.parentId { upperBytes += encodedJSONStringByteCount(parentId) }
             if let axRole = node.axRole { upperBytes += encodedJSONStringByteCount(axRole) }
             if let text = node.text { upperBytes += encodedJSONStringByteCount(text) }

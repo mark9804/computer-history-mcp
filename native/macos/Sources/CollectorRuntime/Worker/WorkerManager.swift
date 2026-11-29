@@ -260,13 +260,13 @@ final class WorkerManager {
     }
 
     private func failure(_ ticket: ReadTicket, _ reason: String = "read-error", diagnostic: ReadDiagnostic.Code? = nil) {
-        let now = SystemCollectorClock().unixMs
+        let now = clock.unixMs
         completed(ReadResult(token: ticket.token, reason: reason, diagnostic: diagnostic.map { ReadDiagnostic(code: $0) }, captureStartMs: now, captureEndMs: now))
     }
 
     private func beginReadTrace(_ ticket: ReadTicket) {
         guard CollectorDebugTrace.enabled, let requestId = handoffRequestId(ticket) else { readTrace = nil; return }
-        let now = SystemCollectorClock().monotonicMs
+        let now = clock.monotonicMs
         readTrace = WorkerReadTrace(requestId: requestId, deadlineMs: ticket.deadlineMonotonicMs, startedMs: now, lastPollMs: now)
     }
 
@@ -331,7 +331,7 @@ final class WorkerManager {
         let result = posix_spawn(&child, executable, &actions, &attributes, &cargs, &cenv)
         close(childInput[0]); close(childOutput[1]); childProgress?.closeDescriptor()
         guard result == 0 else { close(childInput[1]); close(childOutput[0]); failure(ticket); return }
-        CollectorDebugTrace.record("worker-launch", numbers: ["childPid": Int64(child), "readRemainingMs": ticket.deadlineMonotonicMs - SystemCollectorClock().monotonicMs], flags: ["session": session])
+        CollectorDebugTrace.record("worker-launch", numbers: ["childPid": Int64(child), "readRemainingMs": ticket.deadlineMonotonicMs - clock.monotonicMs], flags: ["session": session])
         pid = child; input = childInput[1]; output = childOutput[0]; launchToken = ticket.token
         progressPage = childProgress
         self.ticket = ticket; pending = encoded; bytes = Data(); beginReadTrace(ticket)
@@ -365,7 +365,7 @@ final class WorkerManager {
         var numbers: [String: Int64] = ["childPid": Int64(pid), "pendingBytes": Int64(pending.count), "bufferBytes": Int64(bytes.count)]
         if let osError { numbers["errno"] = Int64(osError) }
         if let retirement { numbers["remainingMs"] = (retirement.reapDeadlineMs ?? retirement.deadlineMs) - retirementNow() }
-        if let ticket { numbers["readRemainingMs"] = ticket.deadlineMonotonicMs - SystemCollectorClock().monotonicMs }
+        if let ticket { numbers["readRemainingMs"] = ticket.deadlineMonotonicMs - clock.monotonicMs }
         CollectorDebugTrace.record(stage, numbers: numbers,
             flags: ["session": session, "inFlight": ticket != nil, "retiring": retirement != nil,
                     "acknowledged": retirement?.acknowledged == true], stack: true, file: file, line: line)
@@ -445,7 +445,7 @@ final class WorkerManager {
             if count > 0 {
                 pending.removeFirst(count)
                 if pending.isEmpty, ticket != nil {
-                    requestWritten = readTrace?.requestWritten(childPid: pid, at: SystemCollectorClock().monotonicMs)
+                    requestWritten = readTrace?.requestWritten(childPid: pid, at: clock.monotonicMs)
                 }
                 if pending.isEmpty, let retirement {
                     CollectorDebugTrace.record("worker-retire-sent", numbers: ["childPid": Int64(pid), "remainingMs": retirement.deadlineMs - retirementNow()])
@@ -477,12 +477,12 @@ final class WorkerManager {
         var parsedFrames: [ObservedFrame] = []
         while let newline = bytes.firstIndex(of: 10) {
             // First splitter observation, before any boundary scan or decode.
-            let readyMs = readTrace == nil ? nil : SystemCollectorClock().monotonicMs
+            let readyMs = readTrace == nil ? nil : clock.monotonicMs
             let raw = Data(bytes[..<newline])
             bytes.removeSubrange(...newline)
-            let decodeStarted = readTrace == nil ? nil : SystemCollectorClock().monotonicMs
+            let decodeStarted = readTrace == nil ? nil : clock.monotonicMs
             let frame = WorkerPipeFrame.parse(raw, session: session)
-            let decodeMs = decodeStarted.map { SystemCollectorClock().monotonicMs - $0 }
+            let decodeMs = decodeStarted.map { clock.monotonicMs - $0 }
             parsedFrames.append(ObservedFrame(frame: frame, frameBytes: raw.count + 1, readyMs: readyMs, decodeMs: decodeMs))
         }
 
@@ -539,6 +539,11 @@ final class WorkerManager {
                     faultInput(stage: "worker-retire-ack"); return
                 }
                 retirement = state
+                // Post-ACK retirement is a terminal waitpid-only wait; close both
+                // pipe DispatchSources immediately so child stdout EV_EOF cannot
+                // spin the main run loop while the child finishes vmspace_exit().
+                closeOutputDescriptor()
+                closeInputDescriptor()
                 pollRetiredExit(state, ackAcceptedAt: acceptedAt)
                 return
             case .readResult(let response):
@@ -557,12 +562,12 @@ final class WorkerManager {
                         if sessionPolicy?.inputText == true { retire() } else { cancel() }
                     }
                 } else { readTrace = nil; cancel() }
-                let dispatchStarted = responseTrace == nil ? nil : SystemCollectorClock().monotonicMs
+                let dispatchStarted = responseTrace == nil ? nil : clock.monotonicMs
                 completingTicket = ticket
                 defer { completingTicket = nil }
                 completed(response)
                 if let responseTrace, let frameReadyMs = observed.readyMs, let decodeMs = observed.decodeMs, let dispatchStarted {
-                    let dispatchedAt = SystemCollectorClock().monotonicMs
+                    let dispatchedAt = clock.monotonicMs
                     // New JSON/stderr work happens only AFTER the original callback.
                     responseTrace.received(childPid: responseChild, frameBytes: observed.frameBytes, frameReadyMs: frameReadyMs,
                         decodeMs: decodeMs, dispatchStartedMs: dispatchStarted).emit()
@@ -613,7 +618,7 @@ final class WorkerManager {
 
     private func traceCleanup(_ outcome: String, _ child: TimedOutWorker, status: Int32? = nil, error: Int32? = nil) {
         guard CollectorDebugTrace.enabled else { return }
-        var numbers = ["childPid": Int64(child.pid), "elapsedMs": min(Int64(Int32.max), max(0, SystemCollectorClock().monotonicMs - child.startedMs))]
+        var numbers = ["childPid": Int64(child.pid), "elapsedMs": min(Int64(Int32.max), max(0, clock.monotonicMs - child.startedMs))]
         if let requestId = child.requestId { numbers["requestId"] = requestId }
         if let status { numbers["waitStatus"] = Int64(status) }
         if let error { numbers["errno"] = Int64(error) }
@@ -738,7 +743,7 @@ final class WorkerManager {
             CollectorDebugTrace.record("worker-reaped", numbers: ["childPid": Int64(child.pid), "waitStatus": Int64(status)], flags: ["forced": child.forced, "inInitialFocus": inInitialFocus])
             if let diagnostic = child.diagnostic {
                 child.progress?.snapshot(requestId: diagnostic.requestId, deadlineMs: diagnostic.deadlineMs,
-                    childPid: child.pid, nowMs: SystemCollectorClock().monotonicMs)?.emit()
+                    childPid: child.pid, nowMs: clock.monotonicMs)?.emit()
             }
             let wait = POSIXWaitStatus(raw: status)
             // 70 was also used for unrelated errors. SessionTransport's
@@ -787,7 +792,7 @@ final class WorkerManager {
             // kill/exact-reap. Stale/invalid pages are diagnostic absence.
             if let snapshotTrace {
                 progress?.snapshot(requestId: snapshotTrace.requestId, deadlineMs: snapshotTrace.deadlineMs,
-                    childPid: child, nowMs: SystemCollectorClock().monotonicMs)?.emit()
+                    childPid: child, nowMs: clock.monotonicMs)?.emit()
             }
         } else {
             timeoutCleanup = .unconfirmed // Do not replace a worker whose exit could not be proved.
@@ -798,7 +803,7 @@ final class WorkerManager {
     func cancel() {
         let cancelled: ReadHandoffRecord?
         if ticket != nil, let readTrace {
-            cancelled = readTrace.cancelled(childPid: pid, at: SystemCollectorClock().monotonicMs,
+            cancelled = readTrace.cancelled(childPid: pid, at: clock.monotonicMs,
                 pendingBytes: pending.count, bufferBytes: bytes.count)
         } else { cancelled = nil }
         defer { cancelled?.emit() } // Seal/close/kill/exact-reap precede new trace IO.

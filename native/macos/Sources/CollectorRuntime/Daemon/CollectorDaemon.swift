@@ -151,11 +151,14 @@ final class CollectorDaemon {
                 guard let self, !self.engine.shouldExit else { return }
                 switch result {
                 case .valid(let message):
+                    let previousRevision = self.engine.policyRevision
+                    self.engine.receive(message)
+                    // Only apply `maxPending` after `engine.receive` accepts the configure revision.
                     if message["type"] == .string("configure"),
+                       self.engine.policyRevision != previousRevision,
                        let max = message["policy"]?["maxPending"]?.numberValue {
                         self.output.maxPending = Int(max)
                     }
-                    self.engine.receive(message)
                 case .invalid(let error):
                     // If parent died mid-frame before EOF, suppress malformed-frame
                     // errors and stop cleanly with `parent-death`.

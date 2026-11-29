@@ -134,7 +134,7 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
     }
 
     func verifyDesktopAndApplication() -> SurfaceReadFailure? {
-        if provider.privateWindowBlocked { return .securityExcluded }
+        if provider.privateWindowBlocked || provider.sensitiveWindowBlocked { return .securityExcluded }
         if provider.isOwnershipBoundaryFailed || provider.isWindowBoundaryFailed { return .boundaryUnverified }
         let (current, evidence) = provider.captureBoundaryDiagnostic { provider.application() }
         guard current != nil else {
@@ -177,7 +177,7 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
                 guard self.provider.elementOwnedByWindow(self.window, isRoot: true) else { return false }
                 let facts = self.provider.metadata(self.window)
                 if facts.hasSensitiveEvidence {
-                    self.provider.noteSurfaceFailure(.securityExcluded)
+                    self.provider.markSensitiveWindowBlocked()
                     return false
                 }
                 if self.provider.rejectIfPrivateWindow(self.window, facts: facts) { return false }
@@ -196,7 +196,7 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
 
     func inspectBackendNode(_ index: Int, isRoot: Bool) -> AXBackendInspection {
         guard index >= 0, index < handles.count else { return .pruned(.providerRefused) }
-        if provider.secureInputObserved || provider.privateWindowBlocked {
+        if provider.secureInputObserved || provider.privateWindowBlocked || provider.sensitiveWindowBlocked {
             rects.removeValue(forKey: index)
             staticLabels.removeValue(forKey: index)
             return .fatal(.securityExcluded)
@@ -339,7 +339,7 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
 
     func readBackendNodeText(_ index: Int, expectedRole: String, maxUnits: Int, staticTextProbe: StaticTextPolicy) -> AXBackendTextRead {
         guard index >= 0, index < handles.count else { return .unavailable(reasons: ["node-text-unavailable"]) }
-        if provider.secureInputObserved || provider.privateWindowBlocked { return .fatal(.securityExcluded) }
+        if provider.secureInputObserved || provider.privateWindowBlocked || provider.sensitiveWindowBlocked { return .fatal(.securityExcluded) }
         let element = handles[index]
         let isRootOrFocus = (index == rootIndex) || (focusedAnchor.map { CFEqual(element, $0) } ?? false)
 

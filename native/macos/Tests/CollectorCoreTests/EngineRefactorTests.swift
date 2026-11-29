@@ -353,4 +353,178 @@ final class EngineRefactorTests: XCTestCase {
         XCTAssertEqual(engine.lifecycle, .stopped, "Synchronous stop() during validateBeforeAccept must never be resurrected to .paused")
         XCTAssertTrue(engine.shouldExit)
     }
+
+    func testSnapshotDeduplicatorTight65536ByteTextAndSingleNodeSurfaceBoundariesAndMenuActionReentry() throws {
+        // R2-P1-7: Worst-case tight 65,536-byte text.snapshot and 1-node surface.snapshot
+        // frames (escaped control chars + maxSafeInt numbers + scientific-notation Doubles)
+        // must never underestimate frame size and hide or illegally rebase >65,536-byte frames.
+        var dedup = SnapshotDeduplicator()
+        let maxSafe: Int64 = 9_007_199_254_740_991
+        let maxEsc128 = String(repeating: "\u{0000}", count: 128) // 128 UTF-16 units = 768 JSON bytes
+        let maxEsc256 = String(repeating: "\u{0000}", count: 256) // 256 UTF-16 units = 1,536 JSON bytes
+        let maxInst = String(repeating: "\u{0000}", count: 110) // eventId <= 127 UTF-16 units
+        let app = ApplicationIdentity(applicationId: maxEsc256, processId: Int32.max, processStartTime: maxEsc128)
+        let target = WireTarget.resolved(deviceId: maxEsc128, osSessionId: maxEsc128, desktopId: maxEsc128,
+                                         application: app, windowId: maxEsc128, windowGeneration: maxSafe)
+        let stamp = CaptureStamp(captureEpoch: maxSafe, foregroundGeneration: maxSafe, focusGeneration: maxSafe, policyRevision: maxSafe)
+        let gate = ContentGate(secure: "not-declared-sensitive", privateState: "user-authorized", policyRevision: maxSafe)
+        let reasons16 = ["visible-range-only"] + (1..<16).map { _ in maxEsc128 }
+        // Calibrate exact control-char text count so small volatile ints fit <= 65,536
+        // while maxSafeInt volatile ints push the exact same fingerprint just past 65,536.
+        let makeTextRead: (Int) -> TextRead = { n in
+            TextRead(text: String(repeating: "\u{0000}", count: n), source: "ax.range", totalLength: 10_000,
+                     selection: TextSelection(start: 100, length: 50), rangeStart: 100,
+                     rangeBasis: "visible", complete: false, truncated: true, missingReasons: reasons16)
+        }
+        let buildTextFor: (TextRead, Int64, Int64, Int64) -> () -> JSONValue = { read, capMs, monoMs, seqNum in
+            return {
+                let payload = WireEnvelopeBuilder.textSnapshotPayload(
+                    snapshotSerial: seqNum, nodeId: maxEsc128, fixture: false, read: read,
+                    captureStartMs: capMs, captureEndMs: capMs, gate: gate
+                )
+                return WireEnvelopeBuilder.observationMessage(
+                    instanceId: maxInst, seq: seqNum, eventTimeMs: capMs, monotonicMs: monoMs,
+                    target: target.json, stamp: stamp.json, payload: payload
+                )
+            }
+        }
+        let probeTextBytes = (try buildTextFor(makeTextRead(0), 1, 1, 1)().canonicalData().count) + 1
+        // Account for `range.length` growing from 1 digit ("0") to 4 digits ("7xxx").
+        let textCount = (ContractLimits.maxFrameBytes - probeTextBytes) / 6 - 1
+        let textRead = makeTextRead(textCount)
+        let smallTextBuilder = buildTextFor(textRead, 1, 1, 1)
+        let bigTextBuilder = buildTextFor(textRead, maxSafe, maxSafe, maxSafe)
+        let smallTextBytes = (try smallTextBuilder().canonicalData().count) + 1
+        let bigTextBytes = (try bigTextBuilder().canonicalData().count) + 1
+        XCTAssertLessThanOrEqual(smallTextBytes, ContractLimits.maxFrameBytes)
+        XCTAssertGreaterThan(bigTextBytes, ContractLimits.maxFrameBytes)
+
+        XCTAssertTrue(dedup.shouldEmitText(instanceId: maxInst, nextSeq: 1, target: target, stamp: stamp,
+                                           nodeId: maxEsc128, fixture: false, read: textRead,
+                                           captureStartMs: 1, captureEndMs: 1, monotonicMs: 1,
+                                           gate: gate, buildExactMessage: smallTextBuilder))
+        // Identical fingerprint except larger volatile timestamps/seq pushes frame > 65,536:
+        // must NOT be deduplicated/skipped!
+        XCTAssertTrue(dedup.shouldEmitText(instanceId: maxInst, nextSeq: maxSafe, target: target, stamp: stamp,
+                                           nodeId: maxEsc128, fixture: false, read: textRead,
+                                           captureStartMs: maxSafe, captureEndMs: maxSafe, monotonicMs: maxSafe,
+                                           gate: gate, buildExactMessage: bigTextBuilder),
+                      "Oversized >65,536-byte text.snapshot must never be hidden by conservative byte estimate")
+
+        // Single-node surface.snapshot tight boundary: oversized diff must neither skip nor rebase to full.
+        let sci = 1.2345678901234567e-10
+        let sciGeo = SurfaceGeometry(windowSize: SurfaceWindowSize(width: sci, height: sci), observedAtMs: maxSafe)
+        let nodeId96 = String(repeating: "\u{0000}", count: 96)
+        let reasons12 = (0..<12).map { _ in maxEsc128 }
+        let makeSurf: (Int, String, Int64, Int64?, Int64) -> SurfaceReadResult = { n, mode, rev, baseRev, obsMs in
+            let node = SurfaceNodeRead(
+                id: nodeId96, parentId: nil, role: "text",
+                text: String(repeating: "\u{0000}", count: n),
+                observedAtMs: obsMs,
+                bounds: SurfaceBounds(x: sci, y: sci, width: sci, height: sci),
+                boundsObservedAtMs: obsMs,
+                axRole: "AX" + String(repeating: "A", count: 62),
+                focused: true
+            )
+            return SurfaceReadResult(
+                surfaceId: maxEsc128, revision: rev, scope: "window", mode: mode,
+                nodes: [node], baseRevision: baseRev, added: [], updated: [], removed: [],
+                truncated: true, missingReasons: reasons12, complete: false,
+                geometry: SurfaceGeometry(windowSize: SurfaceWindowSize(width: sci, height: sci), observedAtMs: obsMs)
+            )
+        }
+        let buildSurfFor: (SurfaceReadResult, Int64, Int64) -> () -> JSONValue = { surf, ts, seqNum in
+            return {
+                WireEnvelopeBuilder.observationMessage(
+                    instanceId: maxInst, seq: seqNum, eventTimeMs: ts, monotonicMs: ts,
+                    target: target.json, stamp: stamp.json,
+                    payload: WireEnvelopeBuilder.surfaceSnapshotPayload(surface: surf, fixture: false, captureStartMs: ts, captureEndMs: ts, gate: gate, rebaseDiffToFull: false)
+                )
+            }
+        }
+        let probeSurfBytes = (try buildSurfFor(makeSurf(0, "full", 1, nil, 1), 1, 1)().canonicalData().count) + 1
+        let surfTextCount = (ContractLimits.maxFrameBytes - probeSurfBytes) / 6
+        let smallFullSurf = makeSurf(surfTextCount, "full", 1, nil, 1)
+        let buildFullSurf = buildSurfFor(smallFullSurf, 1, 1)
+        XCTAssertLessThanOrEqual((try buildFullSurf().canonicalData().count) + 1, ContractLimits.maxFrameBytes)
+        XCTAssertEqual(dedup.decideSurface(instanceId: maxInst, nextSeq: 1, target: target, stamp: stamp,
+                                           focusAbsent: false, fixture: false, surface: smallFullSurf,
+                                           captureStartMs: 1, captureEndMs: 1, monotonicMs: 1, gate: gate,
+                                           buildExactMessage: buildFullSurf),
+                       .emit(rebaseDiffToFull: false))
+
+        var oversizedTightDiff = makeSurf(surfTextCount, "diff", maxSafe, maxSafe - 1, maxSafe)
+        oversizedTightDiff.geometry = sciGeo
+        let buildTightDiff = buildSurfFor(oversizedTightDiff, maxSafe, maxSafe)
+        let tightDiffBytes = (try buildTightDiff().canonicalData().count) + 1
+        XCTAssertGreaterThan(tightDiffBytes, ContractLimits.maxFrameBytes)
+        XCTAssertEqual(dedup.decideSurface(instanceId: maxInst, nextSeq: maxSafe, target: target, stamp: stamp,
+                                           focusAbsent: false, fixture: false, surface: oversizedTightDiff,
+                                           captureStartMs: maxSafe, captureEndMs: maxSafe, monotonicMs: maxSafe,
+                                           gate: gate, buildExactMessage: buildTightDiff),
+                       .emit(rebaseDiffToFull: false),
+                       "Oversized tight diff (>65,536 bytes) must neither be skipped nor illegally rebased to full")
+
+        // R2-P2-3: menuAction() synchronous stop() inside validateBeforeAccept() must not mutate desktop.
+        final class MenuStopEnv: CollectorEnvironment {
+            var onValidate: (() -> Void)?
+            var secureInputBlocked = true
+            func beginMonitoring() -> (desktop: DesktopStatus, accessibility: Bool) { (.unlocked, true) }
+            func validateBeforeAccept() -> (desktop: DesktopStatus, accessibility: Bool) {
+                onValidate?()
+                return (.unlocked, true)
+            }
+            func endMonitoring() {}
+            func inputMonitoringGranted() -> Bool { true }
+            func launch(_ ticket: ReadTicket) {}
+            func cancelRead() {}
+        }
+        final class FakeClock: CollectorClock {
+            var monotonicMs: Int64 = 100
+            var unixMs: Int64 = 1_000
+        }
+        let mClock = FakeClock()
+        let mEnv = MenuStopEnv()
+        mEnv.secureInputBlocked = false
+        let mEngine = CollectorEngine(ownerId: "o", instanceId: "i", deviceId: "d", osSessionId: "s",
+                                      desktopId: "dk", fixture: false, environment: mEnv, clock: mClock,
+                                      validator: try ContractValidator())
+        mEngine.receive(.object([
+            "protocolVersion": .number(1), "type": .string("configure"), "requestId": .string("cfg"),
+            "ownerId": .string("o"), "instanceId": .string("i"), "policyRevision": .number(1),
+            "policy": .object([
+                "enabled": .bool(true), "allowedApplicationIds": .array([.string("test.allowed")]),
+                "menuActions": .bool(true), "maxTextCodeUnits": .number(128), "maxPending": .number(8),
+                "debounceMs": .number(10), "maxWaitMs": .number(50), "readTimeoutMs": .number(200),
+            ]),
+        ]))
+        mEngine.receive(.object([
+            "protocolVersion": .number(1), "type": .string("control"), "requestId": .string("st"),
+            "ownerId": .string("o"), "instanceId": .string("i"), "policyRevision": .number(1),
+            "command": .string("start"), "leaseDurationMs": .number(10_000),
+        ]))
+        var emittedAfterStop = 0
+        mEnv.onValidate = {
+            mEnv.secureInputBlocked = true
+            mEngine.stop("owner")
+            emittedAfterStop = 0
+        }
+        mEngine.emit = { _ in emittedAfterStop += 1 }
+        let record = MenuActionRecord(
+            application: ApplicationIdentity(applicationId: "test.allowed", processId: 10, processStartTime: "b1"),
+            path: ["File", "Save"],
+            truncated: false,
+            observedAtMs: 1_000,
+            privateState: "normal",
+            captureEpoch: mEngine.captureEpoch,
+            foregroundGeneration: 0,
+            focusGeneration: 0,
+            policyRevision: 1,
+            fieldSecurity: "strict"
+        )
+        mEngine.menuAction(record)
+        XCTAssertEqual(mEngine.lifecycle, .stopped)
+        XCTAssertEqual(mEngine.desktop, .unknown, "menuAction() must not mutate desktop back to .unlocked after synchronous stop()")
+        XCTAssertEqual(emittedAfterStop, 0)
+    }
 }
