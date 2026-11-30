@@ -361,6 +361,18 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         return .values(indices)
     }
 
+    func classifyStrictNodeSecurity(
+        _ index: Int,
+        role: String,
+        subrole: TextSecurityGate.SubroleRead
+    ) -> SecureStatus? {
+        guard index >= 0, index < handles.count else { return nil }
+        if provider.secureInputObserved || provider.privateWindowBlocked || provider.sensitiveWindowBlocked {
+            return .sensitive
+        }
+        return provider.strictSecurityStatus(on: handles[index], role: role, subrole: subrole)
+    }
+
     func readBackendNodeText(_ index: Int, expectedRole: String, maxUnits: Int, staticTextProbe: StaticTextPolicy) -> AXBackendTextRead {
         guard index >= 0, index < handles.count else { return .unavailable(reasons: ["node-text-unavailable"]) }
         if provider.secureInputObserved || provider.privateWindowBlocked || provider.sensitiveWindowBlocked { return .fatal(.securityExcluded) }

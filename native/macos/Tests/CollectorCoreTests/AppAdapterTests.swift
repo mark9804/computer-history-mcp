@@ -59,6 +59,8 @@ private final class MockAXBackend: AXSurfaceBackend {
     var onChildPage: (() -> Void)?
     var onTextRead: ((Int) -> String?)?
     var onTextReadOutcome: ((Int) -> AXBackendTextRead?)?
+    var onStrictSecurity: ((Int, String, TextSecurityGate.SubroleRead) -> SecureStatus?)?
+    var strictSecurityCalls: [Int] = []
 
     init(_ nodes: [Int: MockNode]) {
         self.nodes = nodes
@@ -141,6 +143,15 @@ private final class MockAXBackend: AXSurfaceBackend {
 
     func verifyFinalSurfaceBoundary() -> SurfaceReadFailure? {
         finalBoundaryFailure
+    }
+
+    func classifyStrictNodeSecurity(
+        _ index: Int,
+        role: String,
+        subrole: TextSecurityGate.SubroleRead
+    ) -> SecureStatus? {
+        strictSecurityCalls.append(index)
+        return onStrictSecurity?(index, role, subrole)
     }
 }
 
@@ -1890,5 +1901,90 @@ final class AppAdapterTests: XCTestCase {
         XCTAssertFalse(result.complete)
         XCTAssertEqual(result.counters.work, 0)
         XCTAssertEqual(result.counters.probes, 50)
+    }
+
+    func testStrictFieldSecurityDelegatesToBackendFallbackWithoutWeakeningPrivacyGates() {
+        let graph: [Int: MockNode] = [
+            0: MockNode(role: "AXWindow", children: [1, 2, 3]),
+            // Standard macOS AppKit NSTextField exposes attributeUnsupported for AXSubrole.
+            1: MockNode(role: "AXTextField", subrole: .attributeUnsupported, parent: 0, text: "Strict Safe Text", isFocused: true),
+            // Unmarked field with AXUnknown subrole must stay rejected in strict mode.
+            2: MockNode(role: "AXTextArea", subrole: .value("AXUnknown"), parent: 0, text: "Unmarked Text"),
+            // Protected field must never reach strict fallback.
+            3: MockNode(role: "AXTextField", subrole: .attributeUnsupported, protectedContent: .value(true), parent: 0, text: "Secret"),
+        ]
+        let app = ApplicationIdentity(applicationId: "org.example.strict", processId: 920, processStartTime: "birth")
+        let strictPolicy = CapturePolicy(allowedApplicationIds: ["org.example.strict"], captureScope: "window", fieldSecurity: "strict")
+
+        // 1. Strict fallback classifies standard NSTextField (node 1) as .safe while rejecting AXUnknown (node 2) and never consulting fallback for protected node 3.
+        let strictBackend = MockAXBackend(graph)
+        strictBackend.onStrictSecurity = { index, role, subrole in
+            if index == 1 && role == "AXTextField" && subrole == .attributeUnsupported {
+                return .safe
+            }
+            return .unknown
+        }
+        let strictOutcome = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.generic,
+            application: app,
+            policy: strictPolicy,
+            scope: "window",
+            maxOutputNodes: 16,
+            focus: AXNodeHandle(index: 1),
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: strictBackend
+        )
+        guard case .success(let strictTree) = strictOutcome else {
+            return XCTFail("Expected strict capture with verified fallback to succeed, got \(strictOutcome)")
+        }
+        XCTAssertTrue(strictTree.nodes.contains { $0.text == "Strict Safe Text" && $0.focused == true })
+        XCTAssertFalse(strictTree.nodes.contains { $0.text == "Unmarked Text" })
+        XCTAssertFalse(strictTree.nodes.contains { $0.text == "Secret" })
+        XCTAssertTrue(strictBackend.strictSecurityCalls.contains(1))
+        XCTAssertFalse(strictBackend.strictSecurityCalls.contains(3), "Protected nodes must fail before strict fallback")
+        XCTAssertFalse(strictBackend.textReads.contains(2))
+        XCTAssertFalse(strictBackend.textReads.contains(3))
+
+        // 2. If strict fallback reports .sensitive on the focused node, capture must abort with .securityExcluded.
+        let sensitiveBackend = MockAXBackend(graph)
+        sensitiveBackend.onStrictSecurity = { index, _, _ in
+            index == 1 ? .sensitive : .unknown
+        }
+        let sensitiveOutcome = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.generic,
+            application: app,
+            policy: strictPolicy,
+            scope: "window",
+            maxOutputNodes: 16,
+            focus: AXNodeHandle(index: 1),
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: sensitiveBackend
+        )
+        XCTAssertEqual(sensitiveOutcome, .failure(.securityExcluded))
+        XCTAssertTrue(sensitiveBackend.textReads.isEmpty)
+
+        // 3. Denylist mode never invokes strict fallback (zero extra IPCs).
+        let denylistPolicy = CapturePolicy(allowedApplicationIds: ["org.example.strict"], captureScope: "window", fieldSecurity: "denylist")
+        let denylistBackend = MockAXBackend(graph)
+        let denylistOutcome = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.generic,
+            application: app,
+            policy: denylistPolicy,
+            scope: "window",
+            maxOutputNodes: 16,
+            focus: AXNodeHandle(index: 1),
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: denylistBackend
+        )
+        guard case .success(let denylistTree) = denylistOutcome else {
+            return XCTFail("Expected denylist capture to succeed, got \(denylistOutcome)")
+        }
+        XCTAssertTrue(denylistBackend.strictSecurityCalls.isEmpty)
+        XCTAssertTrue(denylistTree.nodes.contains { $0.text == "Strict Safe Text" })
+        XCTAssertTrue(denylistTree.nodes.contains { $0.text == "Unmarked Text" })
+        XCTAssertFalse(denylistTree.nodes.contains { $0.text == "Secret" })
     }
 }

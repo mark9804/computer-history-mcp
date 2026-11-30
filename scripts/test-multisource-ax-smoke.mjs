@@ -18,7 +18,7 @@ const check=(condition,code)=>{if(!condition)throw new Error(code);};
 // Do not echo provider stderr, frame bodies or arbitrary exception messages.
 const collectorReasons=new Set(['input-monitoring-required','input-monitoring-disabled','input-monitoring-unavailable','permission-denied','desktop-unavailable','content-capability-unavailable','helper-protocol-error','helper-exited','storage-commit-failed','user-paused']);
 const own=new Set(['fixture-preparation-failed','fixture-input-failed','non-fixture-evidence','missing-new-evidence','excluded-produced-evidence','pause-produced-evidence','store-reopen-mismatch','owned-helper-exit-unconfirmed','unsafe-cleanup','cleanup-failed','observation-failed']);
-let parent,temp,key,store,supervisor,timer,failure,result,finish,observed=false;
+let parent,temp,key,store,supervisor,timer,failure,result,finish,observed=false,onFirstSurface;
 const diagnostics={};const committedKinds={};let relations=0;let readFailure;const inputParts=new Map();const inputIds=new Set();let excludedNamed=0;let inputVerified=false,relationVerified=false;
 try{
   const [{SegmentStore},{MemoryKeyProvider},{CollectorSupervisor},{spawnLocal},{verifyNativeBinary},{EvidenceCorrelator}]=await Promise.all([import('../dist/storage/segment-store.js'),import('../dist/storage/key-provider.js'),import('../dist/host/collectors/supervisor.js'),import('../dist/host/collectors/local-process.js'),import('../dist/host/service/binaries.js'),import('../dist/host/collectors/evidence-correlator.js')]);
@@ -29,6 +29,7 @@ try{
   try{const prepared=await runFile('swift',['scripts/prepare-fixture-smoke.swift',preparation],{cwd:root,timeout:10000,maxBuffer:4096,killSignal:'SIGKILL'});check(prepared.stdout.trim()===`fixture-prepared-${preparation}`,'fixture-preparation-failed');}catch{throw new Error('fixture-preparation-failed');}
   if(mode==='selection')try{await runFile('swift',['scripts/input-fixture-smoke.swift','--authorized-synthetic-input','selection'],{cwd:root,timeout:10000,maxBuffer:4096,killSignal:'SIGKILL'});}catch(error){diagnostics.fixtureInputCode=Number.isInteger(error?.code)?error.code:'unknown';throw new Error('fixture-input-failed');}
   const ready=new Promise(resolve=>{finish=resolve;});
+  const firstSurface=new Promise(resolve=>{onFirstSurface=resolve;});
   supervisor=new CollectorSupervisor({helperPath:binary.path,helperSha256:binary.sha256,cwd:temp,deviceId,spawn:spawnLocal,
     async onObservation(record,isCurrent){try{
       check(record.target.kind==='unresolved'||record.target.identity.applicationId===appId,'non-fixture-evidence');
@@ -40,6 +41,7 @@ try{
         if(mode==='field-slow-tree'){diagnostics.captureElapsedMs=p.captureEndMs-p.captureStartMs;if(diagnostics.captureElapsedMs<800||diagnostics.captureElapsedMs>=1500)return;}
         observed=true;finish(true);
       }
+      if(mode==='diff'&&p.kind==='surface.snapshot'&&p.mode==='full'&&p.coverage.status==='complete'){onFirstSurface(true);}
       if(mode==='diff'&&p.kind==='surface.snapshot'&&p.mode==='diff'&&p.coverage.status==='complete'&&p.nodes.some(node=>node.text?.includes('合成测试'))){observed=true;finish(true);}
       if(mode==='surface'&&p.kind==='surface.snapshot'&&p.nodes.some(node=>node.text?.includes('合成测试'))){observed=true;finish(true);}
       if(mode==='selection'&&p.kind==='selection.snapshot'&&p.text==='你好'){observed=true;finish(true);}
@@ -52,7 +54,14 @@ try{
   });
   await supervisor.start({enabled:true,fieldSecurity:fieldCase&&mode!=='field-strict'?'denylist':'strict',allowedApplicationIds:[appId],applicationScope:'allowlist',excludedApplicationIds:mode==='excluded'?[appId]:[],allowBrowserContent:false,
     axCompatibility:mode==='excluded',textMarkers:mode==='excluded',captureScope:mode==='surface'||mode==='excluded'?'window':mode==='diff'||mode==='combined'||fieldCase?'region':'focused',maxTreeNodes:64,selectionCapture:fieldCase||['selection','combined','excluded'].includes(mode),inputText:['input','combined','excluded'].includes(mode),inputActivity:mode==='excluded',
-    textRange:'prefix',sampleIntervalMs:1000,maxTextCodeUnits:2048,maxPending:16,debounceMs:150,maxWaitMs:500,readTimeoutMs:mode==='field-slow-tree'?1500:2500});
+    textRange:'prefix',sampleIntervalMs:mode==='diff'?4000:1000,maxTextCodeUnits:2048,maxPending:16,debounceMs:150,maxWaitMs:500,readTimeoutMs:mode==='field-slow-tree'?1500:2500});
+  if(mode==='diff'){
+    // Wait for the initial complete full baseline (r1), then trigger an in-place fixture mutation before the next periodic poll so r2 emits a real mode='diff' chained onto baseRevision=1.
+    let waitTimer;
+    const baselineReady=await Promise.race([firstSurface,new Promise(resolve=>{waitTimer=setTimeout(()=>resolve(false),5000);})]).finally(()=>{if(waitTimer)clearTimeout(waitTimer);});
+    check(baselineReady,'missing-new-evidence');
+    try{const prepared=await runFile('swift',['scripts/prepare-fixture-smoke.swift','async'],{cwd:root,timeout:10000,maxBuffer:4096,killSignal:'SIGKILL'});check(prepared.stdout.trim()==='fixture-prepared-async','fixture-preparation-failed');}catch{throw new Error('fixture-preparation-failed');}
+  }
   if(mode==='input'||mode==='combined'){
     // Let the worker establish its exact field identity and passive listener.
     await new Promise(resolve=>setTimeout(resolve,1800));
