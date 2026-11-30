@@ -21,7 +21,9 @@ guard CommandLine.arguments.contains("--synthetic-fixture") else {
 final class FieldSecurityFixtureTextView: NSTextView {
     var fieldSecurityVariant = "normal"
     override func accessibilitySubrole() -> NSAccessibility.Subrole? {
-        fieldSecurityVariant == "normal" ? super.accessibilitySubrole() : NSAccessibility.Subrole(rawValue: "AXUnknown")
+        fieldSecurityVariant == "normal"
+            ? NSAccessibility.Subrole(rawValue: "AXTextArea")
+            : NSAccessibility.Subrole(rawValue: "AXUnknown")
     }
     override func isAccessibilityProtectedContent() -> Bool { fieldSecurityVariant == "protected" }
 }

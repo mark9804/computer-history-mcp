@@ -876,7 +876,7 @@ final class AXFieldProvider: TextFieldProvider {
         return status == .success
     }
 
-    private func strictSecurityStatus(on element: AXUIElement, role: String, subrole: TextSecurityGate.SubroleRead) -> SecureStatus {
+    func strictSecurityStatus(on element: AXUIElement, role: String, subrole: TextSecurityGate.SubroleRead) -> SecureStatus {
         if case .value(let subrole) = subrole {
             if !subrole.isEmpty { return TextSecurityGate.classify(role: role, subrole: subrole) }
             guard ["AXTextField", "AXTextArea"].contains(role),

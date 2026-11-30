@@ -37,11 +37,21 @@ public protocol AXSurfaceBackend: AnyObject {
     func readBackendWindowRect() -> SurfaceAbsoluteRect?
     func verifyFinalSurfaceBoundary() -> SurfaceReadFailure?
     func resolveRegionParentRoot() -> Int?
+    func classifyStrictNodeSecurity(
+        _ index: Int,
+        role: String,
+        subrole: TextSecurityGate.SubroleRead
+    ) -> SecureStatus?
 }
 
 public extension AXSurfaceBackend {
     func bindSurfaceContext(_ context: SafeAXContext?) {}
     func resolveRegionParentRoot() -> Int? { nil }
+    func classifyStrictNodeSecurity(
+        _ index: Int,
+        role: String,
+        subrole: TextSecurityGate.SubroleRead
+    ) -> SecureStatus? { nil }
 }
 
 /// Kernel-enforced AX execution context. No adapter can bypass app denylist, desktop/Secure Input,
@@ -463,8 +473,27 @@ public final class SafeAXContext {
             role: verified.role,
             subrole: verified.subrole,
             protectedContent: verified.protectedContent,
-            policy: policy
+            policy: policy,
+            strictFallback: {
+                if let resolved = self.backend?.classifyStrictNodeSecurity(
+                    node.index,
+                    role: verified.role,
+                    subrole: verified.subrole
+                ) {
+                    return resolved
+                }
+                if case .value(let value) = verified.subrole {
+                    return TextSecurityGate.classify(role: verified.role, subrole: value)
+                }
+                return .unknown
+            }
         )
+        if abortFailure != nil { return nil }
+        if security == .sensitive {
+            if node == root || node == focus { abort(.securityExcluded) }
+            extraReasons.insert("node-security-excluded")
+            return nil
+        }
         guard ["AXTextField", "AXTextArea", "AXStaticText"].contains(verified.role),
               policy.allows(security) else {
             extraReasons.insert("node-security-excluded")
