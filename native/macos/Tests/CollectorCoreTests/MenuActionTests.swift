@@ -664,8 +664,8 @@ final class MenuActionTests: XCTestCase {
     // MARK: - BrowserMenuWindowGate Tests
 
     func testBrowserMenuWindowGateFailsClosedForUnlistedBrowsersSheetsOverIncognitoAndUnprovenZeroWindows() {
-        let genericSpec = GenericAdapter().spec
-        let browserSpec = BrowserFamilyAdapter().spec
+        let genericSpec = DeclarativeAdapter.generic.spec
+        let browserSpec = DeclarativeAdapter.browserFamily.spec
         let allowBrowser = CapturePolicy(
             enabled: true,
             allowedApplicationIds: [],

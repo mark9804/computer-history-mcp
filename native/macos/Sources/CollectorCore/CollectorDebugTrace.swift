@@ -13,8 +13,7 @@ public enum CollectorDebugTrace {
         var lastTime: UInt64 = 0
     }
 
-    public static let enabled = ProcessInfo.processInfo.environment["DSH_COMPUTER_HISTORY_DEBUG"] == "1"
-        || ProcessInfo.processInfo.environment["COMPUTER_HISTORY_DEBUG"] == "1"
+    public static let enabled = ProcessInfo.processInfo.environment["COMPUTER_HISTORY_DEBUG"] == "1"
 
     private static let rateLimit = Mutex(RateLimitState())
 

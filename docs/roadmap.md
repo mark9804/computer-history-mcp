@@ -31,7 +31,7 @@
 
 - **Windows Two-Tier `AppAdapter` & Kernel Semantics**: Added `SafeSurfaceContext` / `KernelSurfaceContext` dispatch in `native/windows/collector/src/adapters/`, UIA `LandmarkType` / `AriaRole` / `HeadingLevel` / `StatusBar` mapping to canonical `AXLandmarkMain`, `AXApplicationGroup`, `AXApplicationStatus`, and `AXHeading`, post-gate `AXWebArea` / `AXLink` `ValuePattern` URLs, cached-name `AXStaticText` fast path, and per-app tuning across all 10 built-in adapters (`generic`, `vscode-family`, `browser-family`, `terminal-family`, `qq`, `feishu`, `wechat`, `slack`, `typora`, `figma`).
 - **Custom Windows `WeChatAdapter` & `FigmaAdapter`**: Shipped custom `extract_surface` implementations for Windows WeChat Qt 4.x (`weixin.exe` / `wechat.exe` dotted `AutomationId` matching, tail-first `chat_message_list` paging, `virtual_cell` / zero-size filtering) and Windows Figma Desktop (`figma.exe` four-zone Design & Slides extraction, titlebar chrome pruning, and offscreen Left Sidebar clipping), with automatic fallback to declarative traversal.
-- **Cross-Platform `layout-guides/`**: Updated all seven built-in `layout-guides/*.md` (`_generic`, `feishu`, `figma`, `qq`, `slack`, `vscode-family`, `wechat`) to `platform: all` with synchronized Windows `.exe` / MSIX `bundleIds` and Windows layout guidance.
+- **Cross-Platform `layout-guides/`**: Built-in `layout-guides/*.md` all use `platform: all` with synchronized macOS bundle IDs and Windows `.exe` / MSIX identifiers across all ten built-in guides (`_generic`, `browser-family`, `feishu`, `figma`, `qq`, `slack`, `terminal-family`, `typora`, `vscode-family`, `wechat`).
 
 ### Windows Input Activity & Top Menu Bar Actions — Phase 5A
 

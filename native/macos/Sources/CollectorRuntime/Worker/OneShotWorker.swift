@@ -41,7 +41,7 @@ func runWorker(_ options: CLIOptions) -> Int32 {
     guard buffer.last == 10, !buffer.dropLast().contains(10),
           let parsed = try? JSONValue.parse(Data(buffer.dropLast())),
           let request = try? JSONDecoder().decode(ReadTicket.self, from: parsed.canonicalData()),
-          request.token == ProcessInfo.processInfo.environment["DSH_COLLECTOR_WORKER_TOKEN"],
+          request.token == ProcessInfo.processInfo.environment["COMPUTER_HISTORY_WORKER_TOKEN"],
           request.policy.enabled, request.policy.hasValidTextSettings,
           request.policy.maxTextCodeUnits >= 1, request.policy.maxTextCodeUnits <= 8192,
           request.deadlineMonotonicMs > clock.monotonicMs, request.deadlineMonotonicMs - clock.monotonicMs <= 5_000 else { return 64 }

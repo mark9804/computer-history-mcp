@@ -61,12 +61,12 @@ final class PolicyCatalogParityTests: XCTestCase {
 
         XCTAssertTrue(BrowserGate.shouldBlockPrivateWindows(
             applicationId: "com.custom.browser",
-            spec: GenericAdapter().spec,
+            spec: DeclarativeAdapter.generic.spec,
             isBrowserCandidate: true
         ))
         XCTAssertFalse(BrowserGate.shouldBlockPrivateWindows(
             applicationId: "com.custom.editor",
-            spec: GenericAdapter().spec,
+            spec: DeclarativeAdapter.generic.spec,
             isBrowserCandidate: false
         ))
 

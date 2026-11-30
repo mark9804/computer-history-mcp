@@ -209,6 +209,7 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertEqual(matched.spec.activation, .manualAccessibility)
             XCTAssertEqual(matched.spec.windowAnchor, .allowUnfocusedWindow)
             XCTAssertTrue(matched.spec.blockPrivateWindows)
+            XCTAssertTrue(matched.spec.collapseEmptyContainers)
             XCTAssertEqual(matched.spec.pageSize, 16)
             XCTAssertEqual(matched.spec.maxNodeTextUnits, 256)
         }
@@ -235,8 +236,10 @@ final class AppAdapterTests: XCTestCase {
         for bundleId in ["com.tencent.qq", "COM.TENCENT.QQ"] {
             let matched = registry.adapter(for: bundleId)
             XCTAssertEqual(matched.spec.id, "qq")
+            XCTAssertEqual(matched.spec.activation, .manualAccessibility)
             XCTAssertEqual(matched.spec.windowAnchor, .allowUnfocusedWindow)
             XCTAssertEqual(matched.spec.staticTextProbe, .boundedRangeProbe(maxUnits: 256))
+            XCTAssertEqual(matched.spec.paneHeaderBand, .chatHeader)
             XCTAssertEqual(matched.spec.pageSize, 16)
         }
 
@@ -246,6 +249,8 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertEqual(matched.spec.activation, .manualAccessibility)
             XCTAssertEqual(matched.spec.windowAnchor, .allowUnfocusedWindow)
             XCTAssertEqual(matched.spec.staticTextProbe, .boundedRangeProbe(maxUnits: 256))
+            XCTAssertTrue(matched.spec.collapseEmptyContainers)
+            XCTAssertEqual(matched.spec.paneHeaderBand, .chatHeader)
             XCTAssertEqual(matched.spec.pageSize, 16)
         }
 
@@ -267,6 +272,7 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertEqual(matched.spec.activation, .manualAccessibility)
             XCTAssertEqual(matched.spec.windowAnchor, .allowUnfocusedWindow)
             XCTAssertEqual(matched.spec.staticTextProbe, .boundedRangeProbe(maxUnits: 256))
+            XCTAssertTrue(matched.spec.collapseEmptyContainers)
             XCTAssertEqual(matched.spec.pageSize, 16)
             XCTAssertEqual(matched.spec.maxNodeTextUnits, 256)
         }
@@ -295,6 +301,7 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertEqual(matched.spec.activation, .enhancedUI)
             XCTAssertEqual(matched.spec.windowAnchor, .allowUnfocusedWindow)
             XCTAssertEqual(matched.spec.staticTextProbe, .boundedRangeProbe(maxUnits: 256))
+            XCTAssertTrue(matched.spec.collapseEmptyContainers)
             XCTAssertEqual(matched.spec.pageSize, 16)
             XCTAssertEqual(matched.spec.maxNodeTextUnits, 256)
             XCTAssertFalse(matched.spec.blockPrivateWindows)
@@ -312,17 +319,18 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertEqual(fallback.spec.windowAnchor, .focusedOnly)
             XCTAssertEqual(fallback.spec.staticTextProbe, .standard)
             XCTAssertFalse(fallback.spec.blockPrivateWindows)
+            XCTAssertNil(fallback.spec.paneHeaderBand)
         }
     }
 
     func testActivationSpecModesRespectOptInPolicyAndTargetAttribute() {
-        let policy = CapturePolicy(allowedApplicationIds: ["com.google.antigravity-ide", "com.tencent.qq", "abnerworks.Typora", "com.figma.Desktop"], axCompatibility: true)
+        let policy = CapturePolicy(allowedApplicationIds: ["com.google.antigravity-ide", "com.apple.Notes", "com.tencent.qq", "abnerworks.Typora", "com.figma.Desktop"], axCompatibility: true)
 
         let genericProvider = MockEnablementProvider()
         let noneResult = AXEnablementLease().acquire(
-            applicationId: "com.tencent.qq",
+            applicationId: "com.apple.Notes",
             policy: policy,
-            activation: QQAdapter().spec.activation,
+            activation: DeclarativeAdapter.generic.spec.activation,
             provider: genericProvider
         )
         XCTAssertEqual(noneResult.status, .disabled)
@@ -332,18 +340,28 @@ final class AppAdapterTests: XCTestCase {
         let manualResult = AXEnablementLease().acquire(
             applicationId: "com.google.antigravity-ide",
             policy: policy,
-            activation: VSCodeFamilyAdapter().spec.activation,
+            activation: DeclarativeAdapter.vscodeFamily.spec.activation,
             provider: manualProvider
         )
         XCTAssertEqual(manualResult, AXEnablementResult(status: .enabled, attribute: .manual, changed: true))
         XCTAssertTrue(manualProvider.calls.contains("enable:manual"))
+
+        let qqProvider = MockEnablementProvider()
+        let qqResult = AXEnablementLease().acquire(
+            applicationId: "com.tencent.qq",
+            policy: policy,
+            activation: DeclarativeAdapter.qq.spec.activation,
+            provider: qqProvider
+        )
+        XCTAssertEqual(qqResult, AXEnablementResult(status: .enabled, attribute: .manual, changed: true))
+        XCTAssertTrue(qqProvider.calls.contains("enable:manual"))
 
         let enhancedProvider = MockEnablementProvider()
         enhancedProvider.supported = [.enhanced]
         let enhancedResult = AXEnablementLease().acquire(
             applicationId: "abnerworks.Typora",
             policy: policy,
-            activation: TyporaAdapter().spec.activation,
+            activation: DeclarativeAdapter.typora.spec.activation,
             provider: enhancedProvider
         )
         XCTAssertEqual(enhancedResult, AXEnablementResult(status: .enabled, attribute: .enhanced, changed: true))
@@ -363,20 +381,20 @@ final class AppAdapterTests: XCTestCase {
     }
 
     func testWindowAnchorAndStaticTextPoliciesDriveDeclarativeBehavior() throws {
-        XCTAssertFalse(GenericAdapter().spec.windowAnchor.allowsTopLevelFallback)
-        XCTAssertFalse(GenericAdapter().spec.windowAnchor.allowsUnfocusedWindow)
-        XCTAssertTrue(VSCodeFamilyAdapter().spec.windowAnchor.allowsTopLevelFallback)
-        XCTAssertTrue(VSCodeFamilyAdapter().spec.windowAnchor.allowsUnfocusedWindow)
-        XCTAssertTrue(BrowserFamilyAdapter().spec.windowAnchor.allowsUnfocusedWindow)
-        XCTAssertTrue(TerminalFamilyAdapter().spec.windowAnchor.allowsTopLevelFallback)
-        XCTAssertFalse(TerminalFamilyAdapter().spec.windowAnchor.allowsUnfocusedWindow)
-        XCTAssertTrue(QQAdapter().spec.windowAnchor.allowsTopLevelFallback)
-        XCTAssertTrue(QQAdapter().spec.windowAnchor.allowsUnfocusedWindow)
-        XCTAssertTrue(FeishuAdapter().spec.windowAnchor.allowsUnfocusedWindow)
+        XCTAssertFalse(DeclarativeAdapter.generic.spec.windowAnchor.allowsTopLevelFallback)
+        XCTAssertFalse(DeclarativeAdapter.generic.spec.windowAnchor.allowsUnfocusedWindow)
+        XCTAssertTrue(DeclarativeAdapter.vscodeFamily.spec.windowAnchor.allowsTopLevelFallback)
+        XCTAssertTrue(DeclarativeAdapter.vscodeFamily.spec.windowAnchor.allowsUnfocusedWindow)
+        XCTAssertTrue(DeclarativeAdapter.browserFamily.spec.windowAnchor.allowsUnfocusedWindow)
+        XCTAssertTrue(DeclarativeAdapter.terminalFamily.spec.windowAnchor.allowsTopLevelFallback)
+        XCTAssertFalse(DeclarativeAdapter.terminalFamily.spec.windowAnchor.allowsUnfocusedWindow)
+        XCTAssertTrue(DeclarativeAdapter.qq.spec.windowAnchor.allowsTopLevelFallback)
+        XCTAssertTrue(DeclarativeAdapter.qq.spec.windowAnchor.allowsUnfocusedWindow)
+        XCTAssertTrue(DeclarativeAdapter.feishu.spec.windowAnchor.allowsUnfocusedWindow)
         XCTAssertTrue(WeChatAdapter().spec.windowAnchor.allowsUnfocusedWindow)
-        XCTAssertTrue(SlackAdapter().spec.windowAnchor.allowsUnfocusedWindow)
-        XCTAssertTrue(TyporaAdapter().spec.windowAnchor.allowsTopLevelFallback)
-        XCTAssertTrue(TyporaAdapter().spec.windowAnchor.allowsUnfocusedWindow)
+        XCTAssertTrue(DeclarativeAdapter.slack.spec.windowAnchor.allowsUnfocusedWindow)
+        XCTAssertTrue(DeclarativeAdapter.typora.spec.windowAnchor.allowsTopLevelFallback)
+        XCTAssertTrue(DeclarativeAdapter.typora.spec.windowAnchor.allowsUnfocusedWindow)
         XCTAssertTrue(FigmaAdapter().spec.windowAnchor.allowsTopLevelFallback)
         XCTAssertTrue(FigmaAdapter().spec.windowAnchor.allowsUnfocusedWindow)
 
@@ -398,7 +416,7 @@ final class AppAdapterTests: XCTestCase {
         let qqBackend = MockAXBackend(children)
         let qqPolicy = CapturePolicy(allowedApplicationIds: ["com.tencent.qq"], captureScope: "window", fieldSecurity: "denylist")
         let qqOutcome = SurfaceCaptureRunner.run(
-            adapter: QQAdapter(),
+            adapter: DeclarativeAdapter.qq,
             application: ApplicationIdentity(applicationId: "com.tencent.qq", processId: 200, processStartTime: "birth"),
             policy: qqPolicy,
             scope: "window",
@@ -425,7 +443,7 @@ final class AppAdapterTests: XCTestCase {
         ])
         let genericPolicy = CapturePolicy(allowedApplicationIds: ["org.example.app"], captureScope: "window", fieldSecurity: "denylist")
         let genericOutcome = SurfaceCaptureRunner.run(
-            adapter: GenericAdapter(),
+            adapter: DeclarativeAdapter.generic,
             application: ApplicationIdentity(applicationId: "org.example.app", processId: 201, processStartTime: "birth"),
             policy: genericPolicy,
             scope: "window",
@@ -608,7 +626,7 @@ final class AppAdapterTests: XCTestCase {
         let lockingBackend = MockAXBackend(nodes)
         lockingBackend.onChildPage = { lockingBackend.desktopFailure = .securityExcluded }
         let lockedOutcome = SurfaceCaptureRunner.run(
-            adapter: GenericAdapter(),
+            adapter: DeclarativeAdapter.generic,
             application: allowedApp,
             policy: denylistPolicy,
             scope: "window",
@@ -632,7 +650,7 @@ final class AppAdapterTests: XCTestCase {
 
         // Tight call budget: 14 total calls with 8 reserved for final validation -> only 6 exploration calls.
         let outcome = SurfaceCaptureRunner.run(
-            adapter: GenericAdapter(),
+            adapter: DeclarativeAdapter.generic,
             application: app,
             policy: policy,
             scope: "window",
@@ -656,7 +674,7 @@ final class AppAdapterTests: XCTestCase {
         ])
         oversizedBackend.onTextRead = { _ in String(repeating: "X", count: 500) }
         let poisoned = SurfaceCaptureRunner.run(
-            adapter: GenericAdapter(),
+            adapter: DeclarativeAdapter.generic,
             application: app,
             policy: policy,
             scope: "window",
@@ -689,7 +707,7 @@ final class AppAdapterTests: XCTestCase {
             index == 2 ? .unavailable(reasons: ["tree-call-budget"]) : nil
         }
         let budgetOutcome = SurfaceCaptureRunner.run(
-            adapter: BrowserFamilyAdapter(),
+            adapter: DeclarativeAdapter.browserFamily,
             application: app,
             policy: policy,
             scope: "window",
@@ -717,7 +735,7 @@ final class AppAdapterTests: XCTestCase {
             index == 2 ? .unavailable(reasons: ["static-text-length-unverified", "node-text-unavailable"]) : nil
         }
         let probeOutcome = SurfaceCaptureRunner.run(
-            adapter: QQAdapter(),
+            adapter: DeclarativeAdapter.qq,
             application: qqApp,
             policy: policy,
             scope: "window",
@@ -764,7 +782,7 @@ final class AppAdapterTests: XCTestCase {
             return nil
         }
         let mismatchOutcome = SurfaceCaptureRunner.run(
-            adapter: FeishuAdapter(),
+            adapter: DeclarativeAdapter.feishu,
             application: feishuApp,
             policy: policy,
             scope: "window",
@@ -813,7 +831,7 @@ final class AppAdapterTests: XCTestCase {
                 1: MockNode(role: "AXStaticText", parent: 0, text: "Private browsing content"),
             ])
             let outcome = SurfaceCaptureRunner.run(
-                adapter: BrowserFamilyAdapter(),
+                adapter: DeclarativeAdapter.browserFamily,
                 application: chromeApp,
                 policy: policy,
                 scope: "window",
@@ -860,7 +878,7 @@ final class AppAdapterTests: XCTestCase {
             4: MockNode(role: "AXStaticText", parent: 0, text: "Open 12"),
         ])
         let normalOutcome = SurfaceCaptureRunner.run(
-            adapter: BrowserFamilyAdapter(),
+            adapter: DeclarativeAdapter.browserFamily,
             application: chromeApp,
             policy: policy,
             scope: "window",
@@ -1345,7 +1363,7 @@ final class AppAdapterTests: XCTestCase {
 
         let genericOwnership = WindowOwnership.match(
             expectedWindow: windowHandle,
-            allowTopLevel: GenericAdapter().spec.windowAnchor.allowsTopLevelFallback,
+            allowTopLevel: DeclarativeAdapter.generic.spec.windowAnchor.allowsTopLevelFallback,
             direct: { .absent },
             topLevel: { .value(windowHandle) },
             same: ==,
@@ -1356,7 +1374,7 @@ final class AppAdapterTests: XCTestCase {
 
         let typoraTopLevelOwnership = WindowOwnership.match(
             expectedWindow: windowHandle,
-            allowTopLevel: TyporaAdapter().spec.windowAnchor.allowsTopLevelFallback,
+            allowTopLevel: DeclarativeAdapter.typora.spec.windowAnchor.allowsTopLevelFallback,
             direct: { .absent },
             topLevel: { .value(windowHandle) },
             same: ==,
@@ -1367,7 +1385,7 @@ final class AppAdapterTests: XCTestCase {
 
         let typoraParentChainOwnership = WindowOwnership.match(
             expectedWindow: windowHandle,
-            allowTopLevel: TyporaAdapter().spec.windowAnchor.allowsTopLevelFallback,
+            allowTopLevel: DeclarativeAdapter.typora.spec.windowAnchor.allowsTopLevelFallback,
             direct: { .absent },
             topLevel: { .absent },
             same: ==,
@@ -1413,7 +1431,7 @@ final class AppAdapterTests: XCTestCase {
             fieldSecurity: "denylist"
         )
         let outcome = SurfaceCaptureRunner.run(
-            adapter: TyporaAdapter(),
+            adapter: DeclarativeAdapter.typora,
             application: app,
             policy: policy,
             scope: "window",
@@ -1473,7 +1491,7 @@ final class AppAdapterTests: XCTestCase {
         let context = SafeAXContext(
             application: app,
             policy: policy,
-            spec: GenericAdapter().spec,
+            spec: DeclarativeAdapter.generic.spec,
             scope: "window",
             budget: ReadBudget(deadlineMs: 5_000),
             clock: clock,
@@ -1521,7 +1539,7 @@ final class AppAdapterTests: XCTestCase {
         let app = ApplicationIdentity(applicationId: "com.google.antigravity-ide", processId: 802, processStartTime: "birth")
         let policy = CapturePolicy(allowedApplicationIds: ["com.google.antigravity-ide"], captureScope: "window", fieldSecurity: "denylist")
         let outcome = SurfaceCaptureRunner.run(
-            adapter: VSCodeFamilyAdapter(),
+            adapter: DeclarativeAdapter.vscodeFamily,
             application: app,
             policy: policy,
             scope: "window",
@@ -1567,7 +1585,7 @@ final class AppAdapterTests: XCTestCase {
         // Without allowBrowserContent, an unlisted http/https browser candidate is rejected.
         let denyPolicy = CapturePolicy(allowedApplicationIds: [], applicationScope: "denylist", allowBrowserContent: false, captureScope: "window")
         let denied = SurfaceCaptureRunner.run(
-            adapter: GenericAdapter(),
+            adapter: DeclarativeAdapter.generic,
             application: app,
             policy: denyPolicy,
             scope: "window",
@@ -1583,7 +1601,7 @@ final class AppAdapterTests: XCTestCase {
         // With allowBrowserContent, private window title still aborts via isBrowserCandidate.
         let allowPolicy = CapturePolicy(allowedApplicationIds: [], applicationScope: "denylist", allowBrowserContent: true, captureScope: "window")
         let blockedPrivate = SurfaceCaptureRunner.run(
-            adapter: GenericAdapter(),
+            adapter: DeclarativeAdapter.generic,
             application: app,
             policy: allowPolicy,
             scope: "window",
@@ -1596,5 +1614,281 @@ final class AppAdapterTests: XCTestCase {
         )
         XCTAssertEqual(blockedPrivate, .failure(.securityExcluded))
         XCTAssertTrue(privateTree.textReads.isEmpty)
+    }
+
+    func testExtraRolePoliciesExtendNonTextControlsWithoutAffectingGenericOrSecurityGates() {
+        // Custom adapter opts into AXSlider traversal while also trying forbidden overrides.
+        let customAdapter = DeclarativeAdapter(spec: AppAdapterSpec(
+            id: "audio-mixer",
+            displayName: "Audio Mixer",
+            matchBundleIds: ["org.example.mixer"],
+            extraRolePolicies: [
+                "AXSlider": .composite,
+                "AXValueIndicator": .text, // must be stripped (never grant .text via extraRolePolicies)
+                "AXSecureTextField": .composite, // must be stripped (forbidden sensitive role)
+                "AXPasswordField": .wrapper, // must be stripped (forbidden sensitive role)
+                "AXApplication": .wrapper, // must be stripped (forbidden structural role)
+                "AXSystemWide": .wrapper, // must be stripped (forbidden structural role)
+                "AXMenuBar": .composite, // must be stripped (forbidden menu role)
+                "AXMenuBarItem": .composite, // must be stripped (forbidden menu role)
+                "AXMenu": .composite, // must be stripped (forbidden menu role)
+                "AXMenuItem": .composite, // must be stripped (forbidden menu role)
+                "AXButton": .wrapper, // must be stripped (cannot override built-in role)
+            ],
+            extraObservedNotifications: [
+                ObservedAXNotification(scope: .window, name: "AXLayoutChanged"),
+                ObservedAXNotification(scope: .window, name: "AXLayoutChanged"), // duplicate stripped
+                ObservedAXNotification(scope: .application, name: "AXMenuOpened"), // reserved menu stripped
+                ObservedAXNotification(scope: .focusedField, name: "AXValueChanged"), // reserved core stripped
+                ObservedAXNotification(scope: .window, name: "AXTitleChanged"),
+                ObservedAXNotification(scope: .window, name: ""), // empty stripped
+                ObservedAXNotification(scope: .window, name: "AX Bad\nName"), // whitespace/control stripped
+            ]
+        ))
+
+        XCTAssertEqual(customAdapter.spec.extraRolePolicies, ["AXSlider": .composite])
+        XCTAssertEqual(customAdapter.spec.extraObservedNotifications, [
+            ObservedAXNotification(scope: .window, name: "AXLayoutChanged"),
+            ObservedAXNotification(scope: .window, name: "AXTitleChanged"),
+        ])
+
+        // Verify the 8-item cap on extraObservedNotifications.
+        let overCapSpec = AppAdapterSpec(
+            id: "many-notes",
+            displayName: "Many Notes",
+            extraObservedNotifications: (1...10).map { ObservedAXNotification(scope: .window, name: "AXCustomNote\($0)") }
+        )
+        XCTAssertEqual(overCapSpec.extraObservedNotifications.count, AppAdapterSpec.maxExtraObservedNotifications)
+        XCTAssertEqual(overCapSpec.extraObservedNotifications.first?.name, "AXCustomNote1")
+        XCTAssertEqual(overCapSpec.extraObservedNotifications.last?.name, "AXCustomNote8")
+
+        XCTAssertNil(WeightedSurfaceTraversal.rolePolicy(for: "AXSlider"))
+        XCTAssertEqual(
+            WeightedSurfaceTraversal.rolePolicy(for: "AXSlider", extraRolePolicies: customAdapter.spec.extraRolePolicies),
+            .composite
+        )
+        // Direct bypass attempts to WeightedSurfaceTraversal.rolePolicy(for:extraRolePolicies:) must also fail closed.
+        for forbidden in ["AXSecureTextField", "AXApplication", "AXSystemWide", "AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"] {
+            XCTAssertNil(WeightedSurfaceTraversal.rolePolicy(
+                for: forbidden,
+                extraRolePolicies: [forbidden: .composite]
+            ), "\(forbidden) must be forbidden in extraRolePolicies")
+        }
+        XCTAssertNil(WeightedSurfaceTraversal.rolePolicy(
+            for: "AXSlider",
+            extraRolePolicies: ["AXSlider": .text]
+        ))
+
+        let graph: [Int: MockNode] = [
+            0: MockNode(role: "AXWindow", children: [1, 3]),
+            1: MockNode(role: "AXSlider", children: [2], parent: 0, label: "Master Gain"),
+            2: MockNode(role: "AXStaticText", parent: 1, text: "-3.5 dB"),
+            3: MockNode(role: "AXSecureTextField", parent: 0, text: "must-never-read"),
+        ]
+        let app = ApplicationIdentity(applicationId: "org.example.mixer", processId: 910, processStartTime: "birth")
+        let policy = CapturePolicy(allowedApplicationIds: ["org.example.mixer"], captureScope: "window", fieldSecurity: "denylist")
+
+        // GenericAdapter rejects AXSlider without traversing its child.
+        let genericBackend = MockAXBackend(graph)
+        let genericOutcome = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.generic,
+            application: app,
+            policy: policy,
+            scope: "window",
+            maxOutputNodes: 24,
+            focus: nil,
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: genericBackend
+        )
+        guard case .success(let genericTree) = genericOutcome else {
+            return XCTFail("Expected generic capture to succeed, got \(genericOutcome)")
+        }
+        XCTAssertFalse(genericTree.nodes.contains { $0.axRole == "AXSlider" })
+        XCTAssertFalse(genericTree.nodes.contains { $0.text == "-3.5 dB" })
+        XCTAssertFalse(genericBackend.textReads.contains(3))
+
+        // Custom adapter traverses AXSlider -> AXStaticText while still blocking AXSecureTextField.
+        let customBackend = MockAXBackend(graph)
+        let customOutcome = SurfaceCaptureRunner.run(
+            adapter: customAdapter,
+            application: app,
+            policy: policy,
+            scope: "window",
+            maxOutputNodes: 24,
+            focus: nil,
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: customBackend
+        )
+        guard case .success(let customTree) = customOutcome else {
+            return XCTFail("Expected custom slider capture to succeed, got \(customOutcome)")
+        }
+        XCTAssertTrue(customTree.nodes.contains { $0.axRole == "AXSlider" })
+        XCTAssertTrue(customTree.nodes.contains { $0.text == "-3.5 dB" })
+        XCTAssertFalse(customBackend.textReads.contains(1), "Extra composite role must never read AXValue text directly")
+        XCTAssertFalse(customBackend.textReads.contains(3), "Protected field must stay blocked even with extraRolePolicies")
+
+        // Verify SurfaceFocusAnchors.collect honors extraRolePolicies when focus sits inside or on AXSlider.
+        for focusedIndex in [1, 2] {
+            let anchorResult = SurfaceFocusAnchors.collect(
+                root: 0,
+                focus: focusedIndex,
+                extraRolePolicies: customAdapter.spec.extraRolePolicies,
+                inspect: { idx in
+                    guard let node = graph[idx] else { return .pruned(.providerRefused) }
+                    return .allowed(WeightedSurfaceMetadata(
+                        role: node.role,
+                        childCount: node.children.count,
+                        isFocused: idx == focusedIndex,
+                        observedAtMs: 1_000,
+                        displayText: node.label,
+                        bounds: nil
+                    ))
+                },
+                parent: { graph[$0]?.parent }
+            )
+            XCTAssertNotNil(anchorResult.plan, "Focus anchor plan must succeed for focused node \(focusedIndex) under extraRolePolicies")
+            XCTAssertEqual(anchorResult.plan?.nodes.last?.handle, focusedIndex)
+        }
+
+        // End-to-end focused capture through SurfaceCaptureRunner must seed and prioritize the focused
+        // AXSlider branch via SurfaceFocusAnchors even behind 40 decoy siblings under a tight call budget
+        // (64 total - 32 validation reserve = 32 exploration calls, insufficient for linear scan past 40 decoys).
+        var wideGraph: [Int: MockNode] = [
+            0: MockNode(role: "AXWindow", children: Array(10..<50) + [1]),
+            1: MockNode(role: "AXSlider", children: [2], parent: 0, label: "Master Gain"),
+            2: MockNode(role: "AXStaticText", parent: 1, text: "-3.5 dB", isFocused: true),
+        ]
+        for idx in 10..<50 {
+            wideGraph[idx] = MockNode(role: "AXGroup", parent: 0)
+        }
+        let focusedBackend = MockAXBackend(wideGraph)
+        let focusedOutcome = SurfaceCaptureRunner.run(
+            adapter: customAdapter,
+            application: app,
+            policy: policy,
+            scope: "window",
+            maxOutputNodes: 8,
+            focus: AXNodeHandle(index: 2),
+            budget: ReadBudget(deadlineMs: 5_000, maxCalls: 64),
+            clock: clock,
+            backend: focusedBackend
+        )
+        guard case .success(let focusedTree) = focusedOutcome else {
+            return XCTFail("Expected focused slider capture to succeed, got \(focusedOutcome)")
+        }
+        XCTAssertTrue(focusedTree.nodes.contains { $0.axRole == "AXSlider" })
+        XCTAssertTrue(focusedTree.nodes.contains { $0.text == "-3.5 dB" && $0.focused == true })
+    }
+
+    func testSafeAXContextDetachBackendReleasesBackendAndFailsClosed() {
+        final class ContextBox: @unchecked Sendable {
+            var context: SafeAXContext?
+        }
+        struct EscapingAdapter: AppAdapter {
+            let spec = AppAdapterSpec(id: "escaping", displayName: "Escaping")
+            let box: ContextBox
+            func extractSurface(context: SafeAXContext) -> CustomSurfaceResult? {
+                box.context = context
+                return nil
+            }
+        }
+
+        let box = ContextBox()
+        weak var weakBackend: MockAXBackend?
+        let app = ApplicationIdentity(applicationId: "org.example.escaping", processId: 911, processStartTime: "birth")
+        let policy = CapturePolicy(allowedApplicationIds: ["org.example.escaping"], captureScope: "window", fieldSecurity: "denylist")
+
+        do {
+            let backend = MockAXBackend([
+                0: MockNode(role: "AXWindow", children: [1]),
+                1: MockNode(role: "AXStaticText", parent: 0, text: "Hello"),
+            ])
+            weakBackend = backend
+            let outcome = SurfaceCaptureRunner.run(
+                adapter: EscapingAdapter(box: box),
+                application: app,
+                policy: policy,
+                scope: "window",
+                maxOutputNodes: 16,
+                focus: nil,
+                budget: ReadBudget(deadlineMs: 5_000),
+                clock: clock,
+                backend: backend
+            )
+            if case .failure(let failure) = outcome {
+                XCTFail("Expected capture to succeed, got \(failure)")
+            }
+        }
+
+        XCTAssertNil(weakBackend, "SafeAXContext must release its strong backend reference on runner exit")
+        guard let escaped = box.context else { return XCTFail("Expected adapter to capture SafeAXContext") }
+        XCTAssertFalse(escaped.canContinue)
+        XCTAssertFalse(escaped.recordBackendCalls(1))
+        XCTAssertNil(escaped.inspect(AXNodeHandle(index: 0)))
+        XCTAssertNil(escaped.children(of: AXNodeHandle(index: 0), offset: 0, limit: 4))
+        XCTAssertNil(escaped.text(of: AXNodeHandle(index: 1)))
+        XCTAssertNil(escaped.bounds(of: AXNodeHandle(index: 0)))
+    }
+
+    func testBoundedBFSRespectsMaxVisitsOneAndMaxDepthOnExpandChildren() {
+        let graph: [Int: MockNode] = [
+            0: MockNode(role: "AXWindow", children: [1]),
+            1: MockNode(role: "AXStaticText", children: [2], parent: 0, text: "Container"),
+            2: MockNode(role: "AXStaticText", parent: 1, text: "Nested"),
+        ]
+        let backend = MockAXBackend(graph)
+        let app = ApplicationIdentity(applicationId: "org.example.bfs", processId: 912, processStartTime: "birth")
+        let policy = CapturePolicy(allowedApplicationIds: ["org.example.bfs"], captureScope: "window", fieldSecurity: "denylist")
+        let context = SafeAXContext(
+            application: app,
+            policy: policy,
+            spec: DeclarativeAdapter.generic.spec,
+            scope: "window",
+            maxOutputNodes: 16,
+            root: AXNodeHandle(index: 0),
+            focus: nil,
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: backend,
+            isBrowserCandidate: false
+        )
+        guard let rootInfo = context.inspect(AXNodeHandle(index: 0)) else {
+            return XCTFail("Expected root inspect")
+        }
+
+        // maxVisits == 1 must visit root once without off-by-one skip.
+        var singleVisited: [Int] = []
+        AXSubtreeHelper.boundedBFS(context: context, rootInfo: rootInfo, maxDepth: 4, maxVisits: 1) { info, _, _ in
+            singleVisited.append(info.handle.index)
+            return .expand(limit: 8)
+        }
+        XCTAssertEqual(singleVisited, [0])
+
+        // .expandChildren at depth == maxDepth must not exceed maxDepth.
+        var depthBoundedVisited: [Int] = []
+        AXSubtreeHelper.boundedBFS(context: context, rootInfo: rootInfo, maxDepth: 1, maxVisits: 16) { info, depth, _ in
+            depthBoundedVisited.append(info.handle.index)
+            if depth == 0 { return .expand(limit: 8) }
+            return .expandChildren([AXNodeHandle(index: 2)])
+        }
+        XCTAssertEqual(depthBoundedVisited, [0, 1])
+    }
+
+    func testWeightedSurfaceTraversalNegativePreparationReturnsOnlyProviderRefused() {
+        let result = WeightedSurfaceTraversal.run(
+            root: 0,
+            limits: .init(maxOutputNodes: 4, maxWork: 100, maxProbes: 50),
+            preparationWork: -1,
+            preparationProbes: 500,
+            inspect: { _ in .pruned(.providerRefused) },
+            children: { _, _, _ in .unavailable(.providerRefused) },
+            text: { _ in nil }
+        )
+        XCTAssertEqual(result.reasons, [.providerRefused])
+        XCTAssertFalse(result.complete)
+        XCTAssertEqual(result.counters.work, 0)
+        XCTAssertEqual(result.counters.probes, 50)
     }
 }

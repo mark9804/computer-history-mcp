@@ -21,7 +21,7 @@ struct OwnerLock: ~Copyable {
         let root = open("/private/tmp", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
         guard root >= 0 else { throw Failure.path }
         defer { close(root) }
-        let name = "dsh-computer-history-\(getuid())"
+        let name = "computer-history-\(getuid())"
         if mkdirat(root, name, mode_t(0o700)) != 0 && errno != EEXIST { throw Failure.path }
         let dir = openat(root, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
         guard dir >= 0 else { throw Failure.path }
@@ -84,7 +84,7 @@ struct CLIOptions {
             guard let parent = values["--parent-pid"].flatMap(Int32.init), parent == getppid(), parent > 1,
                   let token = values["--worker-token"], token.count == 36,
                   isatty(STDIN_FILENO) == 0, isatty(STDOUT_FILENO) == 0,
-                  ProcessInfo.processInfo.environment["DSH_COLLECTOR_WORKER_TOKEN"] == token else { return nil }
+                  ProcessInfo.processInfo.environment["COMPUTER_HISTORY_WORKER_TOKEN"] == token else { return nil }
             return CLIOptions(fixture: values["--synthetic"] == "yes", worker: true, sessionWorker: values["--session-worker"] == "yes", parentPid: parent, owner: "", instance: "", device: "", scenario: values["--fixture-scenario"] ?? "allowed", fixtureLock: nil)
         }
         guard let owner = values["--owner-id"], let instance = values["--instance-id"], let device = values["--device-id"],

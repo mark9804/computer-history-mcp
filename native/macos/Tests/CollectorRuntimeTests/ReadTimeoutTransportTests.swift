@@ -26,7 +26,7 @@ final class ReadTimeoutTransportTests: XCTestCase {
             char bytes[65536];
             if (!fgets(bytes, sizeof(bytes), stdin)) return 6;
             char *mark = strstr(bytes, "\"deadlineMonotonicMs\":");
-            if (!mark || !getenv("DSH_COMPUTER_HISTORY_PROGRESS_FD")) return 7;
+            if (!mark || !getenv("COMPUTER_HISTORY_PROGRESS_FD")) return 7;
             long long end = strtoll(strchr(mark, ':') + 1, 0, 10);
             collector_progress_page *page = collector_progress_attach(198);
             if (end <= 0 || !page) return 8;
@@ -54,7 +54,7 @@ final class ReadTimeoutTransportTests: XCTestCase {
             if (!strcmp(kind, "pending") && write(STDOUT_FILENO, "{", 1) != 1) return 14;
             if (!strcmp(kind, "late-reply") || !strcmp(kind, "late-app-changed") ||
                 !strcmp(kind, "pending-input-result") || !strcmp(kind, "late-reply-eof-reader")) {
-                const char *tok = getenv("DSH_COLLECTOR_WORKER_TOKEN");
+                const char *tok = getenv("COMPUTER_HISTORY_WORKER_TOKEN");
                 const char *reason = !strcmp(kind, "late-app-changed") ? "session-app-changed" :
                     !strcmp(kind, "pending-input-result") ? "input-monitoring-required" : "read-error";
                 char reply[512];

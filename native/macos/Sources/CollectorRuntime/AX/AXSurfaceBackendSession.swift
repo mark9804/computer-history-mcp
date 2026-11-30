@@ -202,6 +202,7 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
             return .fatal(.securityExcluded)
         }
         let element = handles[index]
+        let isFocused = focusedAnchor.map { CFEqual(element, $0) } ?? false
         let (factsResult, evidence) = provider.captureBoundaryDiagnostic { () -> AXMetadataBatch.Snapshot? in
             guard provider.elementOwnedByWindow(element, isRoot: isRoot) else { return nil }
             return provider.metadata(element)
@@ -209,10 +210,14 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         guard let facts = factsResult, let role = facts.role else {
             rects.removeValue(forKey: index)
             staticLabels.removeValue(forKey: index)
-            if isRoot && CFEqual(element, window) &&
-                (factsResult?.hasSensitiveEvidence == true || evidence.failure == .securityExcluded) {
-                provider.markSensitiveWindowBlocked()
-                return .fatal(.securityExcluded)
+            if factsResult?.hasSensitiveEvidence == true || evidence.failure == .securityExcluded {
+                if isRoot && CFEqual(element, window) {
+                    provider.markSensitiveWindowBlocked()
+                    return .fatal(.securityExcluded)
+                }
+                if isFocused {
+                    return .fatal(.securityExcluded)
+                }
             }
             if provider.secureInputObserved || provider.privateWindowBlocked || provider.sensitiveWindowBlocked {
                 return .fatal(.securityExcluded)
@@ -239,8 +244,8 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         if facts.hasSensitiveEvidence {
             rects.removeValue(forKey: index)
             staticLabels.removeValue(forKey: index)
-            if isRoot {
-                if role == "AXWindow" || CFEqual(element, window) {
+            if isRoot || isFocused {
+                if isRoot && (role == "AXWindow" || CFEqual(element, window)) {
                     provider.markSensitiveWindowBlocked()
                 }
                 return .fatal(.securityExcluded)
@@ -259,7 +264,10 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
             return .fatal(role.isEmpty ? .boundaryAXFailed : .boundaryMismatch)
         }
         var childCount: CFIndex = 0
-        if WeightedSurfaceTraversal.rolePolicy(for: role)?.readsText == false {
+        if WeightedSurfaceTraversal.rolePolicy(
+            for: role,
+            extraRolePolicies: provider.adapter.spec.extraRolePolicies
+        )?.readsText == false {
             guard provider.permitCall(on: element) else {
                 return .pruned(budgetExhaustionReason() == "tree-time-budget" ? .timeBudget : .workBudget)
             }
@@ -274,7 +282,6 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
             rects.removeValue(forKey: index)
         }
         cacheStaticLabels(for: index, facts: facts)
-        let isFocused = focusedAnchor.map { CFEqual(element, $0) } ?? false
         let displayText = SafeAXDisplayText.compose(
             role: role,
             title: facts.safeTitle,
@@ -331,7 +338,10 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         }
         guard !facts.hasSensitiveEvidence,
               let role = facts.role, role == expectedRole,
-              (WeightedSurfaceTraversal.rolePolicy(for: role)?.readsText == false || role == "AXStaticText"),
+              (WeightedSurfaceTraversal.rolePolicy(
+                  for: role,
+                  extraRolePolicies: provider.adapter.spec.extraRolePolicies
+              )?.readsText == false || role == "AXStaticText"),
               TextSecurityGate.mayTraverse(subrole: facts.subroleRead, protectedContent: facts.protectedRead) else {
             return .unavailable(.securityPruned)
         }

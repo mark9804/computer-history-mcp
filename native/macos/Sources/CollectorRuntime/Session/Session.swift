@@ -177,13 +177,20 @@ final class AXWorkerSession {
 
     private func installObserver(for provider: AXFieldProvider, ticket: ReadTicket) {
         guard let application = provider.app else { return }
+        let extraNotifications = AXSessionObserver.resolveExtraNotifications(
+            from: provider.adapter.spec.extraObservedNotifications,
+            application: application,
+            window: provider.window,
+            field: provider.field
+        )
         sessionObserver.install(
             target: AXSessionObserver.Target(
                 pid: provider.expected.processId,
                 application: application,
                 window: provider.window,
                 field: provider.field,
-                menuActionsEnabled: ticket.policy.menuActions == true
+                menuActionsEnabled: ticket.policy.menuActions == true,
+                extraNotifications: extraNotifications
             ),
             hardDeadlineMs: ticket.deadlineMonotonicMs,
             phaseDeadlineMs: provider.deadlineMonotonicMs

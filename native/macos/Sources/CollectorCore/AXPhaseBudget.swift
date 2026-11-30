@@ -4,6 +4,8 @@
 public enum AXPhaseBudget {
     public static let finalValidationReserveMs: Int64 = 350
     public static let minimumOptionalMs: Int64 = 200
+    public static let surfaceExplorationReserveMs: Int64 = 150
+    public static let minimumSurfaceExplorationWindowMs: Int64 = 25
 
     public static func optionalDeadline(nowMs: Int64, hardDeadlineMs: Int64) -> Int64? {
         guard nowMs >= 0, hardDeadlineMs > nowMs else { return nil }
@@ -18,8 +20,8 @@ public enum AXPhaseBudget {
     public static func surfaceExplorationDeadline(nowMs: Int64, optionalDeadlineMs: Int64) -> Int64? {
         guard nowMs >= 0, optionalDeadlineMs > nowMs else { return nil }
         let remaining = optionalDeadlineMs - nowMs
-        let reserve: Int64 = 150
-        guard remaining - reserve >= 25 else { return nil }
+        let reserve = surfaceExplorationReserveMs
+        guard remaining - reserve >= minimumSurfaceExplorationWindowMs else { return nil }
         return optionalDeadlineMs - reserve
     }
 

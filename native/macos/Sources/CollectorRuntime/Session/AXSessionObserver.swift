@@ -12,8 +12,8 @@ final class AXSessionObserver {
         let window: AXUIElement?
         let field: AXUIElement?
         let menuActionsEnabled: Bool
-        /// Reserved for PR 4 per-adapter `extraObservedNotifications`; callbacks
-        /// strictly set dirty bits and never read AX values or titles.
+        /// Per-adapter `extraObservedNotifications`; callbacks strictly set
+        /// dirty bits under the shared observer budget and never read AX values.
         let extraNotifications: [(AXUIElement, CFString)]
 
         init(
@@ -57,7 +57,97 @@ final class AXSessionObserver {
     private var observedField: AXUIElement?
     private var observedWindow: AXUIElement?
     private var observedMenuActions = false
+    private var observedExtraNotifications: [(AXUIElement, CFString)] = []
     private(set) var state = "unavailable"
+
+    static func resolveExtraNotifications<Element>(
+        from specs: [ObservedAXNotification],
+        application: Element,
+        window: Element?,
+        field: Element?,
+        equal: (Element, Element) -> Bool
+    ) -> [(Element, String)] {
+        var resolved: [(Element, String)] = []
+        for spec in specs {
+            guard AppAdapterSpec.isValidExtraNotificationName(spec.name) else {
+                continue
+            }
+            let target: Element?
+            switch spec.scope {
+            case .application: target = application
+            case .window: target = window
+            case .focusedField: target = field
+            }
+            guard let target else { continue }
+            if !resolved.contains(where: { equal($0.0, target) && $0.1 == spec.name }) {
+                resolved.append((target, spec.name))
+                if resolved.count >= AppAdapterSpec.maxExtraObservedNotifications { break }
+            }
+        }
+        return resolved
+    }
+
+    static func resolveExtraNotifications(
+        from specs: [ObservedAXNotification],
+        application: AXUIElement,
+        window: AXUIElement?,
+        field: AXUIElement?
+    ) -> [(AXUIElement, CFString)] {
+        resolveExtraNotifications(
+            from: specs,
+            application: application,
+            window: window,
+            field: field,
+            equal: { CFEqual($0, $1) }
+        ).map { ($0.0, $0.1 as CFString) }
+    }
+
+    private static func sanitizeExtraRegistrations(
+        _ raw: [(AXUIElement, CFString)]
+    ) -> [(AXUIElement, CFString)] {
+        var sanitized: [(AXUIElement, CFString)] = []
+        for (element, name) in raw {
+            let nameString = name as String
+            guard AppAdapterSpec.isValidExtraNotificationName(nameString) else {
+                continue
+            }
+            if !sanitized.contains(where: { CFEqual($0.0, element) && CFEqual($0.1, name) }) {
+                sanitized.append((element, name))
+                if sanitized.count >= AppAdapterSpec.maxExtraObservedNotifications { break }
+            }
+        }
+        return sanitized
+    }
+
+    static func canReuseTarget<Element, Name>(
+        observedApp: Element?,
+        observedWindow: Element?,
+        observedField: Element?,
+        observedMenuActions: Bool,
+        observedExtra: [(Element, Name)],
+        targetApp: Element,
+        targetWindow: Element?,
+        targetField: Element?,
+        targetMenuActions: Bool,
+        targetExtra: [(Element, Name)],
+        equalElement: (Element, Element) -> Bool,
+        equalName: (Name, Name) -> Bool
+    ) -> Bool {
+        guard observedMenuActions == targetMenuActions,
+              observedApp.map({ equalElement($0, targetApp) }) == true else {
+            return false
+        }
+        let sameWindow = (observedWindow == nil && targetWindow == nil) ||
+            observedWindow.flatMap { old in targetWindow.map { equalElement(old, $0) } } == true
+        let sameField = (observedField == nil && targetField == nil) ||
+            observedField.flatMap { old in targetField.map { equalElement(old, $0) } } == true
+        guard sameWindow, sameField, observedExtra.count == targetExtra.count else {
+            return false
+        }
+        return zip(observedExtra, targetExtra).allSatisfy { lhs, rhs in
+            equalElement(lhs.0, rhs.0) && equalName(lhs.1, rhs.1)
+        }
+    }
 
     var refcon: UnsafeMutableRawPointer {
         Unmanaged.passUnretained(self).toOpaque()
@@ -73,13 +163,23 @@ final class AXSessionObserver {
         phaseDeadlineMs: Int64
     ) {
         guard target.menuActionsEnabled || target.window != nil else { return }
-        let sameApp = observedApp.map { CFEqual($0, target.application) } == true
-        let sameWindow = (observedWindow == nil && target.window == nil) ||
-            observedWindow.flatMap { old in target.window.map { CFEqual(old, $0) } } == true
-        let sameField = (observedField == nil && target.field == nil) ||
-            observedField.flatMap { old in target.field.map { CFEqual(old, $0) } } == true
+        let sanitizedExtra = Self.sanitizeExtraRegistrations(target.extraNotifications)
+        let reusable = Self.canReuseTarget(
+            observedApp: observedApp,
+            observedWindow: observedWindow,
+            observedField: observedField,
+            observedMenuActions: observedMenuActions,
+            observedExtra: observedExtraNotifications,
+            targetApp: target.application,
+            targetWindow: target.window,
+            targetField: target.field,
+            targetMenuActions: target.menuActionsEnabled,
+            targetExtra: sanitizedExtra,
+            equalElement: { CFEqual($0, $1) },
+            equalName: { CFEqual($0, $1) }
+        )
 
-        if sameApp, sameWindow, sameField, observedMenuActions == target.menuActionsEnabled,
+        if reusable,
            let existing = observer, !registrations.isEmpty {
             if target.menuActionsEnabled, callbacks.needsMenuBarHandles(),
                let observerDeadline = AXPhaseBudget.observerDeadline(
@@ -148,6 +248,7 @@ final class AXSessionObserver {
         observedField = target.field
         observedWindow = target.window
         observedMenuActions = target.menuActionsEnabled
+        observedExtraNotifications = sanitizedExtra
         callbacks.setMenuBarHandles(fetchedMenuBar, fetchedAppleItem)
 
         let context = refcon
@@ -173,7 +274,9 @@ final class AXSessionObserver {
                 ]
             }
         }
-        notifications += target.extraNotifications
+        for extra in sanitizedExtra where !notifications.contains(where: { CFEqual($0.0, extra.0) && CFEqual($0.1, extra.1) }) {
+            notifications.append(extra)
+        }
 
         for (index, registration) in notifications.enumerated() {
             let (element, name) = registration
@@ -218,6 +321,7 @@ final class AXSessionObserver {
             observedField = nil
             observedWindow = nil
             observedMenuActions = false
+            observedExtraNotifications.removeAll()
             callbacks.onObserverReleased()
         })
         // Terminal retirement deliberately retains observer/registration handles.
@@ -225,14 +329,14 @@ final class AXSessionObserver {
         // releases process-owned resources without provider IPC or ARC teardown.
     }
 
-    private func handleCallback(element: AXUIElement, notification: String) {
+    internal func handleCallback(element: AXUIElement, notification: String) {
         switch notification {
         case kAXMenuOpenedNotification:
-            callbacks.onMenuOpened(element)
+            if observedMenuActions { callbacks.onMenuOpened(element) }
         case kAXMenuClosedNotification:
-            callbacks.onMenuClosed(element)
+            if observedMenuActions { callbacks.onMenuClosed(element) }
         case kAXSelectedChildrenChangedNotification:
-            callbacks.onMenuSelectionChanged(element)
+            if observedMenuActions { callbacks.onMenuSelectionChanged(element) }
         default:
             // Callback carries no value/title/text. Only dirty and boundary bits.
             callbacks.onInvalidate(

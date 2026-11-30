@@ -838,7 +838,7 @@ test('minimalChildEnv filters Windows environment variables without forwarding p
   const spawnedEnv = h.spawnSpecs[0]?.env ?? {};
   assert.equal(spawnedEnv[secretKey], undefined);
   assert.equal(spawnedEnv.COMPUTER_HISTORY_DEBUG, '1');
-  assert.equal(spawnedEnv.DSH_COMPUTER_HISTORY_DEBUG, '1');
+  assert.equal(spawnedEnv.DSH_COMPUTER_HISTORY_DEBUG, undefined);
   if (process.platform === 'win32') {
     assert.ok(typeof spawnedEnv.SystemRoot === 'string' && spawnedEnv.SystemRoot.length > 0);
   }

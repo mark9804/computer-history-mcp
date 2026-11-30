@@ -45,15 +45,15 @@ SCENARIO="SCENARIO_PLACEHOLDER"
 BARRIER="DIRECTORY_PLACEHOLDER"
 if [ "$SCENARIO" = "slow-read" ]; then sleep 0.95; fi
 if [ "$SCENARIO" = "secure-batch" ]; then
-  printf '{"token":"%s","reason":"read-error","captureStartMs":1,"captureEndMs":1}\n{"secureInput":true}\n' "$DSH_COLLECTOR_WORKER_TOKEN"
+  printf '{"token":"%s","reason":"read-error","captureStartMs":1,"captureEndMs":1}\n{"secureInput":true}\n' "$COMPUTER_HISTORY_WORKER_TOKEN"
 elif [ "$SCENARIO" = "submit-dirty" ]; then
-  printf '{"token":"%s","reason":"read-error","captureStartMs":1,"captureEndMs":1}\n{"submitDirty":true}\n' "$DSH_COLLECTOR_WORKER_TOKEN"
+  printf '{"token":"%s","reason":"read-error","captureStartMs":1,"captureEndMs":1}\n{"submitDirty":true}\n' "$COMPUTER_HISTORY_WORKER_TOKEN"
 elif [ "$SCENARIO" = "menu-frames" ]; then
-  printf '{"token":"%s","reason":"read-error","captureStartMs":1,"captureEndMs":1}\n{"menuTracking":true}\n{"menuAction":{"application":{"applicationId":"test.allowed","processId":42,"processStartTime":"birth-1"},"path":["File","Save"],"truncated":false,"observedAtMs":1000,"privateState":"normal","captureEpoch":1,"foregroundGeneration":0,"focusGeneration":0,"policyRevision":1,"fieldSecurity":"strict"}}\n{"menuTracking":false}\n' "$DSH_COLLECTOR_WORKER_TOKEN"
+  printf '{"token":"%s","reason":"read-error","captureStartMs":1,"captureEndMs":1}\n{"menuTracking":true}\n{"menuAction":{"application":{"applicationId":"test.allowed","processId":42,"processStartTime":"birth-1"},"path":["File","Save"],"truncated":false,"observedAtMs":1000,"privateState":"normal","captureEpoch":1,"foregroundGeneration":0,"focusGeneration":0,"policyRevision":1,"fieldSecurity":"strict"}}\n{"menuTracking":false}\n' "$COMPUTER_HISTORY_WORKER_TOKEN"
 elif [ "$SCENARIO" = "menu-secure-batch" ]; then
   printf '{"menuTracking":true}\n{"menuAction":{"application":{"applicationId":"test.allowed","processId":42,"processStartTime":"birth-1"},"path":["File","Save"],"truncated":false,"observedAtMs":1000,"privateState":"normal","captureEpoch":1,"foregroundGeneration":0,"focusGeneration":0,"policyRevision":1,"fieldSecurity":"strict"}}\n{"secureInput":true}\n'
 else
-  printf '{"token":"%s","reason":"read-error","captureStartMs":1,"captureEndMs":1}\n' "$DSH_COLLECTOR_WORKER_TOKEN"
+  printf '{"token":"%s","reason":"read-error","captureStartMs":1,"captureEndMs":1}\n' "$COMPUTER_HISTORY_WORKER_TOKEN"
 fi
 if [ "$SCENARIO" = "idle-eof" ]; then exit 0; fi
 if [ "$SCENARIO" = "fatal" ]; then
@@ -78,23 +78,23 @@ while IFS= read -r line; do
         *) healthy=true ;;
       esac
       if [ "$SCENARIO" = "menu-frames" ]; then
-        printf '{"menuTracking":true}\n{"menuAction":{"application":{"applicationId":"test.allowed","processId":42,"processStartTime":"birth-1"},"path":["File","Late"],"truncated":false,"observedAtMs":1001,"privateState":"normal","captureEpoch":1,"foregroundGeneration":0,"focusGeneration":0,"policyRevision":1,"fieldSecurity":"strict"}}\n{"retired":"%s","sessionToken":"%s","inputHealthy":true}\n' "$token" "$DSH_COLLECTOR_WORKER_TOKEN"
+        printf '{"menuTracking":true}\n{"menuAction":{"application":{"applicationId":"test.allowed","processId":42,"processStartTime":"birth-1"},"path":["File","Late"],"truncated":false,"observedAtMs":1001,"privateState":"normal","captureEpoch":1,"foregroundGeneration":0,"focusGeneration":0,"policyRevision":1,"fieldSecurity":"strict"}}\n{"retired":"%s","sessionToken":"%s","inputHealthy":true}\n' "$token" "$COMPUTER_HISTORY_WORKER_TOKEN"
         exit 0
       fi
       if [ "$SCENARIO" = "malformed-before-ack" ]; then
-        printf '{"token":"%s"}\n{"retired":"%s","sessionToken":"%s","inputHealthy":true}\n' "$DSH_COLLECTOR_WORKER_TOKEN" "$token" "$DSH_COLLECTOR_WORKER_TOKEN"
+        printf '{"token":"%s"}\n{"retired":"%s","sessionToken":"%s","inputHealthy":true}\n' "$COMPUTER_HISTORY_WORKER_TOKEN" "$token" "$COMPUTER_HISTORY_WORKER_TOKEN"
         exit 0
       fi
       if [ "$SCENARIO" = "trailing-after-ack" ]; then
-        printf '{"retired":"%s","sessionToken":"%s","inputHealthy":true}\n{' "$token" "$DSH_COLLECTOR_WORKER_TOKEN"
+        printf '{"retired":"%s","sessionToken":"%s","inputHealthy":true}\n{' "$token" "$COMPUTER_HISTORY_WORKER_TOKEN"
         exit 0
       fi
       if [ "$SCENARIO" = "partial" ]; then
         printf '{"retired":"%s",' "$token"
         sleep 0.03
-        printf '"sessionToken":"%s","inputHealthy":true}\n' "$DSH_COLLECTOR_WORKER_TOKEN"
+        printf '"sessionToken":"%s","inputHealthy":true}\n' "$COMPUTER_HISTORY_WORKER_TOKEN"
       else
-        printf '{"retired":"%s","sessionToken":"%s","inputHealthy":%s}\n' "$token" "$DSH_COLLECTOR_WORKER_TOKEN" "$healthy"
+        printf '{"retired":"%s","sessionToken":"%s","inputHealthy":%s}\n' "$token" "$COMPUTER_HISTORY_WORKER_TOKEN" "$healthy"
       fi
       case "$SCENARIO" in
         queued-ack)

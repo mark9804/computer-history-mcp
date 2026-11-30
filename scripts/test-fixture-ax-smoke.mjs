@@ -43,6 +43,7 @@ const knownFailures = new Set([
   'unsafe-native-file', 'unsafe-native-manifest',
   'native-lock-unavailable', 'helper-hello-timeout', 'helper-response-timeout',
   'storage-commit-failed', 'authentication-failed', 'invalid-store',
+  'secure-input-active',
 ]);
 function failureCode(error) {
   return error instanceof Error && (ownFailures.has(error.message) || knownFailures.has(error.message))
@@ -77,10 +78,12 @@ function visibleSnapshot(payload) {
     && payload.coverage.status === 'partial'
     && payload.coverage.missingReasons.includes('visible-range-only');
 }
-let tempBase; let temp; let key; let store; let supervisor; let timer; let navigator;
+let tempBase; let temp; let key; let store; let supervisor; let timer; let emptyQuietTimer; let navigator;
 let result; let failure; let observationFailure; let finish;
 let secureInputBlockedStart = false;
-let beforeSeen = false; let afterSeen = false; let seenText = 0;
+let secureInputSuppressed = false;
+let seenSecureFieldGap = false;
+let beforeSeen = false; let afterSeen = false; let seenText = 0; let seenContext = 0;
 const gaps = Object.create(null);
 try {
   const [{ SegmentStore }, { MemoryKeyProvider }, { CollectorSupervisor }, { spawnLocal }, { verifyNativeBinary }] = await Promise.all([
@@ -116,11 +119,27 @@ try {
         }
         await store.append(record, { generation: store.generation, isCurrent });
         const payload = record.payload;
-        if (payload.kind === 'gap') gaps[payload.reason] = (gaps[payload.reason] ?? 0) + 1;
+        if (payload.kind === 'gap') {
+          gaps[payload.reason] = (gaps[payload.reason] ?? 0) + 1;
+          if (payload.reason === 'policy-boundary'
+            && (payload.diagnostic?.code === 'secure-field' || payload.diagnostic?.code === 'surface-security-excluded')) {
+            seenSecureFieldGap = true;
+          }
+          if (mode === 'empty') check(false, 'empty-field-unexpected-snapshot-or-gap');
+        }
+        if (payload.kind === 'context.changed') {
+          seenContext++;
+          // Observe a quiet window covering same-turn trailing frames and at least
+          // one sample interval so a regressed blank text.snapshot/gap cannot be dropped by stop().
+          if (mode === 'empty' && !emptyQuietTimer) {
+            emptyQuietTimer = setTimeout(() => finish(true), 1500);
+          }
+          return;
+        }
         if (payload.kind !== 'text.snapshot') return;
         seenText++;
+        if (mode === 'empty') check(false, 'empty-field-unexpected-snapshot-or-gap');
         if (mode === 'plain' && payload.text === PLAIN) finish(true);
-        if (mode === 'empty' && payload.valueState === 'read' && payload.text === '' && payload.range?.length === 0) finish(true);
         if (mode === 'visible' && visibleSnapshot(payload)) finish(true);
         if (mode === 'async') {
           if (payload.text === BEFORE) beforeSeen = true;
@@ -141,18 +160,31 @@ try {
   } catch (error) {
     // Preserve the already-confirmed NSSecureTextField/Secure Event Input negative
     // case ONLY. Missing AX, arbitrary desktop or startup errors are never a pass.
-    if (mode === 'secure' && error instanceof Error && error.message === 'desktop-lock-transition') secureInputBlockedStart = true;
-    else throw error;
+    if (mode === 'secure' && error instanceof Error && (error.message === 'desktop-lock-transition' || error.message === 'secure-input-active')) {
+      secureInputBlockedStart = true;
+    } else throw error;
   }
   const started = performance.now();
   if (!secureInputBlockedStart) {
-    timer = setTimeout(() => finish(false), mode === 'secure' ? 6500 : CASE_WAIT_MS);
-    if (mode === 'async') await prepareFixture('async', Math.min(6000, CASE_WAIT_MS));
-    const found = await observed;
-    clearTimeout(timer); timer = undefined;
-    check(!observationFailure, observationFailure ?? 'observation-failed');
-    check(mode === 'secure' || found, `${mode}-evidence-timeout`);
-    check(supervisor.status().state === 'running', 'collector-not-running');
+    const initialStatus = supervisor.status();
+    if (mode === 'secure' && initialStatus.state === 'paused' && initialStatus.reason === 'secure-input-suppressed') {
+      secureInputSuppressed = true;
+    } else {
+      timer = setTimeout(() => finish(false), mode === 'secure' ? 6500 : CASE_WAIT_MS);
+      if (mode === 'async') await prepareFixture('async', Math.min(6000, CASE_WAIT_MS));
+      const found = await observed;
+      clearTimeout(timer); timer = undefined;
+      if (emptyQuietTimer) { clearTimeout(emptyQuietTimer); emptyQuietTimer = undefined; }
+      check(!observationFailure, observationFailure ?? 'observation-failed');
+      check(mode === 'secure' || found, `${mode}-evidence-timeout`);
+      const finalStatus = supervisor.status();
+      if (mode === 'empty') check(finalStatus.dropped === 0, 'empty-field-dropped-observations');
+      if (mode === 'secure' && finalStatus.state === 'paused' && finalStatus.reason === 'secure-input-suppressed') {
+        secureInputSuppressed = true;
+      } else {
+        check(finalStatus.state === 'running', 'collector-not-running');
+      }
+    }
   }
   const observationWaitMs = Math.round(performance.now() - started);
   if (mode === 'plain') {
@@ -190,10 +222,14 @@ try {
   const status = store.status();
   let visibleRange;
   if (mode === 'plain') check(snapshots.some(record => record.payload.text === PLAIN) && matched.records.length > 0, 'synthetic-chinese-text-not-found');
-  if (mode === 'empty') check(snapshots.some(record => record.payload.valueState === 'read' && record.payload.text === '' && record.payload.range?.length === 0), 'empty-field-not-observed');
+  if (mode === 'empty') {
+    const contextRecords = await store.search({ applicationId: APP_ID, kind: 'context', order: 'asc', limit: 20, maxBytes: 64 * 1024 });
+    check(seenContext > 0 && contextRecords.records.length > 0, 'empty-field-not-observed');
+    check(status.counts.text === 0 && seenText === 0 && (status.counts.gap ?? 0) === 0, 'empty-field-unexpected-snapshot-or-gap');
+  }
   if (mode === 'secure') {
     check(status.counts.text === 0 && seenText === 0, 'secure-field-produced-text');
-    check(secureInputBlockedStart || (gaps['policy-boundary'] ?? 0) > 0, 'secure-refusal-not-observed');
+    check(secureInputBlockedStart || secureInputSuppressed || seenSecureFieldGap, 'secure-refusal-not-observed');
   }
   if (mode === 'visible') {
     const record = snapshots.find(record => visibleSnapshot(record.payload));
@@ -229,7 +265,7 @@ try {
     check(store.status().records === 0, 'synthetic-forget-reopen-resurrected');
   }
   result = { ok: true, mode, records: status.records, textRecords: status.counts.text, gapRecords: status.counts.gap,
-    matchedChineseText: matched.records.length, gapReasons: gaps, secureInputBlockedStart,
+    matchedChineseText: matched.records.length, gapReasons: gaps, secureInputBlockedStart, secureInputSuppressed,
     ...(visibleRange ? { visibleRange } : {}),
     ...(navigation ? { navigation, pauseResumeVerified: true, forgetReopenEmpty: true } : {}),
     ...(mode === 'async' ? { beforeSnapshotFound: true, afterSnapshotFound: true, inputCausalityAsserted: false } : {}),
@@ -240,6 +276,7 @@ try {
   failure = failureCode(error);
 } finally {
   if (timer) clearTimeout(timer);
+  if (emptyQuietTimer) clearTimeout(emptyQuietTimer);
   let cleanupConfirmed = false;
   try {
     const stopped = await supervisor?.stop();
