@@ -20,9 +20,15 @@ pnpm test:swift
 swift test --package-path native/macos
 swift test --package-path fixtures/macos/app
 
-# Build release binaries into native-bin/
+# Build release binaries into native-bin/ (zero .bundle resources; updates native-bin/manifest.json)
 pnpm build:native
+
+# Verify generated wire schema and policy catalog SSOT artifacts
+pnpm schema:check
 
 # Run native process/navigation/fixture integration tests (pure Node + Swift, no python3 required)
 node scripts/test-native-p1.mjs
+
+# Run full offline acceptance pipeline
+node scripts/test-acceptance.mjs
 ```

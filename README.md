@@ -32,7 +32,7 @@ Host-agnostic local desktop history daemon, Web Control Panel, and scoped Model 
 
 ### macOS (Full Local Daemon + Native AX Collector)
 
-Requirements: Node.js `>= 24.12.0`, pnpm, and Xcode Command Line Tools (`swift` / `clang`).
+Requirements: macOS 15+ (Sequoia), Node.js `>= 24.12.0`, pnpm, and Xcode 16+ / Swift 6.0 Command Line Tools (`swift` / `clang`).
 
 ```bash
 pnpm install
@@ -118,12 +118,12 @@ Use the full `node` and `dist/server/cli.js` paths (the Web Control Panel's **Co
 
 ## Built-In Application Adapters
 
-Both the macOS Swift Collector (`native/macos/`) and Windows Rust Collector (`native/windows/`) pair a thin accessibility security kernel with ten built-in adapters (`generic` fallback, seven declarative adapters, and two custom `extractSurface` adapters): `vscode-family` (Antigravity, VSCode, VSCode Insiders, Cursor, Windsurf), `browser-family` (Chrome, Chromium, Brave, Edge, Arc, Dia, Vivaldi, Opera, Firefox, Zen, Floorp, Comet, Atlas, Helium), `terminal-family` (Terminal, iTerm2, Ghostty, Warp, Kitty, WezTerm, Rio, Wave, Windows Terminal, Alacritty, ConHost, Mintty), `qq`, `feishu`, `wechat` (WeChat Qt 4.x custom `extractSurface` with `AXIdentifier` / Windows dotted `AutomationId` matching), `slack` (including Windows MSIX `91750d7e.slack`), `typora`, and `figma` (Figma Design & Slides custom four-zone `extractSurface`). Paired cross-platform `layout-guides/*.md` (`platform: all`) document app-specific coordinate semantics for MCP clients. See [docs/adapters.md](docs/adapters.md).
+Both the macOS Swift 6 Collector (`native/macos/`) and Windows Rust Collector (`native/windows/`) pair a thin accessibility security kernel with ten built-in adapters (`generic` fallback, seven declarative adapters, and two custom `extractSurface` adapters) backed by the shared `src/shared/policy/policy-catalog.json` catalog: `vscode-family` (Antigravity, VSCode, VSCode Insiders, Cursor, Windsurf), `browser-family` (Chrome, Chromium, Brave, Edge, Arc, Dia, Vivaldi, Opera, Firefox, Nightly, Zen, Floorp, Comet, Atlas, Helium, plus dotted-prefix variants and other non-excluded `browserFamilies` such as Orion, Tor, Waterfox, and LibreWolf), `terminal-family` (Terminal, iTerm2, Ghostty, Warp, Kitty, WezTerm, Rio, Wave, Windows Terminal, Alacritty, ConHost, Mintty), `qq`, `feishu`, `wechat` (WeChat Qt 4.x custom `extractSurface` with `AXIdentifier` / Windows dotted `AutomationId` matching), `slack` (including Windows MSIX `91750d7e.slack`), `typora`, and `figma` (Figma Design & Slides custom four-zone `extractSurface`). All ten paired cross-platform `layout-guides/*.md` (`platform: all`, including `_generic`, `browser-family`, `terminal-family`, and `typora`) document app-specific coordinate semantics for MCP clients. See [docs/adapters.md](docs/adapters.md).
 
 ## Security Model Summary
 
-- **Pre-Read Blocking**: Password managers (1Password, Apple Passwords, Keychain Access, Bitwarden, KeePass, KeePassXC, Dashlane, LastPass, NordPass, Proton Pass), `com.apple.safari*`, private/incognito browser windows, macOS and Windows System UI overlays, locked screens, active Secure Input, and password/protected UI fields are blocked before text extraction.
-- **Encrypted at Rest**: Observations are encrypted frame-by-frame using AES-256-GCM in 4 MiB append-only segments (`seg-*.cah`), keyed by a 32-byte master key in macOS Keychain (or Windows DPAPI) and guarded by an OS file lock (`flock` on POSIX, `LockFileEx` via `uv_get_osfhandle` on Windows).
+- **Pre-Read Blocking**: Password managers (1Password, Apple Passwords, Keychain Access, Bitwarden, KeePass, KeePassXC, Dashlane, LastPass, NordPass, Proton Pass), `com.apple.safari*`, private/incognito browser windows (28 multi-locale indicators plus native incognito chrome detection and fail-closed nil-title blocking), macOS and Windows System UI overlays, locked screens, active Secure Input, and password/protected UI fields are blocked before text extraction.
+- **Encrypted at Rest**: Observations are encrypted frame-by-frame using AES-256-GCM in 4 MiB append-only segments (`seg-*.cah`), keyed by a 32-byte master key in macOS Keychain (via native `computer-history-key-store` using `LAContext` non-interactive auth and `memset_s` buffer zeroization for `get`/`create`/`delete`) or Windows DPAPI (`computer-history-key-store.exe`), and guarded by an OS file lock (`flock` on POSIX, `LockFileEx` via `uv_get_osfhandle` on Windows).
 - **Two-Tier Credentials**: Full control requires the local `admin.token` (protected by `Host`/`Origin` validation against DNS rebinding and cross-site requests). Agent tokens store only SHA-256 digests on disk, carry explicit expiration/revocation, and never receive lifecycle start, policy edit, or Forget permissions.
 
 ## Uninstall

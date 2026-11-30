@@ -6,7 +6,7 @@
 
 ## Directory Map
 
-- `src/shared/` — Canonical wire protocol (`Observation`, `ActionRequest`), REST DTOs, and app policy constants.
+- `src/shared/` — Canonical wire protocol (`Observation`, `ActionRequest`), REST DTOs, and cross-platform policy SSOT (`policy/policy-catalog.json` -> `policy/generated-policy.ts` & `app-policy.ts`).
 - `src/storage/` — Cross-platform AEAD `SegmentStore` (`seg-*.cah`), `StorageLock`, and `KeyProvider` (Keychain / DPAPI).
 - `src/host/` — `CollectorSupervisor`, `EvidenceCorrelator`, and `HistoryService`.
 - `src/server/` — `127.0.0.1` HTTP server, Admin/Client auth store, `/mcp` handler, and `stdio` proxy CLI.
@@ -31,17 +31,18 @@
 Source files and TypeScript build output use LF line endings (enforced via `.gitattributes` and `tsconfig.build.json` `"newLine": "lf"`).
 
 ```bash
-# Cross-platform (macOS & Windows; Windows requires VS 2022/2026 C++ Build Tools + Windows 11 SDK for build:storage-lock, plus Rust stable-msvc for build:native)
+# Cross-platform (macOS 15+ / Swift 6.0 & Windows; Windows requires VS 2022/2026 C++ Build Tools + Windows 11 SDK for build:storage-lock, plus Rust stable-msvc for build:native)
 pnpm build:storage-lock
-pnpm schema:check
+pnpm schema:check   # validates both wire protocol and policy-catalog.json generated artifacts
 pnpm typecheck
 pnpm build
 pnpm test
 
-# Native packages & cross-language contract/fixture tests (macOS Swift & Windows Rust)
+# Native packages & cross-language contract/fixture tests (macOS Swift & Windows Rust; zero python3 required)
 pnpm build:native
 pnpm test:cross
 node scripts/test-native-p1.mjs
+node scripts/test-acceptance.mjs
 
 # macOS Swift package tests
 pnpm test:swift
