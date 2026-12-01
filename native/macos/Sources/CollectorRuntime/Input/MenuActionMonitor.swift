@@ -21,7 +21,7 @@ final class MenuActionMonitor {
     private var tap: PassiveEventTap?
     private var active = false
     private var secureInputBlocked = false
-    private var disabledByTapFault = false
+    var disabledByTapFault = false
     private var acceptAfterNanoseconds: UInt64 = 0
     private var timeoutRecoveryBudget = TapTimeoutRecoveryBudget()
 
@@ -62,7 +62,6 @@ final class MenuActionMonitor {
         let mask = (CGEventMask(1) << CGEventType.leftMouseUp.rawValue) |
             (CGEventMask(1) << CGEventType.keyDown.rawValue)
         invalidate()
-        timeoutRecoveryBudget.reset()
         active = true
         switch PassiveEventTap.create(eventsOfInterest: mask, runLoop: CFRunLoopGetCurrent(), handler: { [weak self] type, event in
             self?.receive(type, event)

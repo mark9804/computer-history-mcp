@@ -527,4 +527,412 @@ final class EngineRefactorTests: XCTestCase {
         XCTAssertEqual(mEngine.desktop, .unknown, "menuAction() must not mutate desktop back to .unlocked after synchronous stop()")
         XCTAssertEqual(emittedAfterStop, 0)
     }
+
+    func testPolicyBoundaryClearsWorkerIdentitySoSameHandleRecoveryEmitsFocusContext() throws {
+        let h = Harness(fixture: false)
+        let policy = CapturePolicy(
+            enabled: true,
+            allowedApplicationIds: [],
+            applicationScope: "denylist",
+            allowBrowserContent: true,
+            captureScope: "window"
+        )
+        h.engine.receive(.object([
+            "protocolVersion": j(1), "type": .string("configure"), "requestId": .string("cfg"),
+            "ownerId": .string("owner"), "instanceId": .string("instance"), "policyRevision": j(1),
+            "policy": try JSONValue.parse(JSONEncoder().encode(policy)),
+        ]))
+        h.control("start", lease: 10_000)
+        h.clock.advance(51); h.engine.tick()
+
+        let chrome = ApplicationIdentity(applicationId: "com.google.Chrome", processId: 101, processStartTime: "birth-chrome")
+        let stableId = WorkerSurfaceIdentity(sessionId: "s1", windowId: "win-1", nodeId: "node-1",
+                                             surfaceId: "surf-1", windowGeneration: 1, focusGeneration: 1)
+
+        // 1. Initial normal browser read establishes resolved target and workerIdentity.
+        let t1 = try XCTUnwrap(h.env.launched.last)
+        var r1 = ReadResult(
+            token: t1.token,
+            application: chrome,
+            text: TextRead(text: "hello", source: "ax.range", totalLength: 5, complete: true, missingReasons: []),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        )
+        r1.sessionIdentity = stableId
+        r1.privateState = "user-authorized"
+        h.engine.complete(r1)
+        XCTAssertEqual(h.textFrames.count, 1)
+
+        // 2. Transient browser private/inconclusive probe transitions target to unresolved.
+        h.clock.advance(1_001); h.engine.tick()
+        let t2 = try XCTUnwrap(h.env.launched.last)
+        let r2 = ReadResult(
+            token: t2.token,
+            reason: "policy-boundary",
+            diagnostic: ReadDiagnostic(code: .browserExcluded),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        )
+        h.engine.complete(r2)
+        let afterUnresolvedCount = h.frames.count
+        let lastContextBeforeRecovery = h.frames.last { $0["payload"]?["kind"] == .string("context.changed") }
+        XCTAssertEqual(lastContextBeforeRecovery?["target"]?["kind"], .string("unresolved"))
+
+        // 3. Recovery read in the same window/field (even if reusing stableId) MUST emit
+        // context.changed("focus") with resolved target BEFORE the recovered text.snapshot.
+        h.clock.advance(1_001); h.engine.tick()
+        let t3 = try XCTUnwrap(h.env.launched.last)
+        var r3 = ReadResult(
+            token: t3.token,
+            application: chrome,
+            text: TextRead(text: "hello again", source: "ax.range", totalLength: 11, complete: true, missingReasons: []),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        )
+        r3.sessionIdentity = stableId
+        r3.privateState = "user-authorized"
+        h.engine.complete(r3)
+
+        let recoveredFrames = Array(h.frames.dropFirst(afterUnresolvedCount))
+        let focusIdx = recoveredFrames.firstIndex {
+            $0["payload"]?["kind"] == .string("context.changed") &&
+            $0["payload"]?["reason"] == .string("focus") &&
+            $0["target"]?["kind"] == .string("resolved")
+        }
+        let textIdx = recoveredFrames.firstIndex { $0["payload"]?["kind"] == .string("text.snapshot") }
+        XCTAssertNotNil(focusIdx, "Recovery after policy-boundary unresolved target must re-emit resolved focus context")
+        XCTAssertNotNil(textIdx)
+        if let focusIdx, let textIdx {
+            XCTAssertLessThan(focusIdx, textIdx, "Resolved context.changed must precede recovered text.snapshot")
+        }
+    }
+
+    func testApplicationExcludedReadAdvancesCaptureEpochForSubsequentDifferentApp() throws {
+        let h = Harness(fixture: false)
+        h.env.inputAvailable = true
+        let policy = CapturePolicy(
+            enabled: true,
+            inputActivity: true,
+            allowedApplicationIds: [],
+            applicationScope: "denylist",
+            allowBrowserContent: true,
+            captureScope: "window"
+        )
+        h.engine.receive(.object([
+            "protocolVersion": j(1), "type": .string("configure"), "requestId": .string("cfg"),
+            "ownerId": .string("owner"), "instanceId": .string("instance"), "policyRevision": j(1),
+            "policy": try JSONValue.parse(JSONEncoder().encode(policy)),
+        ]))
+        h.control("start", lease: 10_000)
+        h.clock.advance(51); h.engine.tick()
+
+        let appA = ApplicationIdentity(applicationId: "com.example.appA", processId: 10, processStartTime: "birth-a")
+        let appB = ApplicationIdentity(applicationId: "com.example.appB", processId: 20, processStartTime: "birth-b")
+
+        // 1. Capture in App A establishes captureEpoch = epochA.
+        let t1 = try XCTUnwrap(h.env.launched.last)
+        let r1 = ReadResult(
+            token: t1.token,
+            application: appA,
+            text: TextRead(text: "in A", source: "ax.range", totalLength: 4, complete: true, missingReasons: []),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        )
+        h.engine.complete(r1)
+        let epochA = h.engine.captureEpoch
+        let framesBeforeExcluded = h.frames.count
+
+        // 2. Excluded app / System UI read (without NSWorkspace activation) MUST advance captureEpoch
+        // without emitting any observation or gap.
+        h.clock.advance(1_001); h.engine.tick()
+        let t2 = try XCTUnwrap(h.env.launched.last)
+        h.engine.complete(ReadResult(
+            token: t2.token,
+            reason: "application-excluded",
+            diagnostic: ReadDiagnostic(code: .applicationNotAllowed),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        ))
+        XCTAssertEqual(h.frames.count, framesBeforeExcluded, "Excluded app read must emit zero observations")
+        XCTAssertGreaterThan(h.engine.captureEpoch, epochA, "Excluded app read must advance captureEpoch to protect Supervisor applicationAnchor")
+
+        // 3. Subsequent inputActivity and read from App B MUST carry a newer captureEpoch than App A.
+        h.engine.inputActivity(InputActivitySample(application: appB, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(1_001); h.engine.tick()
+        let activityFrames = h.frames.filter { $0["payload"]?["kind"] == .string("input.activity") }
+        XCTAssertEqual(activityFrames.count, 1)
+        XCTAssertGreaterThan(Int64(activityFrames[0]["stamp"]?["captureEpoch"]?.numberValue ?? 0), epochA)
+
+        let t3 = try XCTUnwrap(h.env.launched.last)
+        let r3 = ReadResult(
+            token: t3.token,
+            application: appB,
+            text: TextRead(text: "in B", source: "ax.range", totalLength: 4, complete: true, missingReasons: []),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        )
+        h.engine.complete(r3)
+        let lastTextEpoch = Int64(h.textFrames.last?["stamp"]?["captureEpoch"]?.numberValue ?? 0)
+        XCTAssertGreaterThan(lastTextEpoch, epochA)
+    }
+
+    func testPrivateBrowserWindowSuppressesInputActivityUntilNormalReadOrAppSwitch() throws {
+        let h = Harness(fixture: false)
+        h.env.inputAvailable = true
+        let policy = CapturePolicy(
+            enabled: true,
+            inputActivity: true,
+            allowedApplicationIds: [],
+            applicationScope: "denylist",
+            allowBrowserContent: true,
+            captureScope: "window"
+        )
+        h.engine.receive(.object([
+            "protocolVersion": j(1), "type": .string("configure"), "requestId": .string("cfg"),
+            "ownerId": .string("owner"), "instanceId": .string("instance"), "policyRevision": j(1),
+            "policy": try JSONValue.parse(JSONEncoder().encode(policy)),
+        ]))
+        h.control("start", lease: 10_000)
+        h.clock.advance(51); h.engine.tick()
+
+        let chrome = ApplicationIdentity(applicationId: "com.google.Chrome", processId: 101, processStartTime: "birth-chrome")
+        let editor = ApplicationIdentity(applicationId: "com.example.editor", processId: 202, processStartTime: "birth-editor")
+
+        // 1. Establish normal browser context.
+        let t1 = try XCTUnwrap(h.env.launched.last)
+        var r1 = ReadResult(
+            token: t1.token,
+            application: chrome,
+            text: TextRead(text: "normal tab", source: "ax.range", totalLength: 10, complete: true, missingReasons: []),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        )
+        r1.privateState = "user-authorized"
+        h.engine.complete(r1)
+
+        // 2. Private browser window suppresses input.activity for the browser.
+        h.clock.advance(1_001); h.engine.tick()
+        let t2 = try XCTUnwrap(h.env.launched.last)
+        h.engine.complete(ReadResult(
+            token: t2.token,
+            reason: "policy-boundary",
+            diagnostic: ReadDiagnostic(code: .browserExcluded),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        ))
+
+        let activityCount = { h.frames.filter { $0["payload"]?["kind"] == .string("input.activity") }.count }
+        h.engine.inputActivity(InputActivitySample(application: chrome, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(1_001); h.engine.tick()
+        XCTAssertEqual(activityCount(), 0, "Private browser window must suppress browser input.activity")
+
+        // 3. Returning to a verified normal browser window re-enables input.activity.
+        let t3 = try XCTUnwrap(h.env.launched.last)
+        var r3 = ReadResult(
+            token: t3.token,
+            application: chrome,
+            text: TextRead(text: "back to normal", source: "ax.range", totalLength: 14, complete: true, missingReasons: []),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        )
+        r3.privateState = "user-authorized"
+        h.engine.complete(r3)
+        h.engine.inputActivity(InputActivitySample(application: chrome, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(1_001); h.engine.tick()
+        XCTAssertEqual(activityCount(), 1, "Verified normal browser read must resume input.activity")
+
+        // 4. Re-entering private window then switching to another app clears suppression via app boundary.
+        let t4 = try XCTUnwrap(h.env.launched.last)
+        let epochBeforePrivate = h.engine.captureEpoch
+        h.engine.complete(ReadResult(
+            token: t4.token,
+            reason: "policy-boundary",
+            diagnostic: ReadDiagnostic(code: .browserExcluded),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        ))
+        XCTAssertGreaterThan(h.engine.captureEpoch, epochBeforePrivate, "Private browser exclusion must seal prior app epoch")
+        // Switching to another app via NSWorkspace activation clears suppression cleanly.
+        h.engine.applicationEvent(SourceHint(application: editor, eventTimeMs: h.clock.unixMs))
+        h.clock.advance(10)
+        h.engine.inputActivity(InputActivitySample(application: editor, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(1_001); h.engine.tick()
+        XCTAssertEqual(activityCount(), 2, "Switching from private browser window to another allowed app must restore input.activity")
+    }
+
+    func testPrivateBrowserSuppressionClearsOnNonTextStrictUnknownNoFocusAndUnattributedRecovery() throws {
+        let h = Harness(fixture: false)
+        h.env.inputAvailable = true
+        let policy = CapturePolicy(
+            enabled: true,
+            inputActivity: true,
+            allowedApplicationIds: [],
+            applicationScope: "denylist",
+            allowBrowserContent: true,
+            captureScope: "focused",
+            fieldSecurity: "strict"
+        )
+        h.engine.receive(.object([
+            "protocolVersion": j(1), "type": .string("configure"), "requestId": .string("cfg"),
+            "ownerId": .string("owner"), "instanceId": .string("instance"), "policyRevision": j(1),
+            "policy": try JSONValue.parse(JSONEncoder().encode(policy)),
+        ]))
+        h.control("start", lease: 10_000)
+        h.clock.advance(51); h.engine.tick()
+
+        let chrome = ApplicationIdentity(applicationId: "com.google.Chrome", processId: 101, processStartTime: "birth-chrome")
+        let finder = ApplicationIdentity(applicationId: "com.apple.finder", processId: 303, processStartTime: "birth-finder")
+        let activityCount = { h.frames.filter { $0["payload"]?["kind"] == .string("input.activity") }.count }
+
+        // 1. Start directly in a private browser window (`observedApplication == nil`), then switch
+        // to a non-browser app with no focused text field (`isTypedNegativeFocus` + `nonPrivateWindowVerified`).
+        let t1 = try XCTUnwrap(h.env.launched.last)
+        h.engine.complete(ReadResult(
+            token: t1.token,
+            reason: "policy-boundary",
+            diagnostic: ReadDiagnostic(code: .browserExcluded),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        ))
+        // Before a non-private read verifies the new foreground window, unattributed suppression stays fail-closed.
+        h.engine.inputActivity(InputActivitySample(application: finder, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(1_001); h.engine.tick()
+        XCTAssertEqual(activityCount(), 0)
+
+        // Next periodic read on Finder (no focused text field) carries nonPrivateWindowVerified = true.
+        let t2 = try XCTUnwrap(h.env.launched.last)
+        var finderNoFocus = ReadResult(
+            token: t2.token,
+            reason: "focus-unavailable",
+            diagnostic: ReadDiagnostic(code: .focusedFieldUnavailable),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        )
+        finderNoFocus.diagnosticApplication = finder
+        finderNoFocus.nonPrivateWindowVerified = true
+        h.engine.complete(finderNoFocus)
+        h.engine.inputActivity(InputActivitySample(application: finder, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(1_001); h.engine.tick()
+        XCTAssertEqual(activityCount(), 1, "Non-browser no-focus read must clear unattributed private-window suppression")
+
+        // 2. Enter Chrome private window, then return to normal Chrome browsing non-text AXWebArea
+        // (`focusedRoleNotText` with application + privateState + nonPrivateWindowVerified, no text/surface).
+        h.engine.applicationEvent(SourceHint(application: chrome, eventTimeMs: h.clock.unixMs))
+        h.clock.advance(51); h.engine.tick()
+        let t3 = try XCTUnwrap(h.env.launched.last)
+        h.engine.complete(ReadResult(
+            token: t3.token,
+            reason: "policy-boundary",
+            diagnostic: ReadDiagnostic(code: .browserExcluded),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        ))
+        h.engine.inputActivity(InputActivitySample(application: chrome, category: .scrollSample, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(1_001); h.engine.tick()
+        XCTAssertEqual(activityCount(), 1)
+
+        let t4 = try XCTUnwrap(h.env.launched.last)
+        var nonTextNormalBrowser = ReadResult(
+            token: t4.token,
+            application: chrome,
+            reason: "policy-boundary",
+            diagnostic: ReadDiagnostic(code: .focusedRoleNotText),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        )
+        nonTextNormalBrowser.privateState = "user-authorized"
+        nonTextNormalBrowser.nonPrivateWindowVerified = true
+        h.engine.complete(nonTextNormalBrowser)
+        h.engine.inputActivity(InputActivitySample(application: chrome, category: .scrollSample, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(1_001); h.engine.tick()
+        XCTAssertEqual(activityCount(), 2, "Returning to normal browser AXWebArea in focused scope must clear suppression")
+
+        // 3. Re-enter Chrome private window, then return to normal Chrome strict unmarked input
+        // (`stale` / `.fieldSecurityUnknown` with `nonPrivateWindowVerified = true`).
+        let t5 = try XCTUnwrap(h.env.launched.last)
+        h.engine.complete(ReadResult(
+            token: t5.token,
+            reason: "policy-boundary",
+            diagnostic: ReadDiagnostic(code: .browserExcluded),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        ))
+        h.clock.advance(1_001); h.engine.tick()
+        let t6 = try XCTUnwrap(h.env.launched.last)
+        var strictUnknownNormal = ReadResult(
+            token: t6.token,
+            reason: "stale",
+            diagnostic: ReadDiagnostic(code: .fieldSecurityUnknown),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        )
+        strictUnknownNormal.diagnosticApplication = chrome
+        strictUnknownNormal.nonPrivateWindowVerified = true
+        h.engine.complete(strictUnknownNormal)
+        h.engine.inputActivity(InputActivitySample(application: chrome, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(1_001); h.engine.tick()
+        XCTAssertEqual(activityCount(), 3, "Returning to normal browser strict unmarked input must clear suppression")
+
+        // 4. Missed NSWorkspace activation from a non-browser app into Chrome Incognito must NOT
+        // allow clicks inside Chrome Incognito to clear suppression via stale observedApplication;
+        // and unfocused-window non-security surface failure (`nonPrivateWindowVerified = true`) must clear suppression.
+        h.engine.applicationEvent(SourceHint(application: finder, eventTimeMs: h.clock.unixMs))
+        h.clock.advance(51); h.engine.tick()
+        let t7 = try XCTUnwrap(h.env.launched.last)
+        h.engine.complete(ReadResult(
+            token: t7.token,
+            reason: "policy-boundary",
+            diagnostic: ReadDiagnostic(code: .browserExcluded),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        ))
+        h.engine.inputActivity(InputActivitySample(application: chrome, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(1_001); h.engine.tick()
+        XCTAssertEqual(activityCount(), 3, "Clicks inside Incognito after missed activation must stay suppressed")
+
+        let t8 = try XCTUnwrap(h.env.launched.last)
+        var emptyNormalSurface = ReadResult(
+            token: t8.token,
+            reason: "read-error",
+            diagnostic: ReadDiagnostic(code: .surfaceProviderUnavailable),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        )
+        emptyNormalSurface.diagnosticApplication = chrome
+        emptyNormalSurface.nonPrivateWindowVerified = true
+        h.engine.complete(emptyNormalSurface)
+        h.engine.inputActivity(InputActivitySample(application: chrome, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(1_001); h.engine.tick()
+        XCTAssertEqual(activityCount(), 4, "Verified normal window with non-security surface failure must clear suppression")
+
+        // 5. Private browser exclusion with inputText enabled must retire the session worker via ACK handshake.
+        let inputHarness = Harness(fixture: false)
+        inputHarness.env.inputAvailable = true
+        let inputPolicy = CapturePolicy(
+            enabled: true,
+            inputActivity: true,
+            allowedApplicationIds: [],
+            applicationScope: "denylist",
+            allowBrowserContent: true,
+            captureScope: "window",
+            inputText: true
+        )
+        inputHarness.engine.receive(.object([
+            "protocolVersion": j(1), "type": .string("configure"), "requestId": .string("cfg"),
+            "ownerId": .string("owner"), "instanceId": .string("instance"), "policyRevision": j(1),
+            "policy": try JSONValue.parse(JSONEncoder().encode(inputPolicy)),
+        ]))
+        inputHarness.control("start", lease: 10_000)
+        inputHarness.clock.advance(51); inputHarness.engine.tick()
+        let retiresBefore = inputHarness.env.retireCalls
+        let ti = try XCTUnwrap(inputHarness.env.launched.last)
+        inputHarness.engine.complete(ReadResult(
+            token: ti.token,
+            reason: "policy-boundary",
+            diagnostic: ReadDiagnostic(code: .browserExcluded),
+            captureStartMs: inputHarness.clock.unixMs,
+            captureEndMs: inputHarness.clock.unixMs
+        ))
+        XCTAssertEqual(inputHarness.env.retireCalls, retiresBefore + 1, "Private browser boundary must retire input-bearing session worker cleanly")
+    }
 }

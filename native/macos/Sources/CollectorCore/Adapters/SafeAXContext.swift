@@ -262,7 +262,7 @@ public final class SafeAXContext {
                 return .aborted
             }
             if role == "AXSecureTextField" || protectedContent == .value(true) {
-                if isRoot || node == focus {
+                if isRoot || isFocused || node == focus {
                     abort(.securityExcluded)
                     return .aborted
                 }
@@ -272,7 +272,7 @@ public final class SafeAXContext {
                 return .pruned(.securityPruned)
             }
             if case .value(let sub) = subrole, TextSecurityGate.isSensitiveSubrole(sub) {
-                if isRoot || node == focus {
+                if isRoot || isFocused || node == focus {
                     abort(.securityExcluded)
                     return .aborted
                 }
@@ -490,7 +490,7 @@ public final class SafeAXContext {
         )
         if abortFailure != nil { return nil }
         if security == .sensitive {
-            if node == root || node == focus { abort(.securityExcluded) }
+            if node == root || verified.isFocused || node == focus { abort(.securityExcluded) }
             extraReasons.insert("node-security-excluded")
             return nil
         }

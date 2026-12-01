@@ -40,6 +40,7 @@ public final class CollectorEngine {
     private var lastRead: Int64?
     private var inputAccumulator = InputActivityAccumulator()
     private var inputListenerActive = false
+    private var privateWindowActivitySuppressed = false
     private var observedApplication: ApplicationIdentity?
     private var workerIdentity: WorkerSurfaceIdentity?
     private var dirtySince: Int64?
@@ -243,7 +244,7 @@ public final class CollectorEngine {
         deduplicator.clearUnavailable()
         // Gate closes before cancellation; no partial activity bucket is flushed.
         if endInput { inputListenerActive = false; environment.endInputActivity() }
-        clearInputActivity(); observedApplication = nil
+        clearInputActivity(); privateWindowActivitySuppressed = false; observedApplication = nil
         nextRead = nil; pendingHint = nil; outstanding = nil; workerIdentity = nil; dirtySince = nil; captureDiagnostics = nil
         nextReadFastOnly = false; pendingSubmitFastRead = false; menuTrackingUntilMs = nil
         deduplicator.clearSnapshots()
@@ -407,15 +408,18 @@ public final class CollectorEngine {
               sample.callbackTimeMs <= clock.unixMs, clock.unixMs - sample.callbackTimeMs <= 200 else {
             clearInputActivity(); return
         }
-        deduplicator.clearUnavailable() // An admitted event is not an idle polling repetition.
         if let known = observedApplication, known != sample.application {
             // Detect an activation missed by NSWorkspace without reattributing old samples.
             applicationEvent(SourceHint(application: sample.application, eventTimeMs: sample.callbackTimeMs))
             return // The event predates the new boundary's native timestamp fence.
         }
+        guard !privateWindowActivitySuppressed else {
+            clearInputActivity(); return
+        }
+        deduplicator.clearUnavailable() // An admitted event is not an idle polling repetition.
         observedApplication = sample.application
         flushInputActivity()
-        guard lifecycle.isRunning, inputListenerActive,
+        guard lifecycle.isRunning, inputListenerActive, !privateWindowActivitySuppressed,
               sample.callbackTimeMs <= clock.unixMs, clock.unixMs - sample.callbackTimeMs <= 200 else {
             clearInputActivity(); return
         }
@@ -425,14 +429,14 @@ public final class CollectorEngine {
 
     private func flushInputActivity() {
         guard let bucket = inputAccumulator.takeCompleted(nowMs: clock.unixMs) else { return }
-        guard lifecycle.isRunning, desktop == .unlocked, inputListenerActive,
+        guard lifecycle.isRunning, desktop == .unlocked, inputListenerActive, !privateWindowActivitySuppressed,
               clock.monotonicMs < leaseUntil, let policy, policy.enabled, policy.inputActivity == true,
               bucket.stamp.captureEpoch == captureEpoch, bucket.stamp.policyRevision == policyRevision,
               bucket.application == observedApplication, ApplicationPolicy.allows(bucket.application.applicationId, policy: policy),
               BrowserGate.allows(bucket.application.applicationId, policy: policy),
               environment.validateInputActivity(application: bucket.application) else { return }
         // A synchronous fresh gate can itself report a desktop/listener boundary.
-        guard lifecycle.isRunning, inputListenerActive, bucket.stamp.captureEpoch == captureEpoch,
+        guard lifecycle.isRunning, inputListenerActive, !privateWindowActivitySuppressed, bucket.stamp.captureEpoch == captureEpoch,
               bucket.stamp.policyRevision == policyRevision, clock.monotonicMs < leaseUntil else { return }
         let appTarget = WireTarget.application(deviceId: deviceId, osSessionId: osSessionId, desktopId: desktopId, application: bucket.application)
         observation(bucket.payload(fixture: fixture), eventTime: bucket.intervalEndMs,
@@ -794,6 +798,33 @@ public final class CollectorEngine {
         return app.applicationId
     }
 
+    private func clearPrivateWindowActivitySuppression() {
+        guard privateWindowActivitySuppressed else { return }
+        privateWindowActivitySuppressed = false
+        clearInputActivity()
+    }
+
+    private func isVerifiedNonPrivateResult(_ result: ReadResult, policy: CapturePolicy, ticket: ReadTicket) -> Bool {
+        guard result.reason != "application-excluded",
+              result.diagnostic?.code != .browserExcluded,
+              result.diagnostic?.code != .secureField,
+              result.surfaceFailure != .securityExcluded else { return false }
+        if let app = result.application ?? result.diagnosticApplication {
+            guard ApplicationPolicy.allows(app.applicationId, policy: policy),
+                  BrowserGate.allows(app.applicationId, policy: policy),
+                  ticket.hint == nil || ticket.hint?.application == app else { return false }
+        }
+        if let privateState = result.privateState {
+            guard ["normal", "user-authorized"].contains(privateState),
+                  privateState != "user-authorized" || (policy.applicationScope == "denylist" && policy.allowBrowserContent == true) else {
+                return false
+            }
+        }
+        if result.nonPrivateWindowVerified == true { return true }
+        if result.application != nil, result.privateState != nil { return true }
+        return false
+    }
+
     private func isTypedNegativeFocus(_ result: ReadResult) -> Bool {
         result.reason == "focus-unavailable" && result.diagnostic?.code == .focusedFieldUnavailable
             && result.application == nil && result.sessionIdentity == nil && result.text == nil
@@ -850,6 +881,10 @@ public final class CollectorEngine {
                 CollectorDebugTrace.record("engine-negative-focus", numbers: numbers)
             }
             deduplicator.clearSnapshots(); clearInputActivity(); workerIdentity = nil
+            if isVerifiedNonPrivateResult(result, policy: ticket.policy, ticket: ticket),
+               !environment.secureInputBlocked, desktop == .unlocked {
+                clearPrivateWindowActivitySuppression()
+            }
             pendingHint = nil; dirtySince = nil
             scheduleNextAfterCompletion(isFastOnly: isFastOnly)
             // One unavailable anchor, one state. No independent surface attempt
@@ -898,10 +933,11 @@ public final class CollectorEngine {
             boundary("focus-unavailable", endInput: false, retireInput: ticket.policy.inputText == true); schedule(); return
         }
         if result.reason == "application-excluded" {
-            nextReadFastOnly = false; pendingSubmitFastRead = false
+            // Advance captureEpoch through boundary() so a subsequent allowed app
+            // never inherits the prior app's applicationAnchor epoch without
+            // emitting any context.changed or gap observation for the excluded app.
+            boundary("policy-boundary", endInput: false, retireInput: ticket.policy.inputText == true)
             nextRead = clock.monotonicMs + reconciliationSpacing
-            workerIdentity = nil; observedApplication = nil; clearInputActivity(); deduplicator.clearSnapshots()
-            target = .unresolved(reason: "policy-boundary")
             return // Blacklisted apps produce no context or attributed gap.
         }
         if let enablement = result.enablement {
@@ -944,7 +980,25 @@ public final class CollectorEngine {
               ticket.hint == nil || ticket.hint?.application == app else {
             deduplicator.clearSnapshots()
             let reason = result.reason ?? "read-error"
+            if reason == "policy-boundary" && result.diagnostic?.code == .browserExcluded {
+                // Seal the prior application/worker epoch cleanly (retiring any
+                // input-bearing session worker via ACK handshake rather than SIGKILL
+                // on the next epoch mismatch) so a missed NSWorkspace activation into
+                // an Incognito browser cannot let clicks falsely switch off the prior
+                // app and clear suppression.
+                let due = nextRead
+                boundary("policy-boundary", endInput: false, retireInput: ticket.policy.inputText == true)
+                privateWindowActivitySuppressed = true
+                nextRead = due
+                observation(WireEnvelopeBuilder.contextChangedPayload(reason: "focus-unavailable"))
+                gap("policy-boundary", diagnostic: result.diagnostic, providerApplicationId: providerAppId)
+                return
+            }
+            if isVerifiedNonPrivateResult(result, policy: ticket.policy, ticket: ticket) {
+                clearPrivateWindowActivitySuppression()
+            }
             if reason == "focus-unavailable" || reason == "policy-boundary" {
+                workerIdentity = nil
                 focusGeneration += 1
                 target = .unresolved(reason: reason == "policy-boundary" ? "policy-boundary" : "focus-unavailable")
                 observation(WireEnvelopeBuilder.contextChangedPayload(reason: "focus-unavailable"))
@@ -973,8 +1027,8 @@ public final class CollectorEngine {
         observedApplication = app
 
         // Stable identities are accepted only from the same worker-owned AX
-        // equality epoch. Legacy one-shot workers always rebaseline.
-        let changed = result.sessionIdentity == nil || result.sessionIdentity != workerIdentity
+        // equality epoch while target remains resolved. Legacy one-shot workers always rebaseline.
+        let changed = result.sessionIdentity == nil || result.sessionIdentity != workerIdentity || !target.isResolved
         if changed { deduplicator.clearSnapshots(); foregroundGeneration += 1; focusGeneration += 1 }
         workerIdentity = result.sessionIdentity
         snapshotSerial += 1
@@ -994,6 +1048,7 @@ public final class CollectorEngine {
               privateState != "user-authorized" || (ticket.policy.applicationScope == "denylist" && ticket.policy.allowBrowserContent == true) else {
             deduplicator.clearSnapshots(); return
         }
+        clearPrivateWindowActivitySuppression()
         let gate = ContentGate(secure: ticket.policy.contentGateSecure, privateState: privateState, policyRevision: policyRevision)
 
         emitInputRecords(result: result, ticket: ticket, app: app, privateState: privateState)

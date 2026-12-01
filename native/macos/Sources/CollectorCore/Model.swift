@@ -267,6 +267,11 @@ public struct ReadResult: Codable {
     /// Only an actually requested, unsuccessful surface attempt reports this.
     /// Independent focused text can still succeed; geometry-only gaps stay coverage.
     public var surfaceFailure: SurfaceReadFailure? = nil
+    /// Internal worker-to-engine proof that the current foreground window passed
+    /// non-private verification (non-browser app or verified normal browser window),
+    /// allowing private-window input.activity suppression to clear even when no
+    /// text/surface channel was emitted. Never forwarded on the external wire.
+    public var nonPrivateWindowVerified: Bool? = nil
     /// One eligibility predicate is shared by no-focus admission and actual
     /// surface emission, so an identity-only reply cannot masquerade as a surface.
     public func validSurface(policy: CapturePolicy) -> Bool {
