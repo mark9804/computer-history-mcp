@@ -12,6 +12,11 @@ import {
   MAX_LAYOUT_GUIDE_FILE_BYTES,
 } from '../../src/server/layout-guides.ts';
 import { MCP_SERVER_INSTRUCTIONS } from '../../src/server/mcp-handler.ts';
+import {
+  BUILT_IN_ADAPTERS,
+  isSystemUiApplicationId,
+  mandatoryApplicationDenied,
+} from '../../src/shared/app-policy.ts';
 import { createMockHistoryService, makeSampleSurfaceSnapshot } from './mock-service.ts';
 
 async function mcpPost(mcpUrl: string, token: string, body: unknown): Promise<Response> {
@@ -30,13 +35,37 @@ test('loadLayoutGuides parses built-in guides, supports user overrides, and reje
   const builtIn = await loadLayoutGuides();
   const ids = builtIn.list().map((g) => g.id);
   assert.equal(ids[0], GENERIC_LAYOUT_GUIDE_ID);
-  assert.deepEqual(ids, ['_generic', 'feishu', 'figma', 'qq', 'slack', 'vscode-family', 'wechat']);
+  assert.deepEqual(ids, [
+    '_generic',
+    'browser-family',
+    'feishu',
+    'figma',
+    'qq',
+    'slack',
+    'terminal-family',
+    'typora',
+    'vscode-family',
+    'wechat',
+  ]);
 
-  // Validate cross-platform frontmatter metadata across all 7 built-in guides.
+  // Validate cross-platform frontmatter metadata and SSOT parity with BUILT_IN_ADAPTERS
+  // across all 10 built-in guides, ensuring no excluded or system-UI app ever leaks in.
   for (const guide of builtIn.list()) {
     assert.equal(guide.platform, 'all');
     assert.equal(guide.source, 'built-in');
     assert.ok(guide.summary.length > 0);
+    for (const bundleId of guide.bundleIds) {
+      assert.equal(mandatoryApplicationDenied(bundleId), false, `${guide.id} must not list mandatory excluded ${bundleId}`);
+      assert.equal(isSystemUiApplicationId(bundleId), false, `${guide.id} must not list system UI ${bundleId}`);
+    }
+  }
+  for (const adapter of BUILT_IN_ADAPTERS) {
+    if (adapter.id === 'generic') continue;
+    const guide = builtIn.findById(adapter.id);
+    assert.ok(guide, `missing built-in layout guide for adapter ${adapter.id}`);
+    const expectedIds = [...new Set(adapter.bundleIds.map((id) => id.toLowerCase()))].sort();
+    const actualIds = [...new Set(guide.bundleIds.map((id) => id.toLowerCase()))].sort();
+    assert.deepEqual(actualIds, expectedIds, `bundleIds drift between policy-catalog.json and layout-guides/${adapter.id}.md`);
   }
 
   const figmaGuide = builtIn.findById('figma');
@@ -100,6 +129,11 @@ test('loadLayoutGuides parses built-in guides, supports user overrides, and reje
   assert.equal(builtIn.findByApplicationId('com.exafunction.windsurf')?.id, 'vscode-family');
   assert.equal(builtIn.findByApplicationId('com.tencent.xinWeChat')?.id, 'wechat');
   assert.equal(builtIn.findByApplicationId('com.tinyspeck.slackmacgap')?.id, 'slack');
+  assert.equal(builtIn.findByApplicationId('com.google.Chrome')?.id, 'browser-family');
+  assert.equal(builtIn.findByApplicationId('org.mozilla.firefox')?.id, 'browser-family');
+  assert.equal(builtIn.findByApplicationId('com.mitchellh.ghostty')?.id, 'terminal-family');
+  assert.equal(builtIn.findByApplicationId('com.googlecode.iterm2')?.id, 'terminal-family');
+  assert.equal(builtIn.findByApplicationId('abnerworks.Typora')?.id, 'typora');
   assert.equal(builtIn.findByApplicationId('com.unknown.app'), null);
 
   // Windows executable and MSIX/UWP package lookups (including case-insensitive variants).
@@ -120,7 +154,27 @@ test('loadLayoutGuides parses built-in guides, supports user overrides, and reje
   assert.equal(builtIn.findByApplicationId('AntigravityIDE.exe')?.id, 'vscode-family');
   assert.equal(builtIn.findByApplicationId('wechat.exe')?.id, 'wechat');
   assert.equal(builtIn.findByApplicationId('weixin.exe')?.id, 'wechat');
+  assert.equal(builtIn.findByApplicationId('chrome.exe')?.id, 'browser-family');
+  assert.equal(builtIn.findByApplicationId('msedge.exe')?.id, 'browser-family');
+  assert.equal(builtIn.findByApplicationId('windowsterminal.exe')?.id, 'terminal-family');
+  assert.equal(builtIn.findByApplicationId('microsoft.windowsterminal')?.id, 'terminal-family');
+  assert.equal(builtIn.findByApplicationId('typora.exe')?.id, 'typora');
   assert.equal(builtIn.findByApplicationId('notepad.exe'), null);
+
+  // Additional non-excluded browser families route to browser-family (mirroring native adapter registries),
+  // while mandatory excluded Safari remains unmatched.
+  for (const extraBrowser of [
+    'com.kagi.kagimacos',
+    'org.torproject.torbrowser',
+    'net.waterfox',
+    'org.mozilla.librewolf',
+    'waterfox.exe',
+    'librewolf.exe',
+    'tor.exe',
+  ]) {
+    assert.equal(builtIn.findByApplicationId(extraBrowser)?.id, 'browser-family', `expected browser-family fallback for ${extraBrowser}`);
+  }
+  assert.equal(builtIn.findByApplicationId('com.apple.Safari'), null);
 
   // URI resolution enforces strict prefix and identifier validation.
   assert.equal(builtIn.findByUri(`${LAYOUT_GUIDE_URI_PREFIX}qq`)?.id, 'qq');
@@ -173,6 +227,53 @@ test('loadLayoutGuides parses built-in guides, supports user overrides, and reje
     );
 
     // 2. Malformed frontmatter, invalid id, oversized file, and symlink must all be safely ignored.
+    await writeFile(
+      join(userDir, 'excluded-override.md'),
+      [
+        '---',
+        'id: excluded-override',
+        'name: Excluded Override',
+        'bundleIds:',
+        '  - com.apple.Safari',
+        '  - com.1password.1password',
+        '  - com.apple.controlcenter',
+        'platform: all',
+        'summary: Must never resolve for mandatory excluded or system UI apps.',
+        '---',
+        '',
+        'Blocked body.',
+      ].join('\n'),
+    );
+    await writeFile(
+      join(userDir, 'mixed-guide.md'),
+      [
+        '---',
+        'id: mixed-guide',
+        'name: Mixed Guide',
+        'bundleIds:',
+        '  - com.apple.Safari',
+        '  - com.example.mixed',
+        'platform: all',
+        'summary: Strips excluded IDs while keeping allowed IDs.',
+        '---',
+        '',
+        'Mixed body.',
+      ].join('\n'),
+    );
+    await writeFile(
+      join(userDir, '_generic.md'),
+      [
+        '---',
+        'id: _generic',
+        'name: User Generic Override',
+        'bundleIds: []',
+        'platform: all',
+        'summary: Custom generic fallback with empty bundleIds.',
+        '---',
+        '',
+        'Custom generic body.',
+      ].join('\n'),
+    );
     await writeFile(join(userDir, 'broken.md'), '# Missing frontmatter\nJust body.');
     await writeFile(
       join(userDir, 'bad-id.md'),
@@ -205,6 +306,20 @@ test('loadLayoutGuides parses built-in guides, supports user overrides, and reje
     }
     assert.equal(merged.findById('broken'), null);
     assert.equal(merged.findById('oversized'), null);
+    assert.equal(merged.findById('excluded-override'), null);
+    assert.equal(merged.findByUri(`${LAYOUT_GUIDE_URI_PREFIX}excluded-override`), null);
+    assert.equal(merged.findById('mixed-guide')?.source, 'user');
+    assert.deepEqual(merged.findById('mixed-guide')?.bundleIds, ['com.example.mixed']);
+    assert.equal(merged.findByApplicationId('com.example.mixed')?.id, 'mixed-guide');
+    assert.equal(merged.generic()?.source, 'user');
+    assert.equal(merged.generic()?.name, 'User Generic Override');
+    assert.equal(merged.findByApplicationId('com.apple.Safari'), null);
+    assert.equal(merged.findByApplicationId('com.apple.Safari.WebContent'), null);
+    assert.equal(merged.findByApplicationId('com.1password.1password'), null);
+    assert.equal(merged.findByApplicationId('com.1password.1password.helper'), null);
+    assert.equal(merged.findByApplicationId('com.apple.controlcenter'), null);
+    assert.equal(merged.findByApplicationId('1password.exe'), null);
+    assert.equal(merged.findByApplicationId('lockapp.exe'), null);
 
     // 3. Symlinked userDir itself must be ignored.
     const symlinkUserDir = join(dir, 'symlink-guides');
@@ -373,7 +488,7 @@ test('MCP exposes layout guides via initialize.instructions, history_layout_guid
     };
     assert.deepEqual(
       indexPayload.guides.map((g) => g.id),
-      ['_generic', 'feishu', 'figma', 'qq', 'slack', 'vscode-family', 'wechat'],
+      ['_generic', 'browser-family', 'feishu', 'figma', 'qq', 'slack', 'terminal-family', 'typora', 'vscode-family', 'wechat'],
     );
 
     const qqGuideRes = (await (
@@ -487,10 +602,13 @@ test('MCP exposes layout guides via initialize.instructions, history_layout_guid
         method: 'resources/list',
       })
     ).json()) as { result: { resources: Array<{ uri: string; mimeType: string; name: string }> } };
-    assert.equal(resourcesList.result.resources.length, 7);
+    assert.equal(resourcesList.result.resources.length, 10);
     assert.equal(resourcesList.result.resources[0]?.uri, `${LAYOUT_GUIDE_URI_PREFIX}_generic`);
     assert.equal(resourcesList.result.resources[0]?.mimeType, 'text/markdown');
+    assert.ok(resourcesList.result.resources.some((r) => r.uri === `${LAYOUT_GUIDE_URI_PREFIX}browser-family`));
     assert.ok(resourcesList.result.resources.some((r) => r.uri === `${LAYOUT_GUIDE_URI_PREFIX}figma`));
+    assert.ok(resourcesList.result.resources.some((r) => r.uri === `${LAYOUT_GUIDE_URI_PREFIX}terminal-family`));
+    assert.ok(resourcesList.result.resources.some((r) => r.uri === `${LAYOUT_GUIDE_URI_PREFIX}typora`));
     assert.ok(resourcesList.result.resources.some((r) => r.uri === `${LAYOUT_GUIDE_URI_PREFIX}vscode-family`));
 
     const resourceRead = (await (
@@ -604,6 +722,10 @@ test('MCP resolves Windows executable and MSIX layout guides, case-insensitive I
     ['evt_win_ag_ide', 'snap_win_ag_ide', 'antigravityide.exe', 'vscode-family'],
     ['evt_win_wechat', 'snap_win_wechat', 'wechat.exe', 'wechat'],
     ['evt_win_weixin', 'snap_win_weixin', 'weixin.exe', 'wechat'],
+    ['evt_win_chrome', 'snap_win_chrome', 'chrome.exe', 'browser-family'],
+    ['evt_win_edge', 'snap_win_edge', 'msedge.exe', 'browser-family'],
+    ['evt_win_wt', 'snap_win_wt', 'microsoft.windowsterminal', 'terminal-family'],
+    ['evt_win_typora', 'snap_win_typora', 'typora.exe', 'typora'],
   ] as const;
 
   for (const [eventId, snapshotId, appId] of windowsFixtures) {
@@ -682,6 +804,9 @@ test('MCP resolves Windows executable and MSIX layout guides, case-insensitive I
       ['antigravity.exe', 'vscode-family', 'workbench.parts.statusbar'],
       ['antigravityide.exe', 'vscode-family', 'workbench.parts.statusbar'],
       ['weixin.exe', 'wechat', 'chat_message_list'],
+      ['chrome.exe', 'browser-family', 'allowBrowserContent'],
+      ['microsoft.windowsterminal', 'terminal-family', 'maxNodeTextUnits: 1024'],
+      ['typora.exe', 'typora', 'blockPrivateWindows: false'],
     ] as const) {
       const guideRes = (await (
         await mcpPost(srv.mcpUrl, readLease.token, {

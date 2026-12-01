@@ -1,6 +1,6 @@
 # Data Model & Encrypted Segment Store
 
-`src/shared/protocol/schema-source.mjs` defines the single wire v1 schema (NDJSON over `stdio`, LF-terminated canonical JSON frames `<= 65,536` bytes) shared between TypeScript (`src/shared/protocol/generated.ts` / `validate.ts`), macOS Swift (`native/macos/contract/`), and Windows Rust (`native/windows/contract/`, cross-verified via `pnpm test:cross`).
+`src/shared/protocol/schema-source.mjs` defines the single wire v1 schema (NDJSON over `stdio`, LF-terminated canonical JSON frames `<= 65,536` bytes) shared between TypeScript (`src/shared/protocol/generated.ts` / `validate.ts`), macOS Swift (`native/macos/Sources/HistoryContract/`), and Windows Rust (`native/windows/contract/`, cross-verified via `pnpm test:cross`).
 
 ## Observation Envelope
 

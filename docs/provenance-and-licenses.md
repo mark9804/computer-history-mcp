@@ -11,7 +11,7 @@
    - Attribution and license texts are retained in [src/web/NOTICE.md](../src/web/NOTICE.md) and [src/web/SHADCN_LICENSE.txt](../src/web/SHADCN_LICENSE.txt). `scripts/build-client.mjs` collects all bundled package licenses into `dist/web/THIRD_PARTY_NOTICES.txt`.
 
 3. **Core Daemon & Native macOS Packages (`src/`, `native/macos/`)**
-   - Implemented directly against Node.js built-in modules (`node:crypto`, `node:http`, `node:fs`) and macOS system frameworks (`ApplicationServices`, `AppKit`, `CoreGraphics`, `Security`, `IOKit`) with zero external npm runtime dependencies.
+   - Implemented directly against Node.js built-in modules (`node:crypto`, `node:http`, `node:fs`) and macOS system frameworks (`ApplicationServices`, `AppKit`, `Carbon`, `CoreGraphics`, `Security`, `LocalAuthentication`, `IOKit`, `Synchronization`) with zero external npm runtime dependencies.
 
 ## Reference Submodules
 

@@ -25,7 +25,7 @@ import type { ManagedProcess, SpawnManaged } from './process.ts';
 
 export type SupervisorStatus = CollectorStatusSummary;
 
-const NATIVE_REASONS = new Set([
+export const NATIVE_REASONS: ReadonlySet<string> = new Set([
   'input-monitoring-required',
   'input-monitoring-unavailable',
   'input-monitoring-disabled',
@@ -312,7 +312,7 @@ export class CollectorSupervisor {
         cwd: this.options.cwd || dirname(helperPath),
         stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
         env: minimalChildEnv(
-          this.options.debugTrace ? { COMPUTER_HISTORY_DEBUG: '1', DSH_COMPUTER_HISTORY_DEBUG: '1' } : {},
+          this.options.debugTrace ? { COMPUTER_HISTORY_DEBUG: '1' } : {},
         ),
         graceMs: 500,
       });

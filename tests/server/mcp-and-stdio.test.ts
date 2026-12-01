@@ -423,6 +423,122 @@ test('buildBoundedToolResult prunes textDeltas to kept records and drops textDel
   assert.equal('textDeltas' in parsedKeyframeOnly, false);
 });
 
+test('buildBoundedToolResult strips stale nextCursor when slicing records or layout nodes to fit 64 KiB', () => {
+  // 1. Trimmed search records drop stale nextCursor (which pointed past the un-trimmed page) and update bytes.
+  const bulkRecords = Array.from({ length: 40 }, (_, i) =>
+    makeSampleTextSnapshot(`evt_cur_${i}`, `payload-${i}-${'Q'.repeat(2400)}`, 'com.test.app', 1_700_000_200_000 + i),
+  );
+  const trimmedSearch = buildBoundedToolResult(
+    {
+      safetyNote: UNTRUSTED_EVIDENCE_NOTE,
+      records: bulkRecords,
+      truncated: false,
+      hasMore: true,
+      nextCursor: 'stale-search-cursor-past-40',
+      bytes: 100_000,
+    },
+    'req-cursor-trim-search',
+  );
+  const rawSearchRpc = JSON.stringify({ jsonrpc: '2.0', id: 'req-cursor-trim-search', result: trimmedSearch });
+  assert.ok(Buffer.byteLength(rawSearchRpc, 'utf8') <= MAX_MCP_TOOL_OUTPUT_BYTES);
+  const parsedSearch = JSON.parse(trimmedSearch.content[0]!.text) as {
+    records: unknown[];
+    truncated: boolean;
+    hasMore: boolean;
+    truncationReason?: string;
+    bytes: number;
+    nextCursor?: string;
+  };
+  assert.equal(parsedSearch.truncated, true);
+  assert.equal(parsedSearch.hasMore, true);
+  assert.equal(parsedSearch.truncationReason, 'mcp-output-ceiling-64kib');
+  assert.equal('nextCursor' in parsedSearch, false);
+  assert.ok(parsedSearch.records.length > 0 && parsedSearch.records.length < 40);
+  assert.ok(parsedSearch.bytes > 0 && parsedSearch.bytes < 100_000);
+
+  // 2. Trimmed layout nodes drop stale nextCursor and reconcile projection counts & coverage.
+  const bulkNodes = Array.from({ length: 40 }, (_, i) => ({
+    id: `node_${i}`,
+    role: 'text',
+    text: `node-body-${i}-${'L'.repeat(2400)}`,
+    bounds: { x: 0, y: i * 20, width: 400, height: 18 },
+  }));
+  const trimmedLayout = buildBoundedToolResult(
+    {
+      safetyNote: UNTRUSTED_EVIDENCE_NOTE,
+      found: true,
+      nodes: bulkNodes,
+      projection: { totalNodes: 40, matchedNodes: 40, returnedNodes: 40, returnedTextUnits: 96_000 },
+      coverage: { status: 'complete', truncated: false, missingReasons: [] },
+      missingReasons: [],
+      truncated: false,
+      hasMore: true,
+      nextCursor: 'stale-layout-cursor-past-40',
+    },
+    'req-cursor-trim-layout',
+  );
+  const rawLayoutRpc = JSON.stringify({ jsonrpc: '2.0', id: 'req-cursor-trim-layout', result: trimmedLayout });
+  assert.ok(Buffer.byteLength(rawLayoutRpc, 'utf8') <= MAX_MCP_TOOL_OUTPUT_BYTES);
+  const parsedLayout = JSON.parse(trimmedLayout.content[0]!.text) as {
+    nodes: Array<{ text: string }>;
+    projection: { returnedNodes: number; returnedTextUnits: number };
+    coverage: { status: string; truncated: boolean; missingReasons: string[] };
+    missingReasons: string[];
+    truncated: boolean;
+    hasMore: boolean;
+    truncationReason?: string;
+    nextCursor?: string;
+  };
+  assert.equal(parsedLayout.truncated, true);
+  assert.equal(parsedLayout.hasMore, true);
+  assert.equal(parsedLayout.truncationReason, 'mcp-output-ceiling-64kib');
+  assert.equal('nextCursor' in parsedLayout, false);
+  assert.ok(parsedLayout.nodes.length > 0 && parsedLayout.nodes.length < 40);
+  assert.equal(parsedLayout.projection.returnedNodes, parsedLayout.nodes.length);
+  assert.equal(
+    parsedLayout.projection.returnedTextUnits,
+    parsedLayout.nodes.reduce((sum, n) => sum + n.text.length, 0),
+  );
+  assert.equal(parsedLayout.coverage.status, 'partial');
+  assert.equal(parsedLayout.coverage.truncated, true);
+  assert.ok(parsedLayout.coverage.missingReasons.includes('page-truncated'));
+  assert.ok(parsedLayout.missingReasons.includes('page-truncated'));
+
+  // 3. Oversized single-record payload falls back to bounded preview and omits nextCursor.
+  const singleOversized = buildBoundedToolResult(
+    {
+      safetyNote: UNTRUSTED_EVIDENCE_NOTE,
+      records: [makeSampleTextSnapshot('evt_single_huge', 'H'.repeat(80_000))],
+      truncated: false,
+      hasMore: true,
+      nextCursor: 'stale-single-cursor',
+    },
+    'req-cursor-single-huge',
+  );
+  const rawSingleRpc = JSON.stringify({ jsonrpc: '2.0', id: 'req-cursor-single-huge', result: singleOversized });
+  assert.ok(Buffer.byteLength(rawSingleRpc, 'utf8') <= MAX_MCP_TOOL_OUTPUT_BYTES);
+  const parsedSingle = JSON.parse(singleOversized.content[0]!.text) as Record<string, unknown>;
+  assert.equal(parsedSingle.truncated, true);
+  assert.equal(parsedSingle.truncationReason, 'mcp-output-ceiling-64kib');
+  assert.equal('nextCursor' in parsedSingle, false);
+
+  // 4. Untrimmed response preserves nextCursor and truncation fields untouched.
+  const untrimmed = buildBoundedToolResult(
+    {
+      safetyNote: UNTRUSTED_EVIDENCE_NOTE,
+      records: bulkRecords.slice(0, 2),
+      truncated: false,
+      hasMore: true,
+      nextCursor: 'valid-cursor-after-2',
+    },
+    'req-cursor-untrimmed',
+  );
+  const parsedUntrimmed = JSON.parse(untrimmed.content[0]!.text) as Record<string, unknown>;
+  assert.equal(parsedUntrimmed.nextCursor, 'valid-cursor-after-2');
+  assert.equal(parsedUntrimmed.truncated, false);
+  assert.equal('truncationReason' in parsedUntrimmed, false);
+});
+
 test('stdio-proxy and CLI serve/stdio complete live round-trip over ephemeral-port http-server', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'chmcp-stdio-test-'));
   const mockService = createMockHistoryService(dir);

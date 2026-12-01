@@ -76,7 +76,7 @@ jobs:
           while IFS= read -r file; do
             [ -z "$file" ] && continue
             case "$file" in
-              native/macos/*)
+              native/macos/*|fixtures/macos/*)
                 has_macos=true
                 ;;
               native/windows/*)
@@ -132,7 +132,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Check protocol schema
+      - name: Check protocol and policy schemas
         run: pnpm schema:check
 
       - name: Check locale sync
@@ -147,19 +147,19 @@ jobs:
       - name: Run Node.js test suite
         run: pnpm test
 
-      - name: Run Swift contract tests
+      - name: Run Swift package tests
         run: pnpm test:swift
 
       - name: Run cross-language contract fixtures
         run: pnpm test:cross
 
       - name: Run native collector, key-store, and synthetic fixture tests
-        run: node scripts/test-native-p1.mjs
+        run: node scripts/test-native-p1.mjs --skip-unit-tests
 
       - name: Verify release native collector binary
         run: node --test tests/integration/native-p1.test.ts
         env:
-          DSH_TEST_FIXTURE_HELPER: ${{ github.workspace }}/native-bin/computer-history-collector
+          COMPUTER_HISTORY_TEST_FIXTURE_HELPER: ${{ github.workspace }}/native-bin/computer-history-collector
 
   windows:
     name: Windows
@@ -190,7 +190,7 @@ jobs:
       - name: Ensure Rust clippy component
         run: rustup component add clippy
 
-      - name: Check protocol schema
+      - name: Check protocol and policy schemas
         run: pnpm schema:check
 
       - name: Check locale sync
@@ -215,9 +215,9 @@ jobs:
         run: pnpm test:cross
 
       - name: Run native collector, key-store, and synthetic fixture tests
-        run: node scripts/test-native-p1.mjs
+        run: node scripts/test-native-p1.mjs --skip-unit-tests
 
       - name: Verify release native collector binary
         run: node --test tests/integration/native-p1.test.ts
         env:
-          DSH_TEST_FIXTURE_HELPER: ${{ github.workspace }}/native-bin/computer-history-collector.exe
+          COMPUTER_HISTORY_TEST_FIXTURE_HELPER: ${{ github.workspace }}/native-bin/computer-history-collector.exe

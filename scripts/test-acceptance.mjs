@@ -30,7 +30,7 @@ if (args.includes('--help')) {
   process.exit(0);
 }
 
-const testFiles = ['contract', 'privacy', 'server', 'integration'].flatMap((dir) =>
+const testFiles = ['contract', 'privacy', 'storage', 'server', 'integration'].flatMap((dir) =>
   readdirSync(join(root, 'tests', dir))
     .filter((name) => name.endsWith('.test.ts'))
     .sort()
@@ -39,23 +39,24 @@ const testFiles = ['contract', 'privacy', 'server', 'integration'].flatMap((dir)
 
 const stages = [
   ['protocol-resources', process.execPath, ['scripts/generate-protocol.mjs', '--check']],
+  ['policy-resources', process.execPath, ['scripts/generate-policy.mjs', '--check']],
   ['locale-resources', process.execPath, ['scripts/sync-client-locales.mjs', '--check']],
   ['storage-lock-build', process.execPath, ['scripts/build-storage-lock.mjs']],
   ['typescript', process.execPath, ['node_modules/typescript/bin/tsc', '--noEmit']],
   ['client-typescript', process.execPath, ['node_modules/typescript/bin/tsc', '-p', 'tsconfig.client.json', '--noEmit']],
   ['client-bundle', process.execPath, ['scripts/build-client.mjs']],
   ['node-regression', process.execPath, ['--test', ...testFiles]],
-  ['swift-contract', 'swift', ['test', '--package-path', 'native/macos/contract']],
+  ['swift-package', 'swift', ['test', '--package-path', 'native/macos']],
   ['cross-language', process.execPath, ['scripts/test-cross-language.mjs']],
-  ['fixture-compile-only', 'swift', ['build', '--package-path', 'fixtures/macos/app']],
-  ['native-process-fixture', process.execPath, ['scripts/test-native-p1.mjs']],
+  ['fixture-package-tests', 'swift', ['test', '--package-path', 'fixtures/macos/app']],
+  ['native-process-fixture', process.execPath, ['scripts/test-native-p1.mjs', '--skip-unit-tests']],
   ['release-bundle', process.execPath, ['scripts/build.mjs', '--native']],
   ['bundle-integrity', process.execPath, ['scripts/check-bundle.mjs']],
   [
     'release-native-fixture',
     process.execPath,
     ['--test', 'tests/integration/native-p1.test.ts'],
-    { DSH_TEST_FIXTURE_HELPER: join(root, 'native-bin/computer-history-collector') },
+    { COMPUTER_HISTORY_TEST_FIXTURE_HELPER: join(root, 'native-bin/computer-history-collector') },
   ],
 ];
 
