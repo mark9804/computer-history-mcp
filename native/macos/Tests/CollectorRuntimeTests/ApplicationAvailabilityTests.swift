@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import ApplicationServices
 import CollectorCore
 @testable import CollectorRuntime
 
@@ -56,6 +57,14 @@ final class ApplicationAvailabilityTests: XCTestCase {
         XCTAssertTrue(session.invalidatedFocus, "Same handles must not reuse pre-unavailable input generations")
         session.invalidateReadFailure(.applicationUnavailable)
         XCTAssertTrue(session.invalidatedFocus, "Repeated failure stays invalid until a successful rebaseline")
+
+        let browserSession = AXWorkerSession()
+        browserSession.invalidateReadFailure(.browserExcluded, reason: "policy-boundary")
+        XCTAssertTrue(browserSession.invalidatedFocus, "Browser policy-boundary must force local identity rebaseline")
+
+        let focusSession = AXWorkerSession()
+        focusSession.invalidateReadFailure(nil, reason: "focus-unavailable")
+        XCTAssertTrue(focusSession.invalidatedFocus, "focus-unavailable failure must force local identity rebaseline")
     }
 
     func testValidIdentityRetainsExactBirthFormatAndOriginalSuccessfulPIDReads() throws {
@@ -89,5 +98,30 @@ final class ApplicationAvailabilityTests: XCTestCase {
             processStartTime: "unix-ms:1.000"
         )
         XCTAssertEqual(AppIdentityGate.privateState(for: mismatchedBirth), "user-authorized")
+    }
+
+    func testForegroundBrowserWindowPrivacyShortCircuitsNonBrowserAndSecurityFlagsWithoutAX() {
+        let editor = ApplicationIdentity(applicationId: "com.example.editor", processId: getpid(), processStartTime: "birth")
+        let policy = CapturePolicy(enabled: true, inputActivity: true, allowedApplicationIds: [], applicationScope: "denylist", allowBrowserContent: true)
+        let editorProvider = AXFieldProvider(expected: editor, timeoutMs: 100, policy: policy, privateState: "normal")
+        XCTAssertEqual(editorProvider.checkForegroundBrowserWindowPrivacy(), .verifiedNormal)
+        XCTAssertNil(editorProvider.surfaceFailure, "Read-only privacy check must not pollute surfaceFailure")
+
+        editorProvider.noteSurfaceFailure(.securityExcluded)
+        XCTAssertEqual(editorProvider.checkForegroundBrowserWindowPrivacy(), .privateOrSensitive(isPrivate: false))
+
+        let browser = ApplicationIdentity(applicationId: "com.google.Chrome", processId: getpid(), processStartTime: "birth")
+        let browserProvider = AXFieldProvider(expected: browser, timeoutMs: 100, policy: policy, privateState: "user-authorized")
+        // With no bound AX application element (no live GUI probe), browser privacy fails closed as inconclusive.
+        XCTAssertEqual(browserProvider.checkForegroundBrowserWindowPrivacy(), .inconclusive)
+        XCTAssertNil(browserProvider.surfaceFailure, "Inconclusive browser check must not pollute surfaceFailure")
+
+        // An already-elapsed deadline must return .inconclusive before touching application()/AX,
+        // even when `app` is bound, without misclassifying as private/securityExcluded.
+        browserProvider.app = AXUIElementCreateApplication(getpid())
+        browserProvider.deadlineMonotonicMs = 0
+        XCTAssertEqual(browserProvider.checkForegroundBrowserWindowPrivacy(), .inconclusive)
+        XCTAssertFalse(browserProvider.privateWindowBlocked)
+        XCTAssertNil(browserProvider.surfaceFailure)
     }
 }

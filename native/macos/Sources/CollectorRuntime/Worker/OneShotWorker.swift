@@ -81,10 +81,41 @@ func runWorker(_ options: CLIOptions) -> Int32 {
                 var read = BoundedTextReader().read(ticket: request, provider: provider, clock: clock, staticTextProbe: adapter.spec.staticTextProbe)
                 if secureInputTriggered || IsSecureEventInputEnabled() {
                     result = failure("secure-input-active", .secureField)
-                } else if provider.privateWindowBlocked {
-                    result = failure("policy-boundary", .browserExcluded)
+                } else if provider.privateWindowBlocked || provider.surfaceFailure == .securityExcluded {
+                    result = failure("policy-boundary", provider.privateWindowBlocked ? .browserExcluded : .secureField)
+                } else if provider.field == nil {
+                    if !provider.shouldBlockPrivateWindows {
+                        if provider.app != nil && read.diagnostic?.code != .secureField &&
+                           read.diagnostic?.code != .focusChanged &&
+                           read.reason != "application-excluded" && read.reason != "policy-boundary" {
+                            read.nonPrivateWindowVerified = true
+                        }
+                        result = read
+                    } else if request.policy.inputActivity == true, clock.monotonicMs < request.deadlineMonotonicMs {
+                        switch provider.checkForegroundBrowserWindowPrivacy() {
+                        case .verifiedNormal:
+                            if clock.monotonicMs >= request.deadlineMonotonicMs {
+                                result = failure("stale", .readDeadline)
+                            } else {
+                                read.nonPrivateWindowVerified = true
+                                result = read
+                            }
+                        case .privateOrSensitive(let isPrivate):
+                            result = failure("policy-boundary", isPrivate ? .browserExcluded : .secureField)
+                        case .inconclusive:
+                            result = clock.monotonicMs >= request.deadlineMonotonicMs
+                                ? failure("stale", .readDeadline)
+                                : read
+                        }
+                    } else {
+                        result = read
+                    }
                 } else {
                     if read.application != nil { read.privateState = provider.privateState }
+                    if read.diagnostic?.code != .secureField && read.diagnostic?.code != .focusChanged &&
+                       read.reason != "application-excluded" {
+                        read.nonPrivateWindowVerified = true
+                    }
                     result = read
                 }
             } else { result = failure("policy-boundary", .applicationUnavailable) }
@@ -92,7 +123,7 @@ func runWorker(_ options: CLIOptions) -> Int32 {
             result = failure("policy-boundary", .applicationUnavailable)
         }
     }
-    let carriesMaterial = result.application != nil || result.text != nil || result.surface != nil || result.selection != nil
+    let carriesMaterial = result.application != nil || result.text != nil || result.surface != nil || result.selection != nil || result.nonPrivateWindowVerified == true
     guard getppid() == parent, clock.monotonicMs < request.deadlineMonotonicMs,
           options.fixture || !carriesMaterial || (desktopStatus() == .unlocked && !IsSecureEventInputEnabled() && AXIsProcessTrusted()),
           var encoded = try? JSONEncoder().encode(result), encoded.count < 65_535 else { return 70 }

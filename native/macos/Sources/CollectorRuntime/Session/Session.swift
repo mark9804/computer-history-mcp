@@ -117,12 +117,13 @@ final class AXWorkerSession {
         menuPipeline.poll()
     }
 
-    func invalidateReadFailure(_ code: ReadDiagnostic.Code?) {
+    func invalidateReadFailure(_ code: ReadDiagnostic.Code?, reason: String? = nil) {
         input?.invalidate(); currentInputContext = nil
-        if code == .applicationUnavailable {
-            // Collector discards its Worker identity on this exact negative
-            // reply. Even the same AX handles must establish a new identity so
-            // the recovered input context advances with Collector's generations.
+        if reason == "policy-boundary" || reason == "focus-unavailable" ||
+           code == .applicationUnavailable || code == .browserExcluded {
+            // Collector discards its Worker identity on these negative replies.
+            // Even the same AX handles must establish a new identity so the
+            // recovered input context advances with Collector's generations.
             invalidatedFocus = true; baseline.reset(); nodeMap.reset()
         }
     }
@@ -336,18 +337,49 @@ final class AXWorkerSession {
         provider.deadlineMonotonicMs = optionalDeadline
         mark(.windowAnchor)
         guard provider.resolveUnfocusedWindow(), let window = provider.window, provider.field == nil else {
+            // Restore the hard read deadline immediately so any post-optional-phase
+            // browser privacy check or observer attachment never fails against the
+            // already-elapsed optionalDeadline and misclassifies a slow normal window
+            // as `.browserExcluded`.
+            provider.deadlineMonotonicMs = ticket.deadlineMonotonicMs
             if provider.privateWindowBlocked || provider.surfaceFailure == .securityExcluded {
                 menuPipeline.clearState(emitStopTracking: true)
                 provider.noteSurfaceFailure(.securityExcluded)
                 return failure("policy-boundary", provider.privateWindowBlocked ? .browserExcluded : .secureField)
             }
+            var verifiedNormalBrowser = false
+            if provider.shouldBlockPrivateWindows, ticket.policy.inputActivity == true, !secureInputDetected,
+               clock.monotonicMs < ticket.deadlineMonotonicMs {
+                switch provider.checkForegroundBrowserWindowPrivacy() {
+                case .privateOrSensitive(let isPrivate):
+                    menuPipeline.clearState(emitStopTracking: true)
+                    provider.noteSurfaceFailure(.securityExcluded)
+                    return failure("policy-boundary", isPrivate ? .browserExcluded : .secureField)
+                case .verifiedNormal:
+                    if clock.monotonicMs >= ticket.deadlineMonotonicMs {
+                        return failure("stale", .readDeadline)
+                    }
+                    verifiedNormalBrowser = true
+                case .inconclusive:
+                    if clock.monotonicMs >= ticket.deadlineMonotonicMs {
+                        return failure("stale", .readDeadline)
+                    }
+                }
+            }
             if ticket.policy.menuActions == true, !secureInputDetected, provider.app != nil,
                clock.monotonicMs < ticket.deadlineMonotonicMs {
-                provider.deadlineMonotonicMs = ticket.deadlineMonotonicMs
                 installObserver(for: provider, ticket: ticket)
                 menuPipeline.ensureMenuMonitor(ticket)
             }
-            return failure("focus-unavailable", .focusedFieldUnavailable)
+            var unavailable = failure("focus-unavailable", .focusedFieldUnavailable)
+            let nonBrowserVerified = !provider.shouldBlockPrivateWindows &&
+                provider.app != nil &&
+                provider.surfaceFailure?.isRequiredBoundaryFailure != true
+            if (nonBrowserVerified || verifiedNormalBrowser),
+               !secureInputDetected, provider.surfaceFailure != .securityExcluded {
+                unavailable.nonPrivateWindowVerified = true
+            }
+            return unavailable
         }
         let changed = invalidatedFocus || identity == nil || previousField != nil ||
             previousWindow.map { !CFEqual($0, window) } != false
@@ -369,16 +401,25 @@ final class AXWorkerSession {
                 provider.noteSurfaceFailure(.securityExcluded)
                 return failure("policy-boundary", provider.privateWindowBlocked ? .browserExcluded : .secureField)
             }
+            let failedResult: ReadResult
             if let surfaceFailure = provider.surfaceFailure,
                let code = ReadDiagnostic.Code(rawValue: surfaceFailure.rawValue) {
-                return failure(surfaceFailure.gapReason, code)
+                failedResult = failure(surfaceFailure.gapReason, code)
+            } else {
+                provider.noteSurfaceFailure(.providerUnavailable)
+                failedResult = failure("read-error", .surfaceProviderUnavailable)
             }
-            provider.noteSurfaceFailure(.providerUnavailable)
-            return failure("read-error", .surfaceProviderUnavailable)
+            var annotated = failedResult
+            if !secureInputDetected, provider.surfaceFailure?.isRequiredBoundaryFailure != true {
+                annotated.nonPrivateWindowVerified = true
+            }
+            return annotated
         }
         guard !tree.nodes.isEmpty else {
             provider.noteSurfaceFailure(.providerUnavailable)
-            return failure("read-error", .surfaceProviderUnavailable)
+            var emptyResult = failure("read-error", .surfaceProviderUnavailable)
+            if !secureInputDetected { emptyResult.nonPrivateWindowVerified = true }
+            return emptyResult
         }
         // The shared surface AX counter remains active through these hard-phase
         // checks; no reset/refund and no authorization from cached window metadata.
@@ -415,6 +456,7 @@ final class AXWorkerSession {
         result.captureEndMs = max(started, clock.unixMs)
         previousField = nil; previousWindow = window; invalidatedFocus = false
         result.observerStatus = sessionObserver.state
+        result.nonPrivateWindowVerified = true
         accepted = true
         return result
     }
@@ -433,7 +475,7 @@ final class AXWorkerSession {
         let fastOnly = ticket.focusedFastOnly == true
         var diagnosticApplication: ApplicationIdentity?
         func failure(_ reason: String, _ code: ReadDiagnostic.Code? = nil) -> ReadResult {
-            invalidateReadFailure(code)
+            invalidateReadFailure(code, reason: reason)
             var result = ReadResult(token: ticket.token, reason: reason, diagnostic: code.map { ReadDiagnostic(code: $0) }, captureStartMs: started, captureEndMs: max(started, clock.unixMs))
             if !fastOnly, ticket.policy.captureScope == "region" || ticket.policy.captureScope == "window" {
                 Self.recordSurfaceFailureForReadError(provider: activeProvider, code: code, surfaceAttempted: surfaceAttempted)
@@ -520,10 +562,10 @@ final class AXWorkerSession {
         guard !secureInputDetected else { return failure("secure-input-active", .secureField) }
         if result.diagnostic?.code != .secureField { result.diagnosticApplication = diagnosticApplication }
         result.enablement = enabled
-        if provider.privateWindowBlocked {
+        if provider.privateWindowBlocked || provider.surfaceFailure == .securityExcluded {
             menuPipeline.clearState(emitStopTracking: true)
             provider.noteSurfaceFailure(.securityExcluded)
-            var blocked = failure("policy-boundary", .browserExcluded)
+            var blocked = failure("policy-boundary", provider.privateWindowBlocked ? .browserExcluded : .secureField)
             blocked.surfaceFailure = .securityExcluded
             blocked.diagnosticApplication = nil
             return blocked
@@ -539,6 +581,36 @@ final class AXWorkerSession {
             // successful read to rebaseline, even if AX returns the same handles.
             input?.invalidate(); currentInputContext = nil; invalidatedFocus = true
             baseline.reset(); nodeMap.reset()
+            let canVerifyNonPrivate = !provider.privateWindowBlocked && !secureInputDetected &&
+                provider.app != nil && provider.surfaceFailure != .securityExcluded &&
+                result.diagnostic?.code != .secureField &&
+                result.reason != "application-excluded" && result.reason != "policy-boundary"
+            if canVerifyNonPrivate {
+                if !provider.shouldBlockPrivateWindows,
+                   provider.surfaceFailure?.isRequiredBoundaryFailure != true,
+                   result.diagnostic?.code != .focusChanged {
+                    result.nonPrivateWindowVerified = true
+                } else if provider.shouldBlockPrivateWindows, ticket.policy.inputActivity == true, !fastOnly, clock.monotonicMs < ticket.deadlineMonotonicMs {
+                    switch provider.checkForegroundBrowserWindowPrivacy() {
+                    case .privateOrSensitive(let isPrivate):
+                        menuPipeline.clearState(emitStopTracking: true)
+                        provider.noteSurfaceFailure(.securityExcluded)
+                        var blocked = failure("policy-boundary", isPrivate ? .browserExcluded : .secureField)
+                        blocked.surfaceFailure = .securityExcluded
+                        blocked.diagnosticApplication = nil
+                        return blocked
+                    case .verifiedNormal:
+                        if clock.monotonicMs >= ticket.deadlineMonotonicMs {
+                            return failure("stale", .readDeadline)
+                        }
+                        result.nonPrivateWindowVerified = true
+                    case .inconclusive:
+                        if clock.monotonicMs >= ticket.deadlineMonotonicMs {
+                            return failure("stale", .readDeadline)
+                        }
+                    }
+                }
+            }
             if ticket.policy.menuActions == true, !provider.privateWindowBlocked, !secureInputDetected,
                provider.app != nil, provider.surfaceFailure != .securityExcluded,
                result.diagnostic?.code != .secureField,
@@ -557,7 +629,9 @@ final class AXWorkerSession {
         let focusSecurity = provider.secureStatus()
         guard clock.monotonicMs < ticket.deadlineMonotonicMs else { return failure("stale", .readDeadline) }
         guard focusSecurity != .sensitive, !textFocus || ticket.policy.allows(focusSecurity) else {
-            return failure("stale", focusSecurity == .sensitive ? .secureField : .fieldSecurityUnknown)
+            var failed = failure("stale", focusSecurity == .sensitive ? .secureField : .fieldSecurityUnknown)
+            if focusSecurity != .sensitive { failed.nonPrivateWindowVerified = true }
+            return failed
         }
         // Each optional channel is independent of prefix-text availability. A
         // menu focus is not text, but an explicitly requested window tree can
@@ -565,11 +639,12 @@ final class AXWorkerSession {
         result.application = app
         let changed = invalidatedFocus || identity == nil || previousField.map { !CFEqual($0, field) } != false || previousWindow.map { !CFEqual($0, window) } != false
         if changed {
-            serial += 1; baseline.reset(); nodeMap.reset(); input?.invalidate()
-            identity = WorkerSurfaceIdentity(sessionId: id, windowId: UUID().uuidString, nodeId: nodeID(field), surfaceId: UUID().uuidString, windowGeneration: serial, focusGeneration: serial)
+            // Discard any stale buffered input immediately, but defer committing
+            // the new identity/handles until final validation succeeds so a late
+            // read failure can never desync Worker and Collector generations.
+            input?.invalidate()
+            currentInputContext = nil
         }
-        invalidatedFocus = false; previousField = field; previousWindow = window
-        result.sessionIdentity = identity
         result.privateState = provider.privateState
         installObserver(for: provider, ticket: ticket)
         if ticket.policy.menuActions == true { menuPipeline.ensureMenuMonitor(ticket) }
@@ -595,7 +670,17 @@ final class AXWorkerSession {
                         if let tree = provider.readSurface(scope: scope, maxNodes: ticket.policy.maxTreeNodes ?? 64, maxText: min(remaining, ticket.policy.maxTextCodeUnits)) {
                             pendingSurface = tree
                             remaining -= provider.surfaceReadUnits
-                        } else { result.surfaceFailure = provider.surfaceFailure ?? .providerUnavailable }
+                        } else {
+                            if provider.privateWindowBlocked {
+                                menuPipeline.clearState(emitStopTracking: true)
+                                provider.noteSurfaceFailure(.securityExcluded)
+                                var blocked = failure("policy-boundary", .browserExcluded)
+                                blocked.surfaceFailure = .securityExcluded
+                                blocked.diagnosticApplication = nil
+                                return blocked
+                            }
+                            result.surfaceFailure = provider.surfaceFailure ?? .providerUnavailable
+                        }
                     } else { provider.noteSurfaceFailure(.notStartedBudget); result.surfaceFailure = .notStartedBudget }
                 }
             } else if surfaceRequested { provider.noteSurfaceFailure(.notStartedBudget); result.surfaceFailure = .notStartedBudget }
@@ -636,12 +721,35 @@ final class AXWorkerSession {
         }
         guard clock.monotonicMs < ticket.deadlineMonotonicMs else { return failure("stale", .readDeadline) }
         guard finalSecurity != .sensitive, !textFocus || ticket.policy.allows(finalSecurity) else {
-            return failure("stale", finalSecurity == .sensitive ? .secureField : .fieldSecurityUnknown)
+            var failed = failure("stale", finalSecurity == .sensitive ? .secureField : .fieldSecurityUnknown)
+            if finalSecurity != .sensitive { failed.nonPrivateWindowVerified = true }
+            return failed
         }
         if let finalFailure = verifyFinalDesktopAuthority(ticket: ticket) {
             return failure(finalFailure.reason, finalFailure.code)
         }
+        // Transactionally commit a new focus identity only after final authority
+        // checks pass; roll back cleanly if any post-gate step aborts before return.
+        var accepted = false
+        defer {
+            if !accepted && changed {
+                identity = nil
+                previousField = nil
+                previousWindow = nil
+                invalidatedFocus = true
+                baseline.reset()
+                nodeMap.reset()
+                currentInputContext = nil
+                input?.invalidate()
+            }
+        }
+        if changed {
+            serial += 1; baseline.reset(); nodeMap.reset()
+            identity = WorkerSurfaceIdentity(sessionId: id, windowId: UUID().uuidString, nodeId: nodeID(field), surfaceId: UUID().uuidString, windowGeneration: serial, focusGeneration: serial)
+            previousField = field; previousWindow = window
+        }
         let frozen = identity!
+        result.sessionIdentity = frozen
         currentInputContext = InputTextContext(target: InputTextTarget(application: app, deviceId: ticket.deviceId, osSessionId: ticket.osSessionId, desktopId: ticket.desktopId, windowId: frozen.windowId, windowGeneration: frozen.windowGeneration), surfaceId: frozen.surfaceId, captureEpoch: ticket.captureEpoch,
             foregroundGeneration: (ticket.foregroundGeneration ?? 0) + (changed ? 1 : 0), focusGeneration: (ticket.focusGeneration ?? 0) + (changed ? 1 : 0), policyRevision: ticket.policyRevision,
             privateState: provider.privateState == "user-authorized" ? .userAuthorized : .normal, fieldSecurity: ticket.policy.fieldSecurityMode)
@@ -680,9 +788,12 @@ final class AXWorkerSession {
             // Stable-ID allocation is local and bounded, but it may still cross
             // the ticket cutoff. Never advance a baseline for a late candidate.
             guard clock.monotonicMs < ticket.deadlineMonotonicMs else { return failure("stale", .readDeadline) }
-            result.surface = commitSurface(pendingSurface, prepared: prepared, surfaceId: identity!.surfaceId,
+            result.surface = commitSurface(pendingSurface, prepared: prepared, surfaceId: frozen.surfaceId,
                 scope: ticket.policy.captureScope!)
         }
+        previousField = field; previousWindow = window; invalidatedFocus = false
+        result.nonPrivateWindowVerified = true
+        accepted = true
         result.inputGaps = inputGaps; inputGaps.removeAll()
         result.captureEndMs = max(started, clock.unixMs)
         return result

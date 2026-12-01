@@ -42,7 +42,7 @@ try{
         observed=true;finish(true);
       }
       if(mode==='diff'&&p.kind==='surface.snapshot'&&p.mode==='full'&&p.coverage.status==='complete'){onFirstSurface(true);}
-      if(mode==='diff'&&p.kind==='surface.snapshot'&&p.mode==='diff'&&p.coverage.status==='complete'&&p.nodes.some(node=>node.text?.includes('合成测试'))){observed=true;finish(true);}
+      if(mode==='diff'&&p.kind==='surface.snapshot'&&p.mode==='diff'&&Number.isInteger(p.baseRevision)&&p.baseRevision>=1&&p.revision>p.baseRevision&&p.coverage.status==='complete'&&p.nodes.some(node=>node.text?.includes('FIXTURE-ASYNC-'))){observed=true;finish(true);}
       if(mode==='surface'&&p.kind==='surface.snapshot'&&p.nodes.some(node=>node.text?.includes('合成测试'))){observed=true;finish(true);}
       if(mode==='selection'&&p.kind==='selection.snapshot'&&p.text==='你好'){observed=true;finish(true);}
       if((mode==='input'||mode==='combined')&&p.kind==='input.text'&&p.source==='cg.unicode'&&p.eventKind==='text'){

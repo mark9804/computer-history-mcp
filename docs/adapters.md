@@ -22,7 +22,7 @@ Every adapter runs inside `SafeAXContext`. Privacy checks, metadata sanitization
 
 ## Built-In Adapters
 
-Ten built-in adapters ship under `native/macos/Sources/CollectorCore/Adapters/` (macOS Swift: `ReadBudget.swift`, `AppAdapterSpec.swift`, `SafeAXContext.swift`, `SurfaceCaptureRunner.swift`, data-table `DeclarativeAdapters.swift`, `AXSubtreeHelper.swift`, `WeChatAdapter.swift`, `FigmaAdapter.swift`, registered in `BuiltInAdapters.swift`) and `native/windows/collector/src/adapters/` (Windows Rust: `declarative.rs`, `wechat.rs`, `figma.rs`, kernel in `kernel.rs`, registered in `mod.rs`), generated from the single policy/adapter catalog `src/shared/policy/policy-catalog.json` (`BUILT_IN_ADAPTERS` in `src/shared/app-policy.ts` and `GeneratedPolicyCatalog` in Swift) across both macOS bundle IDs and Windows application IDs (`.exe` basenames and UWP/MSIX Package Names):
+Ten built-in adapters ship under `native/macos/Sources/CollectorCore/Adapters/` (macOS Swift: `ReadBudget.swift`, `AppAdapterSpec.swift`, `SafeAXContext.swift`, `SurfaceCaptureRunner.swift`, data-table `DeclarativeAdapters.swift`, `AXSubtreeHelper.swift`, `WeChatAdapter.swift`, `FigmaAdapter.swift`, registered in `BuiltInAdapters.swift`) and `native/windows/collector/src/adapters/` (Windows Rust: `declarative.rs`, `wechat.rs`, `figma.rs`, kernel in `kernel.rs`, registered in `mod.rs`), with TypeScript (`BUILT_IN_ADAPTERS` in `src/shared/app-policy.ts`) and macOS Swift (`GeneratedPolicyCatalog`) generated from `src/shared/policy/policy-catalog.json` and mirrored in Windows Rust across both macOS bundle IDs and Windows application IDs (`.exe` basenames and UWP/MSIX Package Names):
 
 | ID | Display Name | Mode | Target App Families (macOS & Windows) / Key Settings |
 |---|---|---|---|

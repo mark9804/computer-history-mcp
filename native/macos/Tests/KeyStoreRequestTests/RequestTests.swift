@@ -60,4 +60,26 @@ final class RequestTests: XCTestCase {
         try input.close()
         XCTAssertThrowsError(try KeyStoreRequest.read(arguments: ["helper", "--command", "get"], from: input))
     }
+
+    func testIdentifierValidationRejectsTrailingNewlineEmptyOverlongAndNonASCII() throws {
+        let invalidPayloads = [
+            "{\"version\":1,\"command\":\"get\",\"service\":\"synthetic.service\\n\",\"account\":\"synthetic.account\"}\n",
+            "{\"version\":1,\"command\":\"get\",\"service\":\"\\nsynthetic.service\",\"account\":\"synthetic.account\"}\n",
+            "{\"version\":1,\"command\":\"get\",\"service\":\"synthetic.service\",\"account\":\"synthetic.account\\n\"}\n",
+            "{\"version\":1,\"command\":\"get\",\"service\":\"\",\"account\":\"synthetic.account\"}\n",
+            "{\"version\":1,\"command\":\"get\",\"service\":\"\(String(repeating: "a", count: 129))\",\"account\":\"synthetic.account\"}\n",
+            "{\"version\":1,\"command\":\"get\",\"service\":\"sérvice\",\"account\":\"synthetic.account\"}\n",
+        ]
+        for payload in invalidPayloads {
+            let input = try pipe(Data(payload.utf8))
+            defer { try? input.close() }
+            XCTAssertThrowsError(try KeyStoreRequest.read(arguments: ["helper", "--command", "get"], from: input), "Must reject \(payload)")
+        }
+        let maxValid = "{\"version\":1,\"command\":\"get\",\"service\":\"\(String(repeating: "a", count: 128))\",\"account\":\"a._-09\"}\n"
+        let input = try pipe(Data(maxValid.utf8))
+        defer { try? input.close() }
+        let parsed = try KeyStoreRequest.read(arguments: ["helper", "--command", "get"], from: input)
+        XCTAssertEqual(parsed.service.count, 128)
+        XCTAssertEqual(parsed.account, "a._-09")
+    }
 }

@@ -168,13 +168,19 @@ function parseGuideDocument(rawText: string, filename: string, source: LayoutGui
   const rawBundleIds = parsed.lists.bundleIds ?? [];
   const seen = new Set<string>();
   const bundleIds: string[] = [];
+  let hadNonEmptyBundleId = false;
   for (const rawId of rawBundleIds) {
     const trimmed = rawId.trim();
     if (trimmed.length === 0) continue;
+    hadNonEmptyBundleId = true;
     const key = trimmed.toLowerCase();
+    if (mandatoryApplicationDenied(key) || isSystemUiApplicationId(key)) continue;
     if (seen.has(key)) continue;
     seen.add(key);
     bundleIds.push(trimmed);
+  }
+  if (source === 'user' && hadNonEmptyBundleId && bundleIds.length === 0) {
+    return null;
   }
 
   return Object.freeze({
@@ -312,14 +318,13 @@ export async function loadLayoutGuides(options: LayoutGuideStoreOptions = {}): P
     findByApplicationId: (applicationId: string) => {
       const normalized = applicationId.trim().toLowerCase();
       if (normalized.length === 0) return null;
+      if (mandatoryApplicationDenied(normalized) || isSystemUiApplicationId(normalized)) {
+        return null;
+      }
       const exact = byBundleId.get(normalized);
       if (exact) return exact;
       // Match macOS/Windows adapter routing for non-excluded browser families.
-      if (
-        !mandatoryApplicationDenied(normalized) &&
-        !isSystemUiApplicationId(normalized) &&
-        isBrowserApplicationId(normalized)
-      ) {
+      if (isBrowserApplicationId(normalized)) {
         return byId.get('browser-family') ?? null;
       }
       return null;

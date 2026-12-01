@@ -544,8 +544,12 @@ export function buildBoundedToolResult(
         ...payload,
         records: sliced,
         truncated: true,
+        truncationReason: 'mcp-output-ceiling-64kib',
         hasMore: true,
       };
+      // Any cursor minted by SegmentStore points past the full un-trimmed page;
+      // forwarding it after slicing would silently skip records[mid .. N-1].
+      delete trimmedPayload.nextCursor;
       if (payload.textDeltas && typeof payload.textDeltas === 'object' && !Array.isArray(payload.textDeltas)) {
         const keptIds = new Set(
           sliced
@@ -566,6 +570,15 @@ export function buildBoundedToolResult(
           trimmedPayload.textDeltas = filteredDeltas;
         } else {
           delete trimmedPayload.textDeltas;
+        }
+      }
+      if (typeof payload.bytes === 'number') {
+        let computed = 0;
+        for (let pass = 0; pass < 4; pass += 1) {
+          trimmedPayload.bytes = computed;
+          const next = Buffer.byteLength(JSON.stringify(trimmedPayload), 'utf8');
+          if (next === computed) break;
+          computed = next;
         }
       }
       const candidate = wrap(trimmedPayload);
@@ -589,12 +602,50 @@ export function buildBoundedToolResult(
     while (low <= high) {
       const mid = (low + high) >> 1;
       const sliced = payload.nodes.slice(0, mid);
-      const candidate = wrap({
+      const trimmedLayout: Record<string, unknown> = {
         ...payload,
         nodes: sliced,
         truncated: true,
+        truncationReason: 'mcp-output-ceiling-64kib',
         hasMore: true,
-      });
+      };
+      // Drop any layout cursor pointing past dropped trailing nodes and reconcile counts/coverage.
+      delete trimmedLayout.nextCursor;
+      if (payload.projection && typeof payload.projection === 'object' && !Array.isArray(payload.projection)) {
+        let returnedTextUnits = 0;
+        for (const node of sliced) {
+          if (node && typeof node === 'object' && typeof (node as { text?: unknown }).text === 'string') {
+            returnedTextUnits += (node as { text: string }).text.length;
+          }
+        }
+        trimmedLayout.projection = {
+          ...(payload.projection as Record<string, unknown>),
+          returnedNodes: sliced.length,
+          returnedTextUnits,
+        };
+      }
+      const existingReasons = Array.isArray(payload.missingReasons)
+        ? payload.missingReasons.filter((r): r is string => typeof r === 'string')
+        : [];
+      const updatedReasons = existingReasons.includes('page-truncated')
+        ? existingReasons
+        : [...existingReasons, 'page-truncated'];
+      if (Array.isArray(payload.missingReasons)) {
+        trimmedLayout.missingReasons = updatedReasons;
+      }
+      if (payload.coverage && typeof payload.coverage === 'object' && !Array.isArray(payload.coverage)) {
+        const cov = payload.coverage as Record<string, unknown>;
+        const covReasons = Array.isArray(cov.missingReasons)
+          ? cov.missingReasons.filter((r): r is string => typeof r === 'string')
+          : [];
+        trimmedLayout.coverage = {
+          ...cov,
+          status: 'partial',
+          truncated: true,
+          missingReasons: covReasons.includes('page-truncated') ? covReasons : [...covReasons, 'page-truncated'],
+        };
+      }
+      const candidate = wrap(trimmedLayout);
       if (envelopeByteLength(candidate, requestId) <= MAX_MCP_TOOL_OUTPUT_BYTES) {
         best = candidate;
         low = mid + 1;

@@ -29,10 +29,21 @@ public struct KeyStoreRequest: Decodable, Equatable {
         }
         let request = try JSONDecoder().decode(KeyStoreRequest.self, from: bytes)
         guard request.version == 1, request.command == arguments[2],
-              request.service.range(of: "^[A-Za-z0-9._-]{1,128}$", options: .regularExpression) != nil,
-              request.account.range(of: "^[A-Za-z0-9._-]{1,128}$", options: .regularExpression) != nil else {
+              Self.isValidIdentifier(request.service),
+              Self.isValidIdentifier(request.account) else {
             throw KeyStoreRequestError.invalidInput
         }
         return request
+    }
+
+    private static func isValidIdentifier(_ value: String) -> Bool {
+        let utf8 = value.utf8
+        guard !utf8.isEmpty, utf8.count <= 128 else { return false }
+        return utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) || // 0-9
+            (b >= 0x41 && b <= 0x5A) || // A-Z
+            (b >= 0x61 && b <= 0x7A) || // a-z
+            b == 0x2E || b == 0x5F || b == 0x2D // . _ -
+        }
     }
 }

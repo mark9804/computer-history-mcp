@@ -227,6 +227,53 @@ test('loadLayoutGuides parses built-in guides, supports user overrides, and reje
     );
 
     // 2. Malformed frontmatter, invalid id, oversized file, and symlink must all be safely ignored.
+    await writeFile(
+      join(userDir, 'excluded-override.md'),
+      [
+        '---',
+        'id: excluded-override',
+        'name: Excluded Override',
+        'bundleIds:',
+        '  - com.apple.Safari',
+        '  - com.1password.1password',
+        '  - com.apple.controlcenter',
+        'platform: all',
+        'summary: Must never resolve for mandatory excluded or system UI apps.',
+        '---',
+        '',
+        'Blocked body.',
+      ].join('\n'),
+    );
+    await writeFile(
+      join(userDir, 'mixed-guide.md'),
+      [
+        '---',
+        'id: mixed-guide',
+        'name: Mixed Guide',
+        'bundleIds:',
+        '  - com.apple.Safari',
+        '  - com.example.mixed',
+        'platform: all',
+        'summary: Strips excluded IDs while keeping allowed IDs.',
+        '---',
+        '',
+        'Mixed body.',
+      ].join('\n'),
+    );
+    await writeFile(
+      join(userDir, '_generic.md'),
+      [
+        '---',
+        'id: _generic',
+        'name: User Generic Override',
+        'bundleIds: []',
+        'platform: all',
+        'summary: Custom generic fallback with empty bundleIds.',
+        '---',
+        '',
+        'Custom generic body.',
+      ].join('\n'),
+    );
     await writeFile(join(userDir, 'broken.md'), '# Missing frontmatter\nJust body.');
     await writeFile(
       join(userDir, 'bad-id.md'),
@@ -259,6 +306,20 @@ test('loadLayoutGuides parses built-in guides, supports user overrides, and reje
     }
     assert.equal(merged.findById('broken'), null);
     assert.equal(merged.findById('oversized'), null);
+    assert.equal(merged.findById('excluded-override'), null);
+    assert.equal(merged.findByUri(`${LAYOUT_GUIDE_URI_PREFIX}excluded-override`), null);
+    assert.equal(merged.findById('mixed-guide')?.source, 'user');
+    assert.deepEqual(merged.findById('mixed-guide')?.bundleIds, ['com.example.mixed']);
+    assert.equal(merged.findByApplicationId('com.example.mixed')?.id, 'mixed-guide');
+    assert.equal(merged.generic()?.source, 'user');
+    assert.equal(merged.generic()?.name, 'User Generic Override');
+    assert.equal(merged.findByApplicationId('com.apple.Safari'), null);
+    assert.equal(merged.findByApplicationId('com.apple.Safari.WebContent'), null);
+    assert.equal(merged.findByApplicationId('com.1password.1password'), null);
+    assert.equal(merged.findByApplicationId('com.1password.1password.helper'), null);
+    assert.equal(merged.findByApplicationId('com.apple.controlcenter'), null);
+    assert.equal(merged.findByApplicationId('1password.exe'), null);
+    assert.equal(merged.findByApplicationId('lockapp.exe'), null);
 
     // 3. Symlinked userDir itself must be ignored.
     const symlinkUserDir = join(dir, 'symlink-guides');

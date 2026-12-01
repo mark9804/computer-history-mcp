@@ -57,7 +57,7 @@ final class AXFieldProvider: TextFieldProvider {
     var debugReadId: Int64 = 0
     var recoverableFocusDeadline: Int64?
     private let timeout: Float
-    private(set) var app: AXUIElement?
+    var app: AXUIElement?
     private(set) var anchor: AnchorState = .unresolved
     private let preverifiedNormalBrowserWindow: AXUIElement?
     private var verifiedNormalBrowserWindows: [AXUIElement] = []
@@ -653,6 +653,72 @@ final class AXFieldProvider: TextFieldProvider {
         anchor = .focused(field: focused, window: focusedWindow, topLevelOwnership: route == .topLevel || route == .parentChain)
         resolved = true
         return true
+    }
+
+    enum BrowserWindowPrivacyStatus: Equatable {
+        case verifiedNormal
+        case privateOrSensitive(isPrivate: Bool)
+        case inconclusive
+    }
+
+    /// Read-only foreground browser window privacy verification used when no
+    /// focused field was resolved in `focused`/`region` scope (or when an
+    /// unfocused-window read failed before surface capture). Never mutates
+    /// `surfaceFailures` on non-privacy boundary errors so `isTypedNegativeFocus`
+    /// and surface gap diagnostics stay unpolluted.
+    func checkForegroundBrowserWindowPrivacy() -> BrowserWindowPrivacyStatus {
+        if privateWindowBlocked { return .privateOrSensitive(isPrivate: true) }
+        if surfaceFailure == .securityExcluded { return .privateOrSensitive(isPrivate: false) }
+        guard shouldBlockPrivateWindows else { return .verifiedNormal }
+        guard boundaryBeforeDeadline() else { return .inconclusive }
+        guard let appElement = app, application() != nil else { return .inconclusive }
+
+        func inspectCandidate(_ window: AXUIElement) -> BrowserWindowPrivacyStatus {
+            guard let pid = readBoundaryPID(window), pid == expected.processId else { return .inconclusive }
+            let facts = metadata(window)
+            guard facts.status == .success else { return .inconclusive }
+            if facts.hasSensitiveEvidence { return .privateOrSensitive(isPrivate: false) }
+            guard facts.role == "AXWindow",
+                  TextSecurityGate.mayTraverse(subrole: facts.subroleRead, protectedContent: facts.protectedRead) else {
+                return .inconclusive
+            }
+            guard boundaryBeforeDeadline() else { return .inconclusive }
+            if rejectIfPrivateWindow(window, facts: facts) { return .privateOrSensitive(isPrivate: true) }
+            return .verifiedNormal
+        }
+
+        switch windowReference(appElement, kAXFocusedWindowAttribute as CFString) {
+        case .rejected:
+            guard boundaryBeforeDeadline() else { return .inconclusive }
+            markPrivateWindowBlocked()
+            return .privateOrSensitive(isPrivate: true)
+        case .value(let focusedWindow):
+            let focusedStatus = inspectCandidate(focusedWindow)
+            if case .privateOrSensitive = focusedStatus { return focusedStatus }
+            switch windowReference(appElement, kAXMainWindowAttribute as CFString) {
+            case .rejected:
+                guard boundaryBeforeDeadline() else { return .inconclusive }
+                markPrivateWindowBlocked()
+                return .privateOrSensitive(isPrivate: true)
+            case .value(let mainWindow) where !CFEqual(mainWindow, focusedWindow):
+                let mainStatus = inspectCandidate(mainWindow)
+                if case .privateOrSensitive = mainStatus { return mainStatus }
+                return focusedStatus == .verifiedNormal && mainStatus == .verifiedNormal ? .verifiedNormal : .inconclusive
+            case .value, .absent:
+                return focusedStatus
+            }
+        case .absent:
+            switch windowReference(appElement, kAXMainWindowAttribute as CFString) {
+            case .rejected:
+                guard boundaryBeforeDeadline() else { return .inconclusive }
+                markPrivateWindowBlocked()
+                return .privateOrSensitive(isPrivate: true)
+            case .value(let mainWindow):
+                return inspectCandidate(mainWindow)
+            case .absent:
+                return .inconclusive
+            }
+        }
     }
 
     private func readAbsentBoundaryFocus(_ application: AXUIElement) -> FocusElementRead<AXUIElement> {

@@ -1987,4 +1987,54 @@ final class AppAdapterTests: XCTestCase {
         XCTAssertTrue(denylistTree.nodes.contains { $0.text == "Unmarked Text" })
         XCTAssertFalse(denylistTree.nodes.contains { $0.text == "Secret" })
     }
+
+    func testRegionScopeFocusedSensitiveNodeAbortsWithSecurityExcludedEvenWhenFocusHandleIsNil() {
+        let app = ApplicationIdentity(applicationId: "org.example.region", processId: 88, processStartTime: "birth")
+        let strictPolicy = CapturePolicy(allowedApplicationIds: ["org.example.region"], captureScope: "region", fieldSecurity: "strict")
+
+        let variants: [(name: String, node: MockNode, strictFallback: ((Int, String, TextSecurityGate.SubroleRead) -> SecureStatus?)?)] = [
+            (
+                "AXSecureTextField",
+                MockNode(role: "AXSecureTextField", parent: 0, text: "secret", isFocused: true),
+                nil
+            ),
+            (
+                "protectedContent",
+                MockNode(role: "AXTextField", subrole: .value("AXStandardTextField"), protectedContent: .value(true), parent: 0, text: "secret", isFocused: true),
+                nil
+            ),
+            (
+                "sensitiveSubrole",
+                MockNode(role: "AXTextField", subrole: .value("AXPasswordField"), parent: 0, text: "secret", isFocused: true),
+                nil
+            ),
+            (
+                "strictFallbackSensitive",
+                MockNode(role: "AXTextField", subrole: .attributeUnsupported, parent: 0, text: "secret", isFocused: true),
+                { index, _, _ in index == 1 ? .sensitive : .unknown }
+            ),
+        ]
+
+        for variant in variants {
+            let graph: [Int: MockNode] = [
+                0: MockNode(role: "AXGroup", children: [1]),
+                1: variant.node,
+            ]
+            let backend = MockAXBackend(graph)
+            backend.onStrictSecurity = variant.strictFallback
+            let outcome = SurfaceCaptureRunner.run(
+                adapter: DeclarativeAdapter.generic,
+                application: app,
+                policy: strictPolicy,
+                scope: "region",
+                maxOutputNodes: 16,
+                focus: nil,
+                budget: ReadBudget(deadlineMs: 5_000),
+                clock: clock,
+                backend: backend
+            )
+            XCTAssertEqual(outcome, .failure(.securityExcluded), "region scope must abort on focused \(variant.name)")
+            XCTAssertTrue(backend.textReads.isEmpty, "No text read permitted for focused \(variant.name)")
+        }
+    }
 }

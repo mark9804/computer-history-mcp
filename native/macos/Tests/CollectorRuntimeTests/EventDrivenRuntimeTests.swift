@@ -628,4 +628,52 @@ final class EventDrivenRuntimeTests: XCTestCase {
         XCTAssertEqual(daemon.engine.policyRevision, 2)
         XCTAssertEqual(daemon.output.maxPending, 32, "Rejected configure revision must not overwrite output.maxPending")
     }
+
+    func testMenuActionPipelineClearStatePreservesMonitorFaultLatchUntilRetirement() {
+        var retiring = false
+        let pipeline = MenuActionPipeline(context: .init(
+            currentTicket: { nil },
+            boundApplication: { nil },
+            observer: { nil },
+            observerRefcon: { nil },
+            isRetiring: { retiring },
+            isSecureInputDetected: { false },
+            desktopReadable: { true },
+            suppressSecureInput: {}
+        ))
+        let monitor = MenuActionMonitor(
+            isMenuOpen: { false },
+            onCommit: {},
+            onCancel: {},
+            onSecureInput: {}
+        )
+        monitor.disabledByTapFault = true
+        pipeline.menuMonitor = monitor
+
+        // Non-retiring clearState (e.g. private browser window) must keep the faulted monitor
+        // instance so ensureMenuMonitor cannot recreate a fresh unlatched tap.
+        pipeline.clearState(emitStopTracking: true)
+        XCTAssertTrue(pipeline.menuMonitor === monitor)
+        XCTAssertTrue(monitor.disabledByTapFault)
+        let menuTicket = ReadTicket(
+            token: UUID().uuidString,
+            policyRevision: 1,
+            captureEpoch: 1,
+            policy: CapturePolicy(menuActions: true),
+            hint: nil,
+            deadlineMonotonicMs: 10_000,
+            deviceId: "d",
+            osSessionId: "s",
+            desktopId: "dk"
+        )
+        pipeline.ensureMenuMonitor(menuTicket)
+        XCTAssertTrue(pipeline.menuMonitor === monitor, "ensureMenuMonitor must not replace a fault-latched monitor")
+        XCTAssertFalse(monitor.isActive)
+        XCTAssertFalse(monitor.begin())
+
+        // Retiring clearState releases the monitor cleanly.
+        retiring = true
+        pipeline.clearState()
+        XCTAssertNil(pipeline.menuMonitor)
+    }
 }

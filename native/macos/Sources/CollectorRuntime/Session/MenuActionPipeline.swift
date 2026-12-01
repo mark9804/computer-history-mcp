@@ -27,7 +27,7 @@ final class MenuActionPipeline {
     private(set) var appleMenuBarItem: AXUIElement?
     private var menuTracking = MenuTrackingStateMachine<AXUIElement, ResolvedMenuPath>(same: { CFEqual($0, $1) })
     private var menuObservers: [AXUIElement] = []
-    private var menuMonitor: MenuActionMonitor?
+    var menuMonitor: MenuActionMonitor?
     private var pendingMenuActions: [MenuActionRecord] = []
     private var pendingMenuTracking: Bool?
     private var lastReportedMenuTracking = false
@@ -83,8 +83,13 @@ final class MenuActionPipeline {
         if forSecureInput {
             menuMonitor?.suppressSecureInput()
         } else {
+            if !context.isRetiring() {
+                menuMonitor?.poll()
+            }
             menuMonitor?.end()
-            menuMonitor = nil
+            if context.isRetiring() {
+                menuMonitor = nil
+            }
         }
     }
 
