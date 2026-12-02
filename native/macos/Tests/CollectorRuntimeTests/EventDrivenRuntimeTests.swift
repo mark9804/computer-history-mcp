@@ -2,6 +2,7 @@ import XCTest
 import Foundation
 import Darwin
 import ApplicationServices
+import Synchronization
 import HistoryContract
 @testable import CollectorCore
 @testable import CollectorRuntime
@@ -675,5 +676,511 @@ final class EventDrivenRuntimeTests: XCTestCase {
         retiring = true
         pipeline.clearState()
         XCTAssertNil(pipeline.menuMonitor)
+    }
+
+    func testTapDisabledGraceWindowDefersUntilRunLoopTurnAndHardCeiling() {
+        var grace = TapDisabledGraceWindow(graceMs: 50, hardCeilingMs: 500)
+        XCTAssertFalse(grace.isPending)
+        XCTAssertNil(grace.nextWakeDeadlineMs)
+
+        // First disabled poll opens a 50ms soft window and 500ms hard ceiling.
+        XCTAssertEqual(grace.observeDisabled(nowMs: 1_000), .started(nextWakeMs: 1_050))
+        XCTAssertTrue(grace.isPending)
+        XCTAssertEqual(grace.nextWakeDeadlineMs, 1_050)
+
+        // Single early wake (e.g. competing stdin/main-queue event at 1_001ms) followed by
+        // a 60ms burst must NOT prematurely fault; soft deadline advances without 1ms spin.
+        grace.noteBeforeWaiting()
+        grace.noteAfterWaiting(nowMs: 1_001)
+        XCTAssertEqual(grace.observeDisabled(nowMs: 1_060), .waiting(nextWakeMs: 1_110))
+        XCTAssertEqual(grace.nextWakeDeadlineMs, 1_110)
+
+        // A second beforeWaiting pass lets Source1 drain; once soft deadline arrives, expire.
+        grace.noteBeforeWaiting()
+        XCTAssertEqual(grace.observeDisabled(nowMs: 1_109), .waiting(nextWakeMs: 1_110))
+        XCTAssertEqual(grace.observeDisabled(nowMs: 1_110), .expired)
+        XCTAssertFalse(grace.isPending)
+        XCTAssertNil(grace.nextWakeDeadlineMs)
+
+        // Normal idle sleep: one beforeWaiting followed by afterWaiting at >= soft expires cleanly.
+        XCTAssertEqual(grace.observeDisabled(nowMs: 1_500), .started(nextWakeMs: 1_550))
+        grace.noteBeforeWaiting()
+        grace.noteAfterWaiting(nowMs: 1_550)
+        XCTAssertEqual(grace.observeDisabled(nowMs: 1_550), .expired)
+
+        // Without any RunLoop waiting cycle, the hard 500ms ceiling always fails closed.
+        XCTAssertEqual(grace.observeDisabled(nowMs: 2_000), .started(nextWakeMs: 2_050))
+        XCTAssertEqual(grace.observeDisabled(nowMs: 2_499), .waiting(nextWakeMs: 2_500))
+        XCTAssertEqual(grace.observeDisabled(nowMs: 2_500), .expired)
+
+        // Reset immediately cancels any pending grace window.
+        XCTAssertEqual(grace.observeDisabled(nowMs: 3_000), .started(nextWakeMs: 3_050))
+        grace.reset()
+        XCTAssertFalse(grace.isPending)
+        XCTAssertNil(grace.nextWakeDeadlineMs)
+    }
+
+    func testRunLoopTurnObserverTracksRealWaitingCycleInvalidatesAndDeallocatesCleanly() {
+        let clock = SystemCollectorClock()
+        var grace = TapDisabledGraceWindow(graceMs: 30, hardCeilingMs: 500)
+        var beforeCount = 0
+        var afterCount = 0
+        weak var weakObserver: RunLoopTurnObserver?
+
+        autoreleasepool {
+            let startMs = clock.monotonicMs
+            XCTAssertEqual(grace.observeDisabled(nowMs: startMs), .started(nextWakeMs: startMs + 30))
+
+            let observer = RunLoopTurnObserver(
+                runLoop: CFRunLoopGetCurrent(),
+                onBeforeWaiting: {
+                    beforeCount += 1
+                    grace.noteBeforeWaiting()
+                },
+                onAfterWaiting: {
+                    afterCount += 1
+                    grace.noteAfterWaiting(nowMs: clock.monotonicMs)
+                }
+            )
+            XCTAssertNotNil(observer)
+            weakObserver = observer
+
+            // Sleep through the 30ms soft window on the real current CFRunLoop.
+            _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+            XCTAssertGreaterThanOrEqual(beforeCount, 1)
+            XCTAssertGreaterThanOrEqual(afterCount, 1)
+            XCTAssertEqual(grace.observeDisabled(nowMs: clock.monotonicMs), .expired)
+
+            // Invalidating stops further callbacks immediately.
+            let beforeAfterInvalidate = beforeCount
+            let afterAfterInvalidate = afterCount
+            observer?.invalidate()
+            _ = CFRunLoopRunInMode(.defaultMode, 0.02, false)
+            XCTAssertEqual(beforeCount, beforeAfterInvalidate)
+            XCTAssertEqual(afterCount, afterAfterInvalidate)
+        }
+
+        XCTAssertNil(weakObserver, "RunLoopTurnObserver must not retain itself through CFRunLoop callbacks")
+    }
+
+    func testNativeEnvironmentAsyncDesktopPatrolDoesNotBlockMainThreadAndChecksSecureAfter() {
+        final class FakeClock: CollectorClock {
+            var monotonicMs: Int64 = 1_000
+            var unixMs: Int64 = 10_000
+        }
+        let unlocked = DesktopValidationSnapshot(
+            assessment: DesktopAssessment(sessionAvailable: true, onConsole: true, loginDone: true, screenLocked: false),
+            accessibilityTrusted: true
+        )
+        let probeStarted = DispatchSemaphore(value: 0)
+        let probeRelease = DispatchSemaphore(value: 0)
+        let probeCalls = Mutex(0)
+        let clock = FakeClock()
+        var secureInputNow = false
+
+        let worker = WorkerManager(executable: "/usr/bin/true", fixture: false, scenario: "allowed", eventQueue: nil, clock: clock)
+        let env = NativeEnvironment(
+            fixture: false,
+            scenario: "allowed",
+            worker: worker,
+            clock: clock,
+            desktopProbeRunner: { _ in
+                let call = probeCalls.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if call >= 2 {
+                    probeStarted.signal()
+                    _ = probeRelease.wait(timeout: .now() + .seconds(2))
+                }
+                return unlocked
+            },
+            secureInputProvider: { secureInputNow }
+        )
+        defer { env.endMonitoring() }
+
+        var events: [(DesktopStatus, Bool, Bool)] = []
+        var wakeups = 0
+        env.desktopEvent = { [weak env] status, accessible in
+            events.append((status, accessible, env?.secureInputBlocked ?? false))
+        }
+        env.onWakeup = { wakeups += 1 }
+
+        // beginMonitoring performs synchronous call #1 and arms nextCheck at +250ms.
+        let initial = env.beginMonitoring()
+        XCTAssertEqual(initial.desktop, .unlocked)
+        XCTAssertTrue(initial.accessibility)
+        XCTAssertEqual(env.nextWakeDeadlineMs, 1_250)
+
+        // Advance to patrol deadline: poll() must return immediately while probe #2 blocks off-main.
+        clock.monotonicMs = 1_250
+        let pollStart = DispatchTime.now().uptimeNanoseconds
+        env.poll()
+        let pollElapsedMs = (DispatchTime.now().uptimeNanoseconds - pollStart) / 1_000_000
+        XCTAssertLessThan(pollElapsedMs, 100, "Async desktop patrol must not block main thread")
+        XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+
+        // While probe #2 is in flight, nextWakeDeadlineMs omits nextCheck (no 1ms spin)
+        // and a second poll() must not queue a duplicate probe.
+        XCTAssertNil(env.nextWakeDeadlineMs)
+        env.poll()
+        XCTAssertEqual(probeCalls.withLock { $0 }, 2)
+
+        // Turn Secure Input ON before probe #2 completes; secureAfter on main must catch it.
+        secureInputNow = true
+        clock.monotonicMs = 1_400
+        probeRelease.signal()
+
+        let waitDeadline = Date().addingTimeInterval(2.0)
+        while events.isEmpty && Date() < waitDeadline {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+        }
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events[0].0, .unlocked)
+        XCTAssertTrue(events[0].1)
+        XCTAssertTrue(events[0].2, "Secure Input activated mid-probe must be caught on completion")
+        XCTAssertEqual(wakeups, 1)
+        XCTAssertEqual(env.nextWakeDeadlineMs, 1_650)
+
+        // When Secure Input is already active before patrol dispatch, do NOT emit a
+        // premature secureInputEvent before desktop/AX priority resolves; let the
+        // completed probe carry secureInputBlocked through desktopEvent cleanly.
+        var prematureSecureSignals = 0
+        env.secureInputEvent = { prematureSecureSignals += 1 }
+        clock.monotonicMs = 1_650
+        env.poll()
+        XCTAssertEqual(prematureSecureSignals, 0, "Background patrol must preserve lock/AX vs Secure Input priority")
+        XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+        probeRelease.signal()
+        let secondDeadline = Date().addingTimeInterval(2.0)
+        while events.count < 2 && Date() < secondDeadline {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+        }
+        XCTAssertEqual(events.count, 2)
+        XCTAssertTrue(events[1].2)
+    }
+
+    func testNativeEnvironmentAsyncDesktopPatrolDropsStaleProbesAcrossLatchEpochAndGeneration() {
+        final class FakeClock: CollectorClock {
+            var monotonicMs: Int64 = 1_000
+            var unixMs: Int64 = 10_000
+        }
+        let unlocked = DesktopValidationSnapshot(
+            assessment: DesktopAssessment(sessionAvailable: true, onConsole: true, loginDone: true, screenLocked: false),
+            accessibilityTrusted: true
+        )
+        let consoleUnavailable = DesktopValidationSnapshot(
+            assessment: DesktopAssessment(sessionAvailable: true, onConsole: false, loginDone: true, screenLocked: false),
+            accessibilityTrusted: false
+        )
+        let locked = DesktopValidationSnapshot(
+            assessment: DesktopAssessment(sessionAvailable: true, onConsole: true, loginDone: true, screenLocked: true),
+            accessibilityTrusted: false
+        )
+
+        // Case 1: Lock boundary latched while an earlier unlocked probe is in flight.
+        do {
+            let probeStarted = DispatchSemaphore(value: 0)
+            let probeRelease = DispatchSemaphore(value: 0)
+            let nextSnapshot = Mutex(unlocked)
+            let blockNextAsync = Mutex(false)
+            let clock = FakeClock()
+            let worker = WorkerManager(executable: "/usr/bin/true", fixture: false, scenario: "allowed", eventQueue: nil, clock: clock)
+            let env = NativeEnvironment(
+                fixture: false,
+                scenario: "allowed",
+                worker: worker,
+                clock: clock,
+                desktopProbeRunner: { _ in
+                    let shouldBlock = blockNextAsync.withLock { flag -> Bool in
+                        let current = flag
+                        flag = false
+                        return current
+                    }
+                    if shouldBlock {
+                        probeStarted.signal()
+                        _ = probeRelease.wait(timeout: .now() + .seconds(2))
+                        return unlocked
+                    }
+                    return nextSnapshot.withLock { $0 }
+                },
+                secureInputProvider: { false }
+            )
+            defer { env.endMonitoring() }
+
+            var events: [(DesktopStatus, Bool)] = []
+            var wakeups = 0
+            env.desktopEvent = { events.append(($0, $1)) }
+            env.onWakeup = { wakeups += 1 }
+
+            _ = env.beginMonitoring()
+            blockNextAsync.withLock { $0 = true }
+            clock.monotonicMs = 1_250
+            env.poll()
+            XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+
+            // Synchronous lock observation on main latches boundary before async probe completes.
+            nextSnapshot.withLock { $0 = locked }
+            let syncCheck = env.validateBeforeAccept()
+            XCTAssertEqual(syncCheck.desktop, .locked)
+            XCTAssertEqual(env.desktopReason, "screen-locked")
+
+            // Release stale unlocked probe; it must NOT clear latch, overwrite reason, or emit unlocked.
+            probeRelease.signal()
+            let deadline = Date().addingTimeInterval(2.0)
+            while wakeups == 0 && Date() < deadline {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+            }
+            XCTAssertEqual(wakeups, 1)
+            XCTAssertEqual(env.desktopReason, "screen-locked")
+            XCTAssertTrue(events.isEmpty, "Stale unlocked probe must not emit desktopEvent after lock latch")
+            XCTAssertNil(env.nextWakeDeadlineMs, "Latched desktop boundary must stop background patrol wakeups")
+        }
+
+        // Case 2 (P1-1): Newer non-latched synchronous failure (console-unavailable / AX revocation)
+        // or external Secure Input boundary must NOT be overwritten by a stale async unlocked probe,
+        // while a hard-latching async lock probe still wins.
+        do {
+            let probeStarted = DispatchSemaphore(value: 0)
+            let probeRelease = DispatchSemaphore(value: 0)
+            let syncSnapshot = Mutex(unlocked)
+            let asyncSnapshot = Mutex(unlocked)
+            let blockNextAsync = Mutex(false)
+            let clock = FakeClock()
+            var secureInputNow = false
+            let worker = WorkerManager(executable: "/usr/bin/true", fixture: false, scenario: "allowed", eventQueue: nil, clock: clock)
+            let env = NativeEnvironment(
+                fixture: false,
+                scenario: "allowed",
+                worker: worker,
+                clock: clock,
+                desktopProbeRunner: { _ in
+                    let shouldBlock = blockNextAsync.withLock { flag -> Bool in
+                        let current = flag
+                        flag = false
+                        return current
+                    }
+                    if shouldBlock {
+                        probeStarted.signal()
+                        _ = probeRelease.wait(timeout: .now() + .seconds(2))
+                        return asyncSnapshot.withLock { $0 }
+                    }
+                    return syncSnapshot.withLock { $0 }
+                },
+                secureInputProvider: { secureInputNow }
+            )
+            defer { env.endMonitoring() }
+
+            var events: [(DesktopStatus, Bool)] = []
+            var secureSignals = 0
+            var wakeups = 0
+            env.desktopEvent = { events.append(($0, $1)) }
+            env.secureInputEvent = { secureSignals += 1 }
+            env.onWakeup = { wakeups += 1 }
+
+            _ = env.beginMonitoring()
+            blockNextAsync.withLock { $0 = true }
+            clock.monotonicMs = 1_250
+            env.poll()
+            XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+
+            // Non-latched synchronous failure occurs after probe #1 launched.
+            syncSnapshot.withLock { $0 = consoleUnavailable }
+            let syncFailure = env.validateBeforeAccept()
+            XCTAssertEqual(syncFailure.desktop, .unknown)
+            XCTAssertFalse(syncFailure.accessibility)
+            XCTAssertEqual(env.desktopReason, "console-unavailable")
+
+            // Stale async unlocked probe finishes -> must be dropped without overwriting reason or emitting unlocked.
+            probeRelease.signal()
+            let deadline1 = Date().addingTimeInterval(2.0)
+            while wakeups < 1 && Date() < deadline1 {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+            }
+            XCTAssertEqual(wakeups, 1)
+            XCTAssertTrue(events.isEmpty, "Stale unlocked probe must not override newer non-latched sync failure")
+            XCTAssertEqual(env.desktopReason, "console-unavailable")
+
+            // External Secure Input boundary also fences a stale unlocked probe.
+            blockNextAsync.withLock { $0 = true }
+            clock.monotonicMs = 1_500
+            env.poll()
+            XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+            env.noteExternalDesktopBoundary()
+            probeRelease.signal()
+            let deadline2 = Date().addingTimeInterval(2.0)
+            while wakeups < 2 && Date() < deadline2 {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+            }
+            XCTAssertEqual(wakeups, 2)
+            XCTAssertTrue(events.isEmpty, "Stale unlocked probe must not clear an intervening Secure Input boundary")
+
+            // R2 P1-1: Clean positive synchronous validateBeforeAccept() (e.g. InputActivity
+            // callbacks after Secure Input clears) must NOT starve an in-flight positive
+            // patrol delivery, while STILL dropping a stale non-latched transient negative.
+            syncSnapshot.withLock { $0 = unlocked }
+            asyncSnapshot.withLock { $0 = unlocked }
+            blockNextAsync.withLock { $0 = true }
+            clock.monotonicMs = 1_750
+            env.poll()
+            XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+            let cleanSync = env.validateBeforeAccept()
+            XCTAssertEqual(cleanSync.desktop, .unlocked)
+            XCTAssertTrue(cleanSync.accessibility)
+            probeRelease.signal()
+            let deadlinePositive = Date().addingTimeInterval(2.0)
+            while wakeups < 3 && Date() < deadlinePositive {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+            }
+            XCTAssertEqual(wakeups, 3)
+            XCTAssertEqual(events.count, 1, "Clean positive sync check must not starve positive patrol recovery")
+            XCTAssertEqual(events[0].0, .unlocked)
+            XCTAssertTrue(events[0].1)
+
+            // Mirror: stale non-latched transient negative IS dropped after a newer clean positive sync check.
+            asyncSnapshot.withLock { $0 = consoleUnavailable }
+            blockNextAsync.withLock { $0 = true }
+            clock.monotonicMs = 2_000
+            env.poll()
+            XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+            _ = env.validateBeforeAccept()
+            probeRelease.signal()
+            let deadlineNegativeDrop = Date().addingTimeInterval(2.0)
+            while wakeups < 4 && Date() < deadlineNegativeDrop {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+            }
+            XCTAssertEqual(wakeups, 4)
+            XCTAssertEqual(events.count, 1, "Stale non-latched transient negative must not override newer clean positive sync check")
+            XCTAssertEqual(env.desktopReason, "ready")
+
+            // R3 P1 Path A (secureBefore == true, secureAfter == false): stale non-latched
+            // negative started during Secure Input must NOT override a newer clean sync check
+            // after Secure Input cleared (which would latch capture instead of allowing resume).
+            secureInputNow = true
+            asyncSnapshot.withLock { $0 = consoleUnavailable }
+            blockNextAsync.withLock { $0 = true }
+            clock.monotonicMs = 2_250
+            env.poll()
+            XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+            secureInputNow = false
+            _ = env.validateBeforeAccept()
+            probeRelease.signal()
+            let deadlinePathA = Date().addingTimeInterval(2.0)
+            while wakeups < 5 && Date() < deadlinePathA {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+            }
+            XCTAssertEqual(wakeups, 5)
+            XCTAssertEqual(events.count, 1, "Path A stale non-latched negative must be dropped")
+            XCTAssertEqual(secureSignals, 0)
+            XCTAssertEqual(env.desktopReason, "ready")
+
+            // R3 P1 Path B (secureBefore == false, secureAfter == true): stale non-latched
+            // negative followed by clean sync check and then live Secure Input must signal
+            // secureInputEvent directly instead of latching on the stale desktop/AX failure.
+            asyncSnapshot.withLock { $0 = consoleUnavailable }
+            blockNextAsync.withLock { $0 = true }
+            clock.monotonicMs = 2_500
+            env.poll()
+            XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+            _ = env.validateBeforeAccept()
+            secureInputNow = true
+            probeRelease.signal()
+            let deadlinePathB = Date().addingTimeInterval(2.0)
+            while wakeups < 6 && Date() < deadlinePathB {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+            }
+            XCTAssertEqual(wakeups, 6)
+            XCTAssertEqual(events.count, 1, "Path B must not emit stale non-latched desktopEvent")
+            XCTAssertEqual(secureSignals, 1, "Path B must fail closed via live secureInputEvent")
+            XCTAssertEqual(env.desktopReason, "ready")
+            secureInputNow = false
+
+            // A hard-latching async lock probe MUST still latch even if an intervening sync check ran.
+            asyncSnapshot.withLock { $0 = locked }
+            blockNextAsync.withLock { $0 = true }
+            clock.monotonicMs = 2_750
+            env.poll()
+            XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+            _ = env.validateBeforeAccept()
+            probeRelease.signal()
+            let deadline3 = Date().addingTimeInterval(2.0)
+            while wakeups < 7 && Date() < deadline3 {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+            }
+            XCTAssertEqual(wakeups, 7)
+            XCTAssertEqual(events.count, 2)
+            XCTAssertEqual(events[1].0, .locked)
+            XCTAssertEqual(env.desktopReason, "screen-locked")
+            XCTAssertNil(env.nextWakeDeadlineMs)
+        }
+
+        // Case 3: Monitoring generation change (endMonitoring + beginMonitoring) drops older probe
+        // deterministically verified via a subsequent probe on the same serial queue.
+        do {
+            let probeStarted = DispatchSemaphore(value: 0)
+            let probeRelease = DispatchSemaphore(value: 0)
+            let blockNextAsync = Mutex(false)
+            let clock = FakeClock()
+            weak var weakEnv: NativeEnvironment?
+
+            var events: [(DesktopStatus, Bool)] = []
+            autoreleasepool {
+                let worker = WorkerManager(executable: "/usr/bin/true", fixture: false, scenario: "allowed", eventQueue: nil, clock: clock)
+                let env = NativeEnvironment(
+                    fixture: false,
+                    scenario: "allowed",
+                    worker: worker,
+                    clock: clock,
+                    desktopProbeRunner: { _ in
+                        let shouldBlock = blockNextAsync.withLock { flag -> Bool in
+                            let current = flag
+                            flag = false
+                            return current
+                        }
+                        if shouldBlock {
+                            probeStarted.signal()
+                            _ = probeRelease.wait(timeout: .now() + .seconds(2))
+                            return locked
+                        }
+                        return unlocked
+                    },
+                    secureInputProvider: { false }
+                )
+                weakEnv = env
+                env.desktopEvent = { events.append(($0, $1)) }
+
+                _ = env.beginMonitoring()
+                blockNextAsync.withLock { $0 = true }
+                clock.monotonicMs = 1_250
+                env.poll()
+                XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+
+                // Restart monitoring while the old probe (returning .locked) is still in flight.
+                env.endMonitoring()
+                let resumed = env.beginMonitoring()
+                XCTAssertEqual(resumed.desktop, .unlocked)
+                XCTAssertTrue(resumed.accessibility)
+
+                // Enqueue a fresh generation-2 probe behind generation-1 on the serial queue,
+                // then release generation-1. Once generation-2 completes on main, generation-1's
+                // main-queue callback is guaranteed to have already run and been dropped.
+                clock.monotonicMs = 1_500
+                env.poll()
+                probeRelease.signal()
+
+                let deadline = Date().addingTimeInterval(2.0)
+                while events.isEmpty && Date() < deadline {
+                    _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+                }
+                XCTAssertEqual(events.count, 1, "Only generation-2 probe must deliver desktopEvent")
+                XCTAssertEqual(events[0].0, .unlocked)
+                XCTAssertTrue(events[0].1)
+                XCTAssertEqual(env.desktopReason, "ready")
+                env.endMonitoring()
+            }
+            // Pump main queue once so any final weak dispatch block releases cleanly.
+            _ = CFRunLoopRunInMode(.defaultMode, 0.02, false)
+            XCTAssertNil(weakEnv, "NativeEnvironment must deallocate cleanly after async desktop patrol")
+        }
     }
 }

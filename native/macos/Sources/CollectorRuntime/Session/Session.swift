@@ -100,16 +100,21 @@ final class AXWorkerSession {
     func takeMenuTracking() -> Bool? { menuPipeline.takeMenuTracking() }
     func takeNextMenuAction() -> MenuActionRecord? { menuPipeline.takeNextMenuAction() }
     var hasPendingMenuFrame: Bool { menuPipeline.hasPendingFrame }
-    var hasActiveTap: Bool { input?.isListening == true || menuPipeline.hasActiveMonitor }
+    var hasPendingDisabledGrace: Bool { menuPipeline.hasPendingDisabledGrace }
+    var hasActiveTap: Bool { input?.isListening == true || menuPipeline.hasActiveMonitor || menuPipeline.hasPendingDisabledGrace }
 
     /// Returns the next monotonic wait ceiling (in milliseconds) needed for buffered
     /// input flush or periodic tap health checks so the worker run loop can sleep
     /// instead of polling at 100 Hz.
     func nextPollIntervalSeconds(nowUnixMs: Int64) -> TimeInterval {
+        var interval = menuPipeline.hasActiveMonitor ? 0.25 : 1.0
         if let inputInterval = input?.nextPollIntervalSeconds(nowUnixMs: nowUnixMs) {
-            return inputInterval
+            interval = min(interval, inputInterval)
         }
-        return menuPipeline.hasActiveMonitor ? 0.25 : 1.0
+        if menuPipeline.hasPendingDisabledGrace {
+            interval = min(interval, 0.05)
+        }
+        return interval
     }
 
     func poll() {

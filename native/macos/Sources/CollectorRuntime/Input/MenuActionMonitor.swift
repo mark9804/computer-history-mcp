@@ -13,6 +13,7 @@ final class MenuActionMonitor {
     private static let kpEnterKeyCode: Int64 = 76
     private static let escapeKeyCode: Int64 = 53
 
+    private let clock: CollectorClock
     private let isMenuOpen: () -> Bool
     private let onCommit: () -> Void
     private let onCancel: () -> Void
@@ -24,18 +25,26 @@ final class MenuActionMonitor {
     var disabledByTapFault = false
     private var acceptAfterNanoseconds: UInt64 = 0
     private var timeoutRecoveryBudget = TapTimeoutRecoveryBudget()
+    private var disabledGrace = TapDisabledGraceWindow()
+    private var turnObserver: RunLoopTurnObserver?
 
     var isActive: Bool {
         guard active, !secureInputBlocked, !disabledByTapFault, let tap else { return false }
         return tap.isValidAndEnabled
     }
 
+    var isPendingDisabledGrace: Bool {
+        active && !secureInputBlocked && !disabledByTapFault && disabledGrace.isPending
+    }
+
     init(
+        clock: CollectorClock = SystemCollectorClock(),
         isMenuOpen: @escaping () -> Bool,
         onCommit: @escaping () -> Void,
         onCancel: @escaping () -> Void,
         onSecureInput: @escaping () -> Void
     ) {
+        self.clock = clock
         self.isMenuOpen = isMenuOpen
         self.onCommit = onCommit
         self.onCancel = onCancel
@@ -47,10 +56,11 @@ final class MenuActionMonitor {
     @discardableResult
     func begin() -> Bool {
         // Reconcile an already-active tap first so a tap disabled by macOS while
-        // the worker was blocked in AX IPC latches `disabledByTapFault` instead
-        // of being silently recreated and resetting `timeoutRecoveryBudget`.
+        // the worker was blocked in AX IPC either waits for its queued timeout
+        // callback or latches `disabledByTapFault` instead of being silently
+        // recreated and resetting `timeoutRecoveryBudget`.
         if active { poll() }
-        guard !secureInputBlocked, !disabledByTapFault else { return false }
+        guard !secureInputBlocked, !disabledByTapFault, !disabledGrace.isPending else { return false }
         if isActive { return true }
         end()
         // Degrade gracefully without prompting or pausing capture when Input Monitoring is absent.
@@ -75,8 +85,15 @@ final class MenuActionMonitor {
         }
     }
 
+    private func clearDisabledGrace() {
+        disabledGrace.reset()
+        turnObserver?.invalidate()
+        turnObserver = nil
+    }
+
     func end() {
         active = false
+        clearDisabledGrace()
         tap?.invalidate()
         tap = nil
     }
@@ -93,7 +110,7 @@ final class MenuActionMonitor {
         }
     }
 
-    func poll() {
+    func poll(allowGrace: Bool = true) {
         guard active else { return }
         if IsSecureEventInputEnabled() {
             suppressSecureInput()
@@ -105,22 +122,60 @@ final class MenuActionMonitor {
             end()
             return
         }
-        guard let tap, tap.isValidAndEnabled else {
-            // Stay dormant for the remainder of this worker lifecycle without faulting capture.
+        guard let tap else {
             disabledByTapFault = true
             end()
             return
+        }
+        switch tap.status {
+        case .active:
+            clearDisabledGrace()
+        case .invalid:
+            disabledByTapFault = true
+            end()
+        case .disabled:
+            invalidate()
+            guard allowGrace else {
+                // Caller is tearing down the tap immediately; latch fault so it
+                // cannot be silently recreated without honoring recovery budgets.
+                disabledByTapFault = true
+                end()
+                return
+            }
+            switch disabledGrace.observeDisabled(nowMs: clock.monotonicMs) {
+            case .started:
+                turnObserver?.invalidate()
+                turnObserver = RunLoopTurnObserver(
+                    runLoop: CFRunLoopGetCurrent(),
+                    onBeforeWaiting: { [weak self] in
+                        guard let self, self.active else { return }
+                        self.disabledGrace.noteBeforeWaiting()
+                    },
+                    onAfterWaiting: { [weak self] in
+                        guard let self, self.active else { return }
+                        self.disabledGrace.noteAfterWaiting(nowMs: self.clock.monotonicMs)
+                    }
+                )
+            case .waiting:
+                break
+            case .expired:
+                // Stay dormant for the remainder of this worker lifecycle without faulting capture.
+                disabledByTapFault = true
+                end()
+            }
         }
     }
 
     private func receive(_ type: CGEventType, _ event: CGEvent) {
         guard active, !secureInputBlocked, !disabledByTapFault else { return }
         if type == .tapDisabledByUserInput {
+            clearDisabledGrace()
             disabledByTapFault = true
             end()
             return
         }
         if type == .tapDisabledByTimeout {
+            clearDisabledGrace()
             if IsSecureEventInputEnabled() {
                 suppressSecureInput()
                 return
@@ -149,13 +204,29 @@ final class MenuActionMonitor {
             end()
             return
         }
+        if tap?.status == .active {
+            clearDisabledGrace()
+        }
         // Fast path: do not inspect event fields when no top-menu-bar menu is open.
         guard isMenuOpen() else { return }
         guard CGPreflightListenEventAccess() else {
             end()
             return
         }
-        guard let tap, tap.isValidAndEnabled else {
+        guard let tap else {
+            disabledByTapFault = true
+            end()
+            return
+        }
+        switch tap.status {
+        case .active:
+            break
+        case .disabled:
+            // Drop pre-queued regular events without faulting so the trailing
+            // `.tapDisabledByTimeout` or `.tapDisabledByUserInput` callback runs.
+            invalidate()
+            return
+        case .invalid:
             disabledByTapFault = true
             end()
             return

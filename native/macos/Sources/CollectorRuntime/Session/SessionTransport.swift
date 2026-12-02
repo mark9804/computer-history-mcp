@@ -497,6 +497,20 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
         }
         WorkerProgress.stage(operation: .runLoopWait)
         watchdogDeadline.beginIdle(nowMono + 5_500, phase: 5)
+        if session.hasPendingDisabledGrace {
+            // Poll one ready Source1 cycle (e.g. `.tapDisabledByTimeout`) non-blockingly
+            // before `returnAfterSourceHandled: true` can exit early on stdinWakeup or
+            // an AXObserver notification.
+            _ = CFRunLoopRunInMode(.defaultMode, 0, false)
+            if !session.hasPendingDisabledGrace ||
+               session.inputFailure != nil ||
+               session.secureInputDetected ||
+               session.hasPendingMenuFrame ||
+               session.submitDirty ||
+               (session.dirty && clock.monotonicMs >= nextDirty) {
+                continue
+            }
+        }
         stdinWakeup.arm()
         let runLoopStarted = clock.monotonicMs
         _ = CFRunLoopRunInMode(.defaultMode, waitSeconds, true)

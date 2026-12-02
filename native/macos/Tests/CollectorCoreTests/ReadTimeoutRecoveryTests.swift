@@ -11,6 +11,8 @@ private final class TimeoutRecoveryEnvironment: CollectorEnvironment {
     var secureInputBlocked = false
     var inputPermission = true
     var coarseHealthy = true
+    var disabledGraceDeadlineMs: Int64?
+    var onGraceCheck: (() -> Void)?
     var ready = true
     var abortResult: ReadTimeoutCleanup = .reaped
     var cleanupResult: ReadTimeoutCleanup = .reaped
@@ -27,6 +29,10 @@ private final class TimeoutRecoveryEnvironment: CollectorEnvironment {
     var clearCalls = 0
 
     var inputActivityHealthy: Bool { coarseActive && coarseHealthy }
+    func inputActivityDisabledGraceDeadlineMs() -> Int64? {
+        onGraceCheck?()
+        return coarseActive && !coarseHealthy ? disabledGraceDeadlineMs : nil
+    }
     func inputMonitoringGranted() -> Bool { inputPermission }
     func beginMonitoring() -> (desktop: DesktopStatus, accessibility: Bool) {
         beginCalls += 1
@@ -513,6 +519,75 @@ final class ReadTimeoutRecoveryTests: XCTestCase {
             XCTAssertEqual(h.env.launched.count, launchedBeforeFourth, boundary)
             XCTAssertEqual(h.env.coarseBegins, coarseBeginsBeforeFourth, boundary)
             XCTAssertFalse(h.env.coarseActive, boundary)
+        }
+    }
+
+    func testReadRecoveryDefersWhileCoarseTapIsInDisabledGraceAndBlocksIfGraceExpires() throws {
+        // Subcase 1: Tap temporarily disabled in grace when recovery.due arrives;
+        // recovery defers to graceDeadline, extends cleanly on a second grace tick
+        // without spinning at 1ms, and succeeds once re-enabled.
+        do {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            let ticket = try XCTUnwrap(h.engine.outstanding)
+            h.expire(ticket)
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("read-timeout-recovering"))
+
+            h.env.coarseHealthy = false
+            h.clock.advance(1_000)
+            let graceUntil1 = h.clock.monotonicMs + 50
+            h.env.disabledGraceDeadlineMs = graceUntil1
+            h.engine.tick()
+            // Must remain in read recovery (not permanently blocked) and advance nextWakeDeadlineMs.
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("read-timeout-recovering"))
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, graceUntil1)
+            XCTAssertTrue(h.env.coarseActive)
+
+            // At graceUntil1, an extended grace deadline strictly > now advances due again (no 1ms spin).
+            h.clock.advance(50)
+            let graceUntil2 = h.clock.monotonicMs + 50
+            h.env.disabledGraceDeadlineMs = graceUntil2
+            h.engine.tick()
+            XCTAssertEqual(h.reason, .string("read-timeout-recovering"))
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, graceUntil2)
+
+            // Tap recovers via `.tapDisabledByTimeout`; next tick at graceUntil2 resumes cleanly.
+            h.env.coarseHealthy = true
+            h.env.disabledGraceDeadlineMs = nil
+            h.tick(after: 50)
+            XCTAssertEqual(h.engine.state, "running")
+            XCTAssertEqual(h.reason, .string("read-timeout-recovered"))
+            XCTAssertEqual(h.env.launched.count, 2)
+        }
+
+        // Subcase 2: Grace returns an already-expired deadline (<= now) -> fail closed
+        // immediately rather than leaving recovery.due <= now in a 1ms spin loop.
+        do {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            h.expire(try XCTUnwrap(h.engine.outstanding))
+            h.env.coarseHealthy = false
+            h.clock.advance(1_000)
+            h.env.disabledGraceDeadlineMs = h.clock.monotonicMs
+            h.engine.tick()
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("input-monitoring-disabled"))
+            XCTAssertFalse(h.env.coarseActive)
+        }
+
+        // Subcase 3: Synchronous grace poll faults with TCC revocation -> preserve primary reason.
+        do {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            h.expire(try XCTUnwrap(h.engine.outstanding))
+            h.env.coarseHealthy = false
+            h.env.disabledGraceDeadlineMs = nil
+            h.env.onGraceCheck = { [weak h] in
+                h?.engine.inputActivityUnavailable("input-monitoring-required")
+            }
+            h.tick(after: 1_000)
+            h.env.onGraceCheck = nil
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("input-monitoring-required"))
         }
     }
 }

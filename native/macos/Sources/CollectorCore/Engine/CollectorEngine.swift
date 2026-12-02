@@ -638,8 +638,26 @@ public final class CollectorEngine {
         guard environment.inputMonitoringGranted() else {
             blockReadRecovery("input-permission", reason: "input-monitoring-required", recovery); return
         }
-        guard policy?.inputActivity != true || inputListenerActive && environment.inputActivityHealthy else {
-            blockReadRecovery("input-listener", reason: "input-monitoring-disabled", recovery); return
+        if policy?.inputActivity == true {
+            guard inputListenerActive else {
+                blockReadRecovery("input-listener", reason: "input-monitoring-disabled", recovery); return
+            }
+            if !environment.inputActivityHealthy {
+                if let graceDeadline = environment.inputActivityDisabledGraceDeadlineMs(),
+                   graceDeadline > clock.monotonicMs {
+                    // Defer recovery until the bounded disabled-tap grace window resolves
+                    // on the run loop without spinning at 1ms on an already-due deadline.
+                    guard lifecycle.readRecovery?.started == recovery.started else { return }
+                    if case .paused(let mode) = lifecycle {
+                        lifecycle = .paused(mode.updatingRecovery { $0.due = max($0.due, graceDeadline) })
+                    }
+                    return
+                }
+                // `inputActivityDisabledGraceDeadlineMs()` may have synchronously faulted
+                // the listener and cancelled recovery; preserve its primary pause reason.
+                guard lifecycle.readRecovery?.started == recovery.started else { return }
+                blockReadRecovery("input-listener", reason: "input-monitoring-disabled", recovery); return
+            }
         }
         guard clock.monotonicMs < leaseUntil else { stop("lease-expired", requestId: "lease"); return }
         guard lifecycle.readRecovery?.started == recovery.started else { return }

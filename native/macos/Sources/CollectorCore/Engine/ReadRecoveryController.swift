@@ -4,7 +4,7 @@ import Foundation
 struct ReadRecoveryState: Equatable {
     let attempt: Int
     let started: Int64
-    let due: Int64
+    var due: Int64
     let requestId: Int64?
     var reaped: Bool
 
