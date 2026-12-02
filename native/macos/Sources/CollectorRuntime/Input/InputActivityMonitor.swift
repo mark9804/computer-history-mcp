@@ -66,12 +66,14 @@ struct TapTimeoutRecoveryBudget {
 final class InputActivityMonitor {
     private let policy: CapturePolicy
     private let desktopUnlocked: () -> Bool
-    private let clock = SystemCollectorClock()
+    private let clock: CollectorClock
     private var tap: PassiveEventTap?
     private var active = false
     private var acceptAfterNanoseconds: UInt64 = 0
     private var coarseThrottle = InputActivityCoarseThrottle()
     private var timeoutRecoveryBudget = TapTimeoutRecoveryBudget()
+    private var disabledGrace = TapDisabledGraceWindow()
+    private var turnObserver: RunLoopTurnObserver?
     private(set) var reason = "input-monitoring-unavailable"
     var sample: (InputActivitySample) -> Void = { _ in }
     var invalidated: () -> Void = {}
@@ -83,13 +85,17 @@ final class InputActivityMonitor {
         return tap.isValidAndEnabled
     }
 
+    var pendingDisabledDeadlineMs: Int64? {
+        active ? disabledGrace.nextWakeDeadlineMs : nil
+    }
+
     private func secureInputActive() -> Bool {
         guard IsSecureEventInputEnabled() else { return false }
         invalidateEpoch(); invalidated(); secureInput(); return true
     }
 
-    init(policy: CapturePolicy, desktopUnlocked: @escaping () -> Bool) {
-        self.policy = policy; self.desktopUnlocked = desktopUnlocked
+    init(policy: CapturePolicy, clock: CollectorClock = SystemCollectorClock(), desktopUnlocked: @escaping () -> Bool) {
+        self.policy = policy; self.clock = clock; self.desktopUnlocked = desktopUnlocked
     }
 
     deinit { end() }
@@ -132,8 +138,15 @@ final class InputActivityMonitor {
         }
     }
 
+    private func clearDisabledGrace() {
+        disabledGrace.reset()
+        turnObserver?.invalidate()
+        turnObserver = nil
+    }
+
     func end() {
         active = false
+        clearDisabledGrace()
         tap?.invalidate()
         tap = nil
         coarseThrottle.reset()
@@ -156,9 +169,42 @@ final class InputActivityMonitor {
     /// Called by the control tick even if no input reaches the callback.
     func poll() {
         guard active, let tap else { return }
-        if !tap.isValidAndEnabled { fail("input-monitoring-disabled"); return }
         if !CGPreflightListenEventAccess() { fail("input-monitoring-required"); return }
-        _ = secureInputActive()
+        switch tap.status {
+        case .active:
+            clearDisabledGrace()
+            _ = secureInputActive()
+        case .invalid:
+            fail("input-monitoring-disabled")
+        case .disabled:
+            // Immediately fence and clear any buffered bucket while the tap is disabled.
+            invalidateEpoch()
+            invalidated()
+            guard !IsSecureEventInputEnabled() else {
+                fail("input-monitoring-disabled")
+                return
+            }
+            switch disabledGrace.observeDisabled(nowMs: clock.monotonicMs) {
+            case .started:
+                turnObserver?.invalidate()
+                turnObserver = RunLoopTurnObserver(
+                    runLoop: CFRunLoopGetMain(),
+                    onBeforeWaiting: { [weak self] in
+                        guard let self, self.active else { return }
+                        self.disabledGrace.noteBeforeWaiting()
+                    },
+                    onAfterWaiting: { [weak self] in
+                        guard let self, self.active else { return }
+                        self.disabledGrace.noteAfterWaiting(nowMs: self.clock.monotonicMs)
+                    }
+                )
+                CollectorDebugTrace.record("input-activity-tap-disabled-grace")
+            case .waiting:
+                break
+            case .expired:
+                fail("input-monitoring-disabled")
+            }
+        }
     }
 
     private func foreground() -> ApplicationIdentity? {
@@ -199,11 +245,13 @@ final class InputActivityMonitor {
     }
 
     private func receive(_ type: CGEventType, _ event: CGEvent) {
+        guard active else { return }
         if type == .tapDisabledByUserInput {
+            clearDisabledGrace()
             fail("input-monitoring-disabled"); return
         }
         if type == .tapDisabledByTimeout {
-            guard active else { return }
+            clearDisabledGrace()
             let nowNanos = DispatchTime.now().uptimeNanoseconds
             invalidateEpoch()
             invalidated()
@@ -236,7 +284,20 @@ final class InputActivityMonitor {
             CollectorDebugTrace.record("input-activity-tap-reenabled")
             return
         }
-        guard active else { return }
+        // Short-circuit on tap status before running heavy synchronous desktop/AX
+        // probes: pre-queued events ahead of `.tapDisabledByTimeout` must neither
+        // run redundant IPCs nor wipe the grace window; invalid ports fail immediately.
+        guard let tap else { fail("input-monitoring-disabled"); return }
+        switch tap.status {
+        case .active:
+            clearDisabledGrace()
+        case .disabled:
+            invalidated()
+            return
+        case .invalid:
+            fail("input-monitoring-disabled")
+            return
+        }
         guard let category = classifyEvent(type, event) else { return }
         // Timestamp is inspected only to reject delayed/future callbacks. It is not retained.
         let nowNanos = DispatchTime.now().uptimeNanoseconds
@@ -257,7 +318,7 @@ final class InputActivityMonitor {
         guard desktopUnlocked(), active, let identity = foreground(),
               Int64(identity.processId) == targetPid else { invalidated(); return }
         // Post-gate check without duplicating the synchronous desktop/foreground IPCs.
-        guard !secureInputActive(), active, tap?.isValidAndEnabled == true else { invalidated(); return }
+        guard !secureInputActive(), active, self.tap?.isValidAndEnabled == true else { invalidated(); return }
         // Desktop and bundle metadata checks are synchronous, but not bounded OS calls.
         // Recheck age after them so a stalled callback never turns an old event into new activity.
         let postNanos = DispatchTime.now().uptimeNanoseconds

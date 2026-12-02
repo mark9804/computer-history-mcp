@@ -1,7 +1,7 @@
 import Foundation
 
 /// Only fixed, non-content fields may leave the native process for onboarding.
-public struct DesktopAssessment: Codable, Equatable {
+public struct DesktopAssessment: Codable, Equatable, Sendable {
     public let status: String
     public let reason: String
     public let sessionAvailable: Bool
@@ -47,6 +47,10 @@ public struct DesktopAssessment: Codable, Equatable {
     /// Only a fully verified desktop with a Secure Input marker and no lock-time
     /// or other unsafe evidence may recover without an owner resume.
     public var isSecureInputOnly: Bool { reason == "secure-input-indicated" }
+    /// Hard desktop boundaries that permanently latch until explicit start/resume.
+    public var requiresBoundaryLatch: Bool {
+        desktopStatus == .locked || !sessionAvailable || (lockTransition && !isSecureInputOnly)
+    }
 }
 
 /// Lock/sleep/session boundaries stay sticky until explicit start/resume.
@@ -60,7 +64,7 @@ public struct DesktopBoundaryLatch {
         // Also latch when sessionAvailable is false to prevent 4Hz SkyLight polling
         // if WindowServer crashes while the collector stays alive (an extreme edge
         // case that does not occur under normal desktop operation).
-        if value.desktopStatus == .locked || !value.sessionAvailable || (value.lockTransition && !value.isSecureInputOnly) {
+        if value.requiresBoundaryLatch {
             isLatched = true
         }
         return isLatched ? (value.desktopStatus == .locked ? .locked : .unknown) : value.desktopStatus

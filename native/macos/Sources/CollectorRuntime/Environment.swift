@@ -8,16 +8,31 @@ private struct WeakEnvironmentRef: @unchecked Sendable {
     weak var value: NativeEnvironment?
 }
 
+struct DesktopValidationSnapshot: Sendable {
+    let assessment: DesktopAssessment
+    let accessibilityTrusted: Bool
+}
+
 final class NativeEnvironment: CollectorEnvironment {
+    private static let desktopPatrolIntervalMs: Int64 = 250
+
     private let fixture: Bool
     private let scenario: String
     private let worker: WorkerManager
     private let clock: CollectorClock
+    private let desktopProbeQueue = DispatchQueue(label: "computer-history.desktop-patrol", qos: .utility)
+    private let desktopProbeRunner: @Sendable (Bool) -> DesktopValidationSnapshot
+    private let secureInputProvider: () -> Bool
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var active = false
     private var nextCheck: Int64 = 0
     private var nextDesktopTraceSample: UInt64 = 0
     private var boundary = DesktopBoundaryLatch()
+    private var monitoringGeneration: UInt64 = 0
+    private var negativeBoundaryEpoch: UInt64 = 0
+    private var positiveValidationEpoch: UInt64 = 0
+    private var nextDesktopProbeId: UInt64 = 0
+    private var inFlightDesktopProbeId: UInt64?
     private var inputMonitor: InputActivityMonitor?
     private var fixtureInput = false
     private var nextFixtureInput: Int64 = 0
@@ -39,19 +54,39 @@ final class NativeEnvironment: CollectorEnvironment {
     /// after an async notification or event-tap callback mutates engine state.
     var onWakeup: () -> Void = {}
 
-    init(fixture: Bool, scenario: String, worker: WorkerManager, clock: CollectorClock = SystemCollectorClock()) {
-        self.fixture = fixture; self.scenario = scenario; self.worker = worker; self.clock = clock
+    init(
+        fixture: Bool,
+        scenario: String,
+        worker: WorkerManager,
+        clock: CollectorClock = SystemCollectorClock(),
+        desktopProbeRunner: @escaping @Sendable (Bool) -> DesktopValidationSnapshot = NativeEnvironment.probeDesktop,
+        secureInputProvider: @escaping () -> Bool = { IsSecureEventInputEnabled() }
+    ) {
+        self.fixture = fixture
+        self.scenario = scenario
+        self.worker = worker
+        self.clock = clock
+        self.desktopProbeRunner = desktopProbeRunner
+        self.secureInputProvider = secureInputProvider
+    }
+
+    deinit {
+        endMonitoring()
     }
 
     /// Next monotonic millisecond deadline at which the event-driven daemon must
-    /// wake to service desktop monitoring, fixture input, or worker deadlines.
+    /// wake to service desktop monitoring, disabled-tap grace expiry, fixture
+    /// input, or worker deadlines.
     var nextWakeDeadlineMs: Int64? {
         var next = worker.nextWakeDeadlineMs
         func consider(_ deadline: Int64) {
             if let existing = next { next = min(existing, deadline) } else { next = deadline }
         }
-        if active && !fixture {
+        if active && !fixture && !boundary.isLatched && inFlightDesktopProbeId == nil {
             consider(nextCheck)
+        }
+        if let disabledDeadline = inputMonitor?.pendingDisabledDeadlineMs {
+            consider(disabledDeadline)
         }
         if fixtureInput && active {
             let remainingUnixMs = max(1, nextFixtureInput - clock.unixMs)
@@ -108,6 +143,7 @@ final class NativeEnvironment: CollectorEnvironment {
                     dispatchPrecondition(condition: .onQueue(.main))
                     guard let self = weakEnv.value, self.active else { return }
                     CollectorDebugTrace.record("desktop-boundary-signal", numbers: ["phase": name == NSWorkspace.screensDidSleepNotification ? 3 : 2])
+                    self.negativeBoundaryEpoch &+= 1
                     self.boundary.block(); self.secureInputBlocked = false; self.desktopReason = "desktop-lock-transition"; self.desktopEvent(.unknown, false)
                     self.onWakeup()
                 }
@@ -120,14 +156,19 @@ final class NativeEnvironment: CollectorEnvironment {
                 dispatchPrecondition(condition: .onQueue(.main))
                 guard let self = weakEnv.value, self.active else { return }
                 CollectorDebugTrace.record("desktop-boundary-signal", numbers: ["phase": 4])
+                self.negativeBoundaryEpoch &+= 1
                 self.boundary.block(); self.secureInputBlocked = false; self.desktopReason = "screen-locked"; self.desktopEvent(.locked, false)
                 self.onWakeup()
             }
             observers.append((distributed, lock))
         }
-        nextCheck = clock.monotonicMs + 250
+        monitoringGeneration &+= 1
+        negativeBoundaryEpoch &+= 1
+        inFlightDesktopProbeId = nil
         boundary.resetForUserAction() // beginMonitoring requires user start/resume.
-        return validateBeforeAccept()
+        let fresh = validateBeforeAccept()
+        nextCheck = clock.monotonicMs + Self.desktopPatrolIntervalMs
+        return fresh
     }
 
     func poll() {
@@ -162,54 +203,176 @@ final class NativeEnvironment: CollectorEnvironment {
                                                       category: .pointerRelease, callbackTimeMs: now))
             }
         }
-        guard active, !fixture else { return }
-        guard clock.monotonicMs >= nextCheck else { return }
-        let fresh = validateBeforeAccept()
-        // Advance `nextCheck` AFTER `validateBeforeAccept()` returns so a slow
-        // WindowServer/AX probe (>= 250ms) never schedules an immediate 1ms retry.
-        nextCheck = clock.monotonicMs + 250
-        desktopEvent(fresh.desktop, fresh.accessibility)
-        // Includes the desktopEvent callback; not isolated OS-query latency.
+        guard active, !fixture, !boundary.isLatched else { return }
+        guard inFlightDesktopProbeId == nil, clock.monotonicMs >= nextCheck else { return }
+        // Run periodic desktop patrol off the main run loop so WindowServer/IOKit
+        // latency spikes cannot stall `CFRunLoopGetMain` and starve CGEventTap.
+        launchBackgroundDesktopProbe()
         if CollectorDebugTrace.enabled { desktopMs = clock.monotonicMs - phaseAt }
+    }
+
+    private static func probeDesktop(sampleStages: Bool) -> DesktopValidationSnapshot {
+        let assessment = desktopAssessment(traceStages: true, sampleStages: sampleStages)
+        let needsAccessibility = assessment.desktopStatus == .unlocked || assessment.isSecureInputOnly
+        let accessibilityTrusted: Bool
+        if needsAccessibility {
+            if CollectorDebugTrace.enabled {
+                let started = DispatchTime.now().uptimeNanoseconds
+                let trusted = AXIsProcessTrusted()
+                let elapsedMs = Int64((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
+                if sampleStages || elapsedMs >= 50 {
+                    CollectorDebugTrace.record("desktop-validation-phase", numbers: ["phase": 6, "elapsedMs": elapsedMs], strings: ["stage": "accessibility"])
+                }
+                accessibilityTrusted = trusted
+            } else {
+                accessibilityTrusted = AXIsProcessTrusted()
+            }
+        } else {
+            accessibilityTrusted = false
+        }
+        return DesktopValidationSnapshot(assessment: assessment, accessibilityTrusted: accessibilityTrusted)
+    }
+
+    private func consumeDesktopTraceSampleFlag() -> Bool {
+        guard CollectorDebugTrace.enabled else { return false }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now >= nextDesktopTraceSample else { return false }
+        nextDesktopTraceSample = now + 30_000_000_000
+        return true
+    }
+
+    private func applyDesktopProbe(
+        _ snapshot: DesktopValidationSnapshot,
+        secureBefore: Bool,
+        secureAfter: Bool
+    ) -> (desktop: DesktopStatus, accessibility: Bool) {
+        guard active else { return (.unknown, false) }
+        guard !boundary.isLatched else {
+            secureInputBlocked = false
+            return (.unknown, false)
+        }
+        desktopReason = snapshot.assessment.reason
+        let desktop = boundary.observe(snapshot.assessment)
+        let markerOnly = desktop == .unknown && desktopReason == "secure-input-indicated" && !boundary.isLatched
+        let accessibility = (desktop == .unlocked || markerOnly) && snapshot.accessibilityTrusted
+        secureInputBlocked = markerOnly || desktop == .unlocked && (secureBefore || secureAfter)
+        return (desktop, accessibility)
+    }
+
+    /// Invalidates any in-flight background patrol's stale result after an
+    /// external main-thread boundary (e.g. worker Secure Input notification).
+    func noteExternalDesktopBoundary() {
+        negativeBoundaryEpoch &+= 1
+    }
+
+    private func launchBackgroundDesktopProbe() {
+        // Carbon Secure Input is queried strictly on the main thread before dispatch
+        // and again upon completion, matching the synchronous acceptance bracket
+        // without inverting lock/AX vs Secure Input priority.
+        let secureBefore = secureInputProvider()
+        nextDesktopProbeId &+= 1
+        let probeId = nextDesktopProbeId
+        let generation = monitoringGeneration
+        let observationNegativeEpoch = negativeBoundaryEpoch
+        let observationPositiveEpoch = positiveValidationEpoch
+        let sampleStages = consumeDesktopTraceSampleFlag()
+        let startedNs = CollectorDebugTrace.enabled ? DispatchTime.now().uptimeNanoseconds : 0
+        let runner = desktopProbeRunner
+        let weakEnv = WeakEnvironmentRef(value: self)
+        inFlightDesktopProbeId = probeId
+        desktopProbeQueue.async {
+            let snapshot = runner(sampleStages)
+            let elapsedMs = CollectorDebugTrace.enabled
+                ? Int64((DispatchTime.now().uptimeNanoseconds - startedNs) / 1_000_000)
+                : 0
+            DispatchQueue.main.async {
+                guard let self = weakEnv.value else { return }
+                self.completeBackgroundDesktopProbe(
+                    probeId: probeId,
+                    generation: generation,
+                    observationNegativeEpoch: observationNegativeEpoch,
+                    observationPositiveEpoch: observationPositiveEpoch,
+                    snapshot: snapshot,
+                    secureBefore: secureBefore,
+                    elapsedMs: elapsedMs
+                )
+            }
+        }
+    }
+
+    private func completeBackgroundDesktopProbe(
+        probeId: UInt64,
+        generation: UInt64,
+        observationNegativeEpoch: UInt64,
+        observationPositiveEpoch: UInt64,
+        snapshot: DesktopValidationSnapshot,
+        secureBefore: Bool,
+        elapsedMs: Int64
+    ) {
+        if inFlightDesktopProbeId == probeId {
+            inFlightDesktopProbeId = nil
+        }
+        guard active, generation == monitoringGeneration else { return }
+        if CollectorDebugTrace.enabled, elapsedMs >= 50 {
+            CollectorDebugTrace.record("desktop-patrol-slow", numbers: ["elapsedMs": elapsedMs])
+        }
+        // Advance `nextCheck` AFTER the probe completes so a slow WindowServer/AX
+        // probe (>= 250ms) never schedules an immediate 1ms retry or piles up probes.
+        nextCheck = clock.monotonicMs + Self.desktopPatrolIntervalMs
+        guard !boundary.isLatched else {
+            secureInputBlocked = false
+            onWakeup()
+            return
+        }
+        let secureAfter = secureInputProvider()
+        if !snapshot.assessment.requiresBoundaryLatch {
+            // Never let a pre-boundary probe override a newer negative/Secure Input
+            // boundary, while allowing clean positive sync checks (e.g. InputActivity
+            // callbacks) without starving `secure-input-cleared` recovery.
+            guard observationNegativeEpoch == negativeBoundaryEpoch else {
+                onWakeup()
+                return
+            }
+            let snapshotCleanPositive =
+                snapshot.assessment.desktopStatus == .unlocked && snapshot.accessibilityTrusted
+            if !snapshotCleanPositive && observationPositiveEpoch != positiveValidationEpoch {
+                // A fresher synchronous validation proved the desktop unlocked and AX
+                // trusted after this probe started. Never apply the older non-latched
+                // failure over it; if Secure Input is active right now, signal it directly.
+                if secureAfter {
+                    negativeBoundaryEpoch &+= 1
+                    secureInputEvent()
+                }
+                onWakeup()
+                return
+            }
+        }
+        let fresh = applyDesktopProbe(snapshot, secureBefore: secureBefore, secureAfter: secureAfter)
+        desktopEvent(fresh.desktop, fresh.accessibility)
+        onWakeup()
     }
 
     func validateBeforeAccept() -> (desktop: DesktopStatus, accessibility: Bool) {
         guard active else { return (.unknown, false) }
         if fixture { return (scenario == "locked" ? .locked : scenario == "unknown" ? .unknown : .unlocked, true) }
+        guard !boundary.isLatched else {
+            negativeBoundaryEpoch &+= 1
+            secureInputBlocked = false
+            return (.unknown, false)
+        }
         // Sample only timing diagnostics. Secure Input is independently checked
         // before/after this desktop+AX gate; neither result is a cached permit.
-        var sampleStages = false
-        if CollectorDebugTrace.enabled {
-            let now = DispatchTime.now().uptimeNanoseconds
-            if now >= nextDesktopTraceSample {
-                nextDesktopTraceSample = now + 30_000_000_000
-                sampleStages = true
-            }
+        let sampleStages = consumeDesktopTraceSampleFlag()
+        let secureBefore = secureInputProvider()
+        let snapshot = desktopProbeRunner(sampleStages)
+        let secureAfter = secureInputProvider()
+        let fresh = applyDesktopProbe(snapshot, secureBefore: secureBefore, secureAfter: secureAfter)
+        if fresh.desktop == .unlocked && fresh.accessibility && !secureInputBlocked {
+            positiveValidationEpoch &+= 1
+        } else {
+            negativeBoundaryEpoch &+= 1
         }
-        let secureBefore = IsSecureEventInputEnabled()
-        let desktop = currentDesktop(traceStages: true, sampleStages: sampleStages)
-        func accessibilityTrusted() -> Bool {
-            guard CollectorDebugTrace.enabled else { return AXIsProcessTrusted() }
-            let started = DispatchTime.now().uptimeNanoseconds
-            let trusted = AXIsProcessTrusted()
-            let elapsedMs = Int64((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
-            if sampleStages || elapsedMs >= 50 {
-                CollectorDebugTrace.record("desktop-validation-phase", numbers: ["phase": 6, "elapsedMs": elapsedMs], strings: ["stage": "accessibility"])
-            }
-            return trusted
-        }
-        let markerOnly = desktop == .unknown && desktopReason == "secure-input-indicated" && !boundary.isLatched
-        let accessibility = (desktop == .unlocked || markerOnly) && accessibilityTrusted()
-        let secureAfter = IsSecureEventInputEnabled()
-        secureInputBlocked = markerOnly || desktop == .unlocked && (secureBefore || secureAfter)
-        return (desktop, accessibility)
-    }
-
-    private func currentDesktop(traceStages: Bool = false, sampleStages: Bool = false) -> DesktopStatus {
-        guard active else { return .unknown }
-        guard !boundary.isLatched else { secureInputBlocked = false; return .unknown }
-        let assessment = desktopAssessment(traceStages: traceStages, sampleStages: sampleStages); desktopReason = assessment.reason
-        return boundary.observe(assessment)
+        return fresh
     }
 
     func inputMonitoringGranted() -> Bool { fixture || CGPreflightListenEventAccess() }
@@ -226,7 +389,7 @@ final class NativeEnvironment: CollectorEnvironment {
             nextFixtureInput = 0
             return fixtureInput
         }
-        let monitor = InputActivityMonitor(policy: policy, desktopUnlocked: { [weak self] in
+        let monitor = InputActivityMonitor(policy: policy, clock: clock, desktopUnlocked: { [weak self] in
             guard let self else { return false }
             let fresh = self.validateBeforeAccept()
             if !self.inputActivityStarting && (fresh.desktop != .unlocked || !fresh.accessibility || self.secureInputBlocked) {
@@ -245,6 +408,7 @@ final class NativeEnvironment: CollectorEnvironment {
             self?.onWakeup()
         }
         monitor.secureInput = { [weak self] in
+            self?.negativeBoundaryEpoch &+= 1
             self?.secureInputEvent()
             self?.onWakeup()
         }
@@ -278,6 +442,9 @@ final class NativeEnvironment: CollectorEnvironment {
     func endMonitoring() {
         endInputActivity()
         active = false; secureInputBlocked = false
+        monitoringGeneration &+= 1
+        negativeBoundaryEpoch &+= 1
+        inFlightDesktopProbeId = nil
         for (center, observer) in observers { center.removeObserver(observer) }
         observers.removeAll()
     }
@@ -287,6 +454,16 @@ final class NativeEnvironment: CollectorEnvironment {
     func abortTimedOutRead(_ ticket: ReadTicket) -> ReadTimeoutCleanup { worker.abortTimedOutRead(ticket) }
     func timedOutReadCleanup() -> ReadTimeoutCleanup { worker.timedOutReadCleanup() }
     var inputActivityHealthy: Bool { fixture ? fixtureInput : inputMonitor?.isHealthy == true }
+    func inputActivityDisabledGraceDeadlineMs() -> Int64? {
+        guard !fixture, let monitor = inputMonitor else { return nil }
+        if !monitor.isHealthy {
+            let deadline = monitor.pendingDisabledDeadlineMs
+            if deadline == nil || deadline! <= clock.monotonicMs {
+                monitor.poll()
+            }
+        }
+        return monitor.pendingDisabledDeadlineMs
+    }
     func retireRead() { worker.retire() }
     func readyForRead() -> Bool { worker.readyForRead }
 }

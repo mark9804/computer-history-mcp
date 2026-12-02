@@ -36,6 +36,7 @@ final class MenuActionPipeline {
     var needsMenuBarHandles: Bool { appMenuBar == nil || appleMenuBarItem == nil }
     var hasPendingFrame: Bool { !pendingMenuActions.isEmpty || pendingMenuTracking != nil }
     var hasActiveMonitor: Bool { menuMonitor?.isActive == true }
+    var hasPendingDisabledGrace: Bool { menuMonitor?.isPendingDisabledGrace == true }
 
     init(context: Context) {
         self.context = context
@@ -84,7 +85,7 @@ final class MenuActionPipeline {
             menuMonitor?.suppressSecureInput()
         } else {
             if !context.isRetiring() {
-                menuMonitor?.poll()
+                menuMonitor?.poll(allowGrace: false)
             }
             menuMonitor?.end()
             if context.isRetiring() {

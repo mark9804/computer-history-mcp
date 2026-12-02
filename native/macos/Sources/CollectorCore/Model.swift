@@ -349,6 +349,10 @@ public protocol CollectorEnvironment: AnyObject {
     func timedOutReadCleanup() -> ReadTimeoutCleanup
     /// Read-only check of the existing coarse listener; never creates a new tap.
     var inputActivityHealthy: Bool { get }
+    /// Returns a monotonic wake deadline when an active coarse listener is
+    /// waiting inside its bounded disabled-tap grace window for the owning
+    /// run loop to deliver `.tapDisabledByTimeout` vs `.tapDisabledByUserInput`.
+    func inputActivityDisabledGraceDeadlineMs() -> Int64?
     func readyForRead() -> Bool
 }
 
@@ -360,6 +364,7 @@ public extension CollectorEnvironment {
     func abortTimedOutRead(_ ticket: ReadTicket) -> ReadTimeoutCleanup { .ineligible }
     func timedOutReadCleanup() -> ReadTimeoutCleanup { .ineligible }
     var inputActivityHealthy: Bool { false }
+    func inputActivityDisabledGraceDeadlineMs() -> Int64? { nil }
     func readyForRead() -> Bool { true }
     var inputActivityReason: String { "input-monitoring-unavailable" }
     func inputMonitoringGranted() -> Bool { false }
