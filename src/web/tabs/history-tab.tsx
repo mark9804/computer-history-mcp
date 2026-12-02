@@ -9,7 +9,9 @@ import { classifyGap } from '../../shared/gap-classification.ts';
 import type { Observation } from '../../shared/protocol/generated.ts';
 import { formatTime } from '../format.ts';
 import type { MessageKey, Translate } from '../i18n.ts';
+import type { LayoutViewMode } from '../layout-visual.ts';
 import { Button, ChoiceCards, Field, Input, Select } from '../ui.tsx';
+import { LayoutInspector } from './layout-inspector.tsx';
 
 type ForgetWindow = '1h' | '24h' | '7d';
 const FORGET_HOURS: Record<ForgetWindow, number> = {
@@ -83,6 +85,7 @@ type HistoryTabProps = {
   onNextPage: () => void;
   onInspect: (eventId: string) => void;
   onLoadLayout: (eventId: string) => void;
+  onLoadMoreLayout: () => void;
   onCloseInspector: () => void;
   onOpenSource: (eventId: string) => void;
   onForgetOlderThan: (beforeMs: number) => void;
@@ -101,6 +104,7 @@ export function HistoryTab({
   onNextPage,
   onInspect,
   onLoadLayout,
+  onLoadMoreLayout,
   onCloseInspector,
   onOpenSource,
   onForgetOlderThan,
@@ -111,6 +115,28 @@ export function HistoryTab({
   const [kind, setKind] = React.useState<HistoryQueryKind>('all');
   const [forgetWindow, setForgetWindow] = React.useState<ForgetWindow>('24h');
   const [confirmAll, setConfirmAll] = React.useState(false);
+  const [layoutView, setLayoutView] = React.useState<LayoutViewMode>('visual');
+  const inspectorRef = React.useRef<HTMLElement | null>(null);
+
+  const inspectorScrollKey =
+    inspectedRecord?.eventId ??
+    (layoutResult
+      ? layoutResult.found
+        ? `${layoutResult.eventId}:${layoutResult.snapshotId}`
+        : `unavailable:${layoutResult.reason}`
+      : null);
+  React.useEffect(() => {
+    if (inspectorScrollKey && inspectorRef.current && typeof inspectorRef.current.scrollIntoView === 'function') {
+      const reducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      inspectorRef.current.scrollIntoView({
+        behavior: reducedMotion ? 'auto' : 'smooth',
+        block: 'nearest',
+      });
+    }
+  }, [inspectorScrollKey]);
 
   const buildQuery = (): HistoryQuery => {
     const q: HistoryQuery = { kind, limit: 25, order: 'desc' };
@@ -225,7 +251,7 @@ export function HistoryTab({
       </section>
 
       {(inspectedRecord || layoutResult) ? (
-        <section className="chmcp-card">
+        <section ref={inspectorRef} className="chmcp-card">
           <div className="chmcp-card-header">
             <h2>{t('inspectorTitle')}</h2>
             <Button variant="ghost" onClick={onCloseInspector}>
@@ -239,33 +265,17 @@ export function HistoryTab({
 
           {layoutResult ? (
             layoutResult.found ? (
-              <div className="chmcp-table-wrap">
-                <table className="chmcp-table">
-                  <thead>
-                    <tr>
-                      <th>ID</th>
-                      <th>Role</th>
-                      <th>Bounds [x, y, w, h]</th>
-                      <th>Text</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {layoutResult.nodes.map((node) => (
-                      <tr key={`${node.id}-${node.textOffset}`}>
-                        <td className="chmcp-mono">
-                          {node.id}
-                          {node.focused ? ' *' : ''}
-                        </td>
-                        <td className="chmcp-mono">{node.role}</td>
-                        <td className="chmcp-mono">
-                          {node.bounds ? `[${node.bounds.join(', ')}]` : '-'}
-                        </td>
-                        <td>{node.text ?? t('noTextBody')}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <LayoutInspector
+                key={`${layoutResult.eventId}:${layoutResult.snapshotId}`}
+                page={layoutResult}
+                viewMode={layoutView}
+                onViewModeChange={setLayoutView}
+                busy={busy}
+                t={t}
+                onLoadMore={
+                  layoutResult.hasMore && layoutResult.nextCursor ? onLoadMoreLayout : undefined
+                }
+              />
             ) : (
               <p className="chmcp-muted">
                 {t('layoutUnavailable')}: <code>{layoutResult.reason}</code>

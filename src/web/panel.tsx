@@ -26,6 +26,7 @@ import {
 } from './auto-refresh.ts';
 import { formatClockTime } from './format.ts';
 import { createTranslator, initialLanguage, persistLanguage, type Language, type MessageKey } from './i18n.ts';
+import { mergeLayoutPages } from './layout-visual.ts';
 import { HistoryTab } from './tabs/history-tab.tsx';
 import { McpTab } from './tabs/mcp-tab.tsx';
 import { OverviewTab } from './tabs/overview-tab.tsx';
@@ -87,10 +88,43 @@ export function App() {
   const [inspectedRecord, setInspectedRecord] = React.useState<Observation | null>(null);
   const [layoutResult, setLayoutResult] = React.useState<HistoryLayoutResult | null>(null);
 
-  // Monotonic epochs fence off stale background poll responses after logout or user actions.
+  // Monotonic epochs fence off stale background polls, inspector requests, and post-logout responses.
   const sessionEpochRef = React.useRef(0);
   const syncEpochRef = React.useRef(0);
+  const inspectorEpochRef = React.useRef(0);
+  const pendingActionsRef = React.useRef(0);
   const lastHistoryWatermarkRef = React.useRef<string | null>(null);
+
+  const beginBusy = React.useCallback(() => {
+    pendingActionsRef.current += 1;
+    setBusy(true);
+  }, []);
+
+  const endBusy = React.useCallback(() => {
+    pendingActionsRef.current = Math.max(0, pendingActionsRef.current - 1);
+    if (pendingActionsRef.current === 0) {
+      setBusy(false);
+    }
+  }, []);
+
+  const clearSessionState = React.useCallback(() => {
+    sessionEpochRef.current += 1;
+    syncEpochRef.current += 1;
+    inspectorEpochRef.current += 1;
+    clearAdminToken();
+    setAuthenticated(false);
+    setStatus(null);
+    setPermissions(null);
+    setLastUpdatedAtMs(null);
+    setCreatedToken(null);
+    setHistoryResult(null);
+    setInspectedRecord(null);
+    setLayoutResult(null);
+    setCursorStack([undefined]);
+    draftTouchedRef.current = false;
+    draftPlatformRef.current = null;
+    lastHistoryWatermarkRef.current = null;
+  }, []);
   const liveViewRef = React.useRef({
     tab,
     activeQuery,
@@ -142,23 +176,14 @@ export function App() {
   const handleError = React.useCallback(
     (err: unknown, fromLogin = false) => {
       if (err instanceof ApiError && err.status === 401) {
-        sessionEpochRef.current += 1;
-        syncEpochRef.current += 1;
-        clearAdminToken();
-        setAuthenticated(false);
-        setStatus(null);
-        setPermissions(null);
-        setLastUpdatedAtMs(null);
-        draftTouchedRef.current = false;
-        draftPlatformRef.current = null;
-        lastHistoryWatermarkRef.current = null;
+        clearSessionState();
         if (fromLogin) setAuthError(t('authInvalid'));
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
       setNotice({ text: message, tone: 'danger' });
     },
-    [t],
+    [clearSessionState, t],
   );
 
   const refreshAll = React.useCallback(
@@ -170,7 +195,7 @@ export function App() {
       }
       const sessionEpoch = sessionEpochRef.current;
       syncEpochRef.current += 1;
-      setBusy(true);
+      beginBusy();
       try {
         const [statusRes, leaseList] = await Promise.all([api.getStatus(), api.getLeases()]);
         if (sessionEpoch !== sessionEpochRef.current || !getAdminToken()) return;
@@ -200,16 +225,18 @@ export function App() {
           }
         }
       } catch (err) {
-        handleError(err, fromLogin);
+        if (fromLogin || sessionEpoch === sessionEpochRef.current) {
+          handleError(err, fromLogin);
+        }
       } finally {
-        setBusy(false);
+        endBusy();
       }
     },
-    [applyStatusResponse, handleError],
+    [applyStatusResponse, beginBusy, endBusy, handleError],
   );
 
   const pollOnce = React.useCallback(async () => {
-    if (!getAdminToken() || liveViewRef.current.busy) return;
+    if (!getAdminToken() || pendingActionsRef.current > 0 || liveViewRef.current.busy) return;
     const sessionEpoch = sessionEpochRef.current;
     const syncEpoch = syncEpochRef.current;
     const fetchLeases = liveViewRef.current.tab === 'mcp';
@@ -284,25 +311,30 @@ export function App() {
     return () => loop.stop();
   }, [readyForPolling, autoRefreshMs, pollOnce]);
 
-  const runAction = async (fn: () => Promise<void>) => {
+  const runAction = async (fn: (isCurrentSession: () => boolean) => Promise<void>) => {
+    const sessionEpoch = sessionEpochRef.current;
+    const isCurrentSession = () => sessionEpoch === sessionEpochRef.current && Boolean(getAdminToken());
     syncEpochRef.current += 1;
-    setBusy(true);
+    beginBusy();
     setNotice(null);
     try {
-      await fn();
+      await fn(isCurrentSession);
     } catch (err) {
-      handleError(err);
+      if (isCurrentSession()) {
+        handleError(err);
+      }
     } finally {
-      setBusy(false);
+      endBusy();
     }
   };
 
   const executeSearch = async (query: HistoryQuery, cursor: string | undefined, nextStack: (string | undefined)[]) => {
-    await runAction(async () => {
+    await runAction(async (isCurrentSession) => {
       const req: HistoryQuery = { ...query };
       if (cursor !== undefined) req.cursor = cursor;
       else delete req.cursor;
       const res = await api.searchHistory(req);
+      if (!isCurrentSession()) return;
       setActiveQuery(query);
       setCursorStack(nextStack);
       setHistoryResult(res);
@@ -334,18 +366,8 @@ export function App() {
   };
 
   const handleSignOut = () => {
-    sessionEpochRef.current += 1;
-    syncEpochRef.current += 1;
-    clearAdminToken();
-    setAuthenticated(false);
-    setStatus(null);
-    setPermissions(null);
-    setLastUpdatedAtMs(null);
-    setCreatedToken(null);
+    clearSessionState();
     setNotice(null);
-    draftTouchedRef.current = false;
-    draftPlatformRef.current = null;
-    lastHistoryWatermarkRef.current = null;
   };
 
   return (
@@ -607,27 +629,55 @@ export function App() {
                 const nextCursor = historyResult.nextCursor;
                 void executeSearch(activeQuery, nextCursor, [...cursorStack, nextCursor]);
               }}
-              onInspect={(eventId) =>
-                void runAction(async () => {
+              onInspect={(eventId) => {
+                const epoch = ++inspectorEpochRef.current;
+                void runAction(async (isCurrentSession) => {
                   const res = await api.readHistory(eventId);
+                  if (!isCurrentSession() || epoch !== inspectorEpochRef.current) return;
                   setLayoutResult(null);
                   setInspectedRecord(res.record);
-                })
-              }
-              onLoadLayout={(eventId) =>
-                void runAction(async () => {
-                  const res = await api.getHistoryLayout({ eventId });
+                });
+              }}
+              onLoadLayout={(eventId) => {
+                const epoch = ++inspectorEpochRef.current;
+                void runAction(async (isCurrentSession) => {
+                  const res = await api.getHistoryLayout({ eventId, maxNodes: 200 });
+                  if (!isCurrentSession() || epoch !== inspectorEpochRef.current) return;
                   setInspectedRecord(null);
                   setLayoutResult(res);
-                })
-              }
+                });
+              }}
+              onLoadMoreLayout={() => {
+                if (!layoutResult?.found || !layoutResult.hasMore || !layoutResult.nextCursor) return;
+                const { eventId, snapshotId, nextCursor } = layoutResult;
+                const epoch = inspectorEpochRef.current;
+                void runAction(async (isCurrentSession) => {
+                  const next = await api.getHistoryLayout({ eventId, maxNodes: 200, cursor: nextCursor });
+                  if (!isCurrentSession() || epoch !== inspectorEpochRef.current) return;
+                  if (!next.found) {
+                    setLayoutResult((prev) =>
+                      prev?.found && prev.eventId === eventId && prev.snapshotId === snapshotId
+                        ? next
+                        : prev,
+                    );
+                    return;
+                  }
+                  setLayoutResult((prev) =>
+                    prev?.found && prev.eventId === eventId && prev.snapshotId === snapshotId
+                      ? mergeLayoutPages(prev, next)
+                      : prev,
+                  );
+                });
+              }}
               onCloseInspector={() => {
+                inspectorEpochRef.current += 1;
                 setInspectedRecord(null);
                 setLayoutResult(null);
               }}
               onOpenSource={(eventId) =>
-                void runAction(async () => {
+                void runAction(async (isCurrentSession) => {
                   const res = await api.openSource({ eventId });
+                  if (!isCurrentSession()) return;
                   setNotice({
                     text: `${res.outcome}: ${res.reason}`,
                     tone: res.outcome === 'activated' ? 'info' : 'warn',
@@ -635,9 +685,11 @@ export function App() {
                 })
               }
               onForgetOlderThan={(beforeMs) =>
-                void runAction(async () => {
+                void runAction(async (isCurrentSession) => {
                   const res = await api.forgetHistory({ beforeMs });
                   const statusRes = await api.getStatus({ includePermissions: false });
+                  if (!isCurrentSession()) return;
+                  inspectorEpochRef.current += 1;
                   setStatus(statusRes.status);
                   setLastUpdatedAtMs(Date.now());
                   setInspectedRecord(null);
@@ -648,6 +700,7 @@ export function App() {
                   });
                   if (statusRes.status.storage) {
                     const searchRes = await api.searchHistory(activeQuery);
+                    if (!isCurrentSession()) return;
                     setCursorStack([undefined]);
                     setHistoryResult(searchRes);
                     lastHistoryWatermarkRef.current = storageWatermarkOf(statusRes.status.storage);
@@ -658,9 +711,11 @@ export function App() {
                 })
               }
               onForgetAll={() =>
-                void runAction(async () => {
+                void runAction(async (isCurrentSession) => {
                   const res = await api.forgetHistory({ all: true });
                   const statusRes = await api.getStatus({ includePermissions: false });
+                  if (!isCurrentSession()) return;
+                  inspectorEpochRef.current += 1;
                   setStatus(statusRes.status);
                   setLastUpdatedAtMs(Date.now());
                   setHistoryResult(null);
