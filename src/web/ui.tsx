@@ -7,6 +7,8 @@ import { Radio as RadioPrimitive } from '@base-ui/react/radio';
 import { RadioGroup as RadioGroupPrimitive } from '@base-ui/react/radio-group';
 import { Switch as SwitchPrimitive } from '@base-ui/react/switch';
 import { Tabs } from '@base-ui/react/tabs';
+import { Toggle as TogglePrimitive } from '@base-ui/react/toggle';
+import { ToggleGroup as ToggleGroupPrimitive } from '@base-ui/react/toggle-group';
 
 export { Tabs };
 
@@ -225,5 +227,63 @@ export function CollapsibleSection({ title, defaultOpen = false, children }: Col
       </CollapsiblePrimitive.Trigger>
       <CollapsiblePrimitive.Panel className="chmcp-collapsible-panel">{children}</CollapsiblePrimitive.Panel>
     </CollapsiblePrimitive.Root>
+  );
+}
+
+export type SegmentedOption<V extends string = string> = {
+  value: V;
+  label: React.ReactNode;
+};
+
+type SegmentedControlProps<V extends string> = {
+  value: V;
+  onChange: (value: V) => void;
+  options: SegmentedOption<V>[];
+  ariaLabel: string;
+  className?: string | undefined;
+};
+
+export function SegmentedControl<V extends string>({
+  value,
+  onChange,
+  options,
+  ariaLabel,
+  className,
+}: SegmentedControlProps<V>) {
+  const groupValue = React.useMemo(() => [value], [value]);
+  const activeIndex = Math.max(
+    0,
+    options.findIndex((opt) => opt.value === value),
+  );
+  return (
+    <ToggleGroupPrimitive
+      value={groupValue}
+      onValueChange={(next, eventDetails) => {
+        const picked = next[0];
+        if (picked === undefined) {
+          eventDetails.cancel();
+          return;
+        }
+        if (picked !== value) {
+          onChange(picked as V);
+        }
+      }}
+      multiple={false}
+      aria-label={ariaLabel}
+      className={cx('chmcp-segmented', className)}
+      style={
+        {
+          '--chmcp-seg-count': String(Math.max(1, options.length)),
+          '--chmcp-seg-index': String(activeIndex),
+        } as React.CSSProperties
+      }
+    >
+      <span className="chmcp-segmented-thumb" aria-hidden="true" />
+      {options.map((opt) => (
+        <TogglePrimitive key={opt.value} value={opt.value} className="chmcp-segmented-item">
+          {opt.label}
+        </TogglePrimitive>
+      ))}
+    </ToggleGroupPrimitive>
   );
 }
