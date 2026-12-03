@@ -195,8 +195,8 @@ final class InputTextCapture {
 
     private func activeChecks(_ stage: InputDebugTrace.Stage, event: InputTextEventMetadata? = nil, targetPid: Int32? = nil) -> InputDebugTrace.Reason? {
         guard active else { trace(stage, .inactive, event: event, targetPid: targetPid); return .inactive }
-        guard let tap, tap.isValidAndEnabled else { trace(stage, .tapDisabled, event: event, targetPid: targetPid); return .tapDisabled }
         guard CGPreflightListenEventAccess() else { trace(stage, .permissionUnavailable, event: event, targetPid: targetPid); fail("input-monitoring-required"); return .permissionUnavailable }
+        guard let tap, tap.isValidAndEnabled else { trace(stage, .tapDisabled, event: event, targetPid: targetPid); return .tapDisabled }
         guard !IsSecureEventInputEnabled() else { trace(stage, .secureInputActive, event: event, targetPid: targetPid); suppressSecureInput(); return .secureInputActive }
         guard !secureInputBlocked else { invalidate(); return .secureInputActive }
         return nil

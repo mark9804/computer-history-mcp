@@ -58,6 +58,7 @@ final class WorkerDeadline: @unchecked Sendable {
     private var deadline: Int64
     private var stage: Int64 = 0
     private var inRequestDeadline = false
+    private var inputFailed = false
     private var readId: Int64 = 0
     private var operation: WorkerOperation?
     private var operationStart: Int64 = 0
@@ -89,12 +90,22 @@ final class WorkerDeadline: @unchecked Sendable {
 
     func beginRequest(_ value: Int64) {
         lock.lock(); defer { lock.unlock() }
-        deadline = value; inRequestDeadline = true; stage = 1
+        deadline = value; inRequestDeadline = !inputFailed; stage = 1
         readId = 0; operation = nil; operationStart = 0; index = -1
         if value < scheduledFireMs {
             scheduledFireMs = value
             onScheduleTimer?(value)
         }
+    }
+
+    /// Ensures the background watchdog can never exit with `sessionReadDeadlineExit` (76)
+    /// once an input listener failure has been observed on the main thread.
+    func markInputFailure(now: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        inputFailed = true
+        inRequestDeadline = false
+        let extended = max(deadline, now + 5_500)
+        deadline = extended
     }
 
     func phase(_ value: Int64) {
@@ -119,7 +130,7 @@ final class WorkerDeadline: @unchecked Sendable {
                 operation: operation?.rawValue ?? 0,
                 elapsedMs: operation == nil ? 0 : max(0, now - operationStart),
                 index: index,
-                inRequestDeadline: inRequestDeadline
+                inRequestDeadline: inRequestDeadline && !inputFailed
             )
         }
         let nextTarget = max(now + 5, deadline)
@@ -130,7 +141,7 @@ final class WorkerDeadline: @unchecked Sendable {
 
     func watchdogSnapshot(_ now: Int64) -> (expired: Bool, phase: Int64, remaining: Int64, readId: Int64, operation: Int64, elapsedMs: Int64, index: Int64, inRequestDeadline: Bool) {
         lock.lock(); defer { lock.unlock() }
-        return (now >= deadline, stage, deadline - now, readId, operation?.rawValue ?? 0, operation == nil ? 0 : max(0, now - operationStart), index, inRequestDeadline)
+        return (now >= deadline, stage, deadline - now, readId, operation?.rawValue ?? 0, operation == nil ? 0 : max(0, now - operationStart), index, inRequestDeadline && !inputFailed)
     }
 
     func snapshot(_ now: Int64) -> (expired: Bool, phase: Int64, remaining: Int64, readId: Int64, operation: Int64, elapsedMs: Int64, index: Int64) {
@@ -278,6 +289,9 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
     var revision: Int64?
     var idleUntil = clock.monotonicMs + 5_000
     let session = AXWorkerSession()
+    session.onInputFailure = {
+        watchdogDeadline.markInputFailure(now: clock.monotonicMs)
+    }
     if CollectorDebugTrace.enabled {
         session.debugProgress = { readId, operation, index in
             watchdogDeadline.progress(readId: readId, operation: operation, index: index, nowMs: clock.monotonicMs)
@@ -289,6 +303,56 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
     var fatalSent = false
     var secureSent = false
     let launchToken = ProcessInfo.processInfo.environment["COMPUTER_HISTORY_WORKER_TOKEN"] ?? ""
+    func beginRetirement(retireToken: String, sessionToken: JSONValue?) -> Int32? {
+        guard sessionToken == .string(launchToken), retireToken.count == 36 else { return 64 }
+        // Preserve explicit listener failure precedence over retirement ACK.
+        if session.inputFailure != nil {
+            watchdogDeadline.markInputFailure(now: clock.monotonicMs)
+            return nil
+        }
+        watchdogDeadline.beginIdle(clock.monotonicMs + 5_500, phase: 2)
+        WorkerProgress.finishRequest()
+        WorkerProgress.stage(operation: .retire)
+        retirementStarted = clock.monotonicMs
+        // Extend idle deadline so partial retire ACK writes near the 60s
+        // idle edge are never truncated before flushing to the parent.
+        idleUntil = max(idleUntil, clock.monotonicMs + 5_000)
+        CollectorDebugTrace.record("session-retire-received")
+        let healthy = session.retireHealthy()
+        CollectorDebugTrace.record("session-retire", numbers: ["elapsedMs": clock.monotonicMs - retirementStarted!], flags: ["healthy": healthy], stack: !healthy)
+        let ack = JSONValue.object(["retired": .string(retireToken), "sessionToken": .string(launchToken), "inputHealthy": .bool(healthy)])
+        guard var encoded = try? ack.canonicalData() else { return 70 }
+        encoded.append(10); output = encoded; outputTrace.replace(); retireAfterOutput = true
+        return nil
+    }
+
+    /// Checks already-buffered stdin bytes first and then performs a bounded
+    /// non-blocking drain of `STDIN_FILENO` for a queued `retire` command.
+    /// Does not consume non-retire frames or exit on EOF so an expired read
+    /// without a queued `retire` preserves its exact deadline-exit behavior.
+    func consumeQueuedRetireIfPresent() -> (handled: Bool, exitCode: Int32?) {
+        for _ in 0..<4 {
+            let n = Darwin.read(STDIN_FILENO, &readChunk, readChunk.count)
+            let err = errno
+            if n > 0 {
+                guard bytes.count + n <= 65_536 else { return (true, 64) }
+                bytes.append(contentsOf: readChunk.prefix(n))
+            } else if n < 0 && err == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+        guard let newline = bytes.firstIndex(of: 10) else { return (false, nil) }
+        let frame = Data(bytes[..<newline])
+        guard let command = try? JSONValue.parse(frame),
+              let retireToken = command["retire"]?.stringValue else {
+            return (false, nil)
+        }
+        bytes.removeSubrange(...newline)
+        return (true, beginRetirement(retireToken: retireToken, sessionToken: command["sessionToken"]))
+    }
+
     while getppid() == parent, clock.monotonicMs < idleUntil {
         watchdogDeadline.beginIdle(clock.monotonicMs + 5_500)
         let count = Darwin.read(STDIN_FILENO, &readChunk, readChunk.count)
@@ -308,22 +372,12 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
             }
             deferredResponseTrace.removeAll(keepingCapacity: true)
         }
-        if output.isEmpty, !retireAfterOutput, let newline = bytes.firstIndex(of: 10) {
+        if output.isEmpty, !retireAfterOutput, session.inputFailure == nil, let newline = bytes.firstIndex(of: 10) {
             let frame = Data(bytes[..<newline]); bytes.removeSubrange(...newline)
             if let command = try? JSONValue.parse(frame), let retireToken = command["retire"]?.stringValue {
-                guard command["sessionToken"] == .string(launchToken), retireToken.count == 36 else { return 64 }
-                WorkerProgress.finishRequest()
-                WorkerProgress.stage(operation: .retire)
-                retirementStarted = clock.monotonicMs
-                // Extend idle deadline so partial retire ACK writes near the 60s
-                // idle edge are never truncated before flushing to the parent.
-                idleUntil = max(idleUntil, clock.monotonicMs + 5_000)
-                CollectorDebugTrace.record("session-retire-received")
-                let healthy = session.retireHealthy()
-                CollectorDebugTrace.record("session-retire", numbers: ["elapsedMs": clock.monotonicMs - retirementStarted!], flags: ["healthy": healthy], stack: !healthy)
-                let ack = JSONValue.object(["retired": .string(retireToken), "sessionToken": .string(launchToken), "inputHealthy": .bool(healthy)])
-                guard var encoded = try? ack.canonicalData() else { return 70 }
-                encoded.append(10); output = encoded; outputTrace.replace(); retireAfterOutput = true
+                if let exitCode = beginRetirement(retireToken: retireToken, sessionToken: command["sessionToken"]) {
+                    return exitCode
+                }
             } else {
             guard let json = try? JSONValue.parse(frame),
                   let request = try? JSONDecoder().decode(ReadTicket.self, from: json.canonicalData()),
@@ -340,36 +394,51 @@ func runSessionWorker(_ options: CLIOptions) -> Int32 {
             let readStarted = clock.monotonicMs
             var result = session.read(request)
             let readEnded = debugRequestId == nil ? nil : clock.monotonicMs
-            watchdogDeadline.phase(2)
-            WorkerProgress.stage(operation: .postReadPoll)
-            session.poll()
-            let postReadPollEnded = debugRequestId == nil ? nil : clock.monotonicMs
-            if session.secureInputDetected {
-                result = ReadResult(token: request.token, reason: "secure-input-active", captureStartMs: clock.unixMs, captureEndMs: clock.unixMs)
+            if session.inputFailure != nil {
+                watchdogDeadline.markInputFailure(now: clock.monotonicMs)
             }
-            if clock.monotonicMs - readStarted > 500 || request.deadlineMonotonicMs - clock.monotonicMs < 100 {
-                var numbers = ["elapsedMs": clock.monotonicMs - readStarted, "readRemainingMs": request.deadlineMonotonicMs - clock.monotonicMs]
-                if let debugRequestId { numbers["requestId"] = debugRequestId }
-                CollectorDebugTrace.record("session-read-end", numbers: numbers)
+            // If parent already queued `retire` while `session.read` was running,
+            // disarm the request watchdog immediately, discard the stale read result,
+            // and answer the retirement handshake instead of self-exiting 76 in phase 2.
+            let queuedRetire = consumeQueuedRetireIfPresent()
+            if let exitCode = queuedRetire.exitCode { return exitCode }
+            if !queuedRetire.handled {
+                watchdogDeadline.phase(2)
+                WorkerProgress.stage(operation: .postReadPoll)
+                session.poll()
+                if session.inputFailure != nil {
+                    watchdogDeadline.markInputFailure(now: clock.monotonicMs)
+                }
+                let postReadPollEnded = debugRequestId == nil ? nil : clock.monotonicMs
+                if session.secureInputDetected {
+                    result = ReadResult(token: request.token, reason: "secure-input-active", captureStartMs: clock.unixMs, captureEndMs: clock.unixMs)
+                }
+                if clock.monotonicMs - readStarted > 500 || request.deadlineMonotonicMs - clock.monotonicMs < 100 {
+                    var numbers = ["elapsedMs": clock.monotonicMs - readStarted, "readRemainingMs": request.deadlineMonotonicMs - clock.monotonicMs]
+                    if let debugRequestId { numbers["requestId"] = debugRequestId }
+                    CollectorDebugTrace.record("session-read-end", numbers: numbers)
+                }
+                if session.inputFailure == nil {
+                    guard clock.monotonicMs < request.deadlineMonotonicMs else {
+                        CollectorDebugTrace.record("session-read-deadline", stack: true)
+                        return session.isInputHealthyForDeadlineExit ? sessionReadDeadlineExit : 70
+                    }
+                    guard getppid() == parent else { CollectorDebugTrace.record("session-parent-lost", stack: true); return 70 }
+                    watchdogDeadline.phase(2)
+                    let encodeStarted = debugRequestId == nil ? nil : clock.monotonicMs
+                    WorkerProgress.stage(operation: .responseEncode)
+                    guard var encoded = try? JSONEncoder().encode(result), encoded.count < 65_500 else { CollectorDebugTrace.record("session-response-encode", stack: true); return 70 }
+                    encoded.append(10); output = encoded
+                    if let debugRequestId, let readEnded, let postReadPollEnded, let encodeStarted {
+                        let readyMs = clock.monotonicMs
+                        outputTrace.replace(PendingReadResponseTrace(requestId: debugRequestId, readId: session.debugReadId,
+                            deadlineMs: request.deadlineMonotonicMs, readMs: readEnded - readStarted,
+                            postReadPollMs: postReadPollEnded - readEnded, encodeMs: readyMs - encodeStarted,
+                            frameBytes: Int64(encoded.count), readyMs: readyMs))
+                    } else { outputTrace.replace() }
+                    idleUntil = clock.monotonicMs + 60_000
+                }
             }
-            guard clock.monotonicMs < request.deadlineMonotonicMs else {
-                CollectorDebugTrace.record("session-read-deadline", stack: true)
-                return session.inputFailure == nil ? sessionReadDeadlineExit : 70
-            }
-            guard getppid() == parent else { CollectorDebugTrace.record("session-parent-lost", stack: true); return 70 }
-            watchdogDeadline.phase(2)
-            let encodeStarted = debugRequestId == nil ? nil : clock.monotonicMs
-            WorkerProgress.stage(operation: .responseEncode)
-            guard var encoded = try? JSONEncoder().encode(result), encoded.count < 65_500 else { CollectorDebugTrace.record("session-response-encode", stack: true); return 70 }
-            encoded.append(10); output = encoded
-            if let debugRequestId, let readEnded, let postReadPollEnded, let encodeStarted {
-                let readyMs = clock.monotonicMs
-                outputTrace.replace(PendingReadResponseTrace(requestId: debugRequestId, readId: session.debugReadId,
-                    deadlineMs: request.deadlineMonotonicMs, readMs: readEnded - readStarted,
-                    postReadPollMs: postReadPollEnded - readEnded, encodeMs: readyMs - encodeStarted,
-                    frameBytes: Int64(encoded.count), readyMs: readyMs))
-            } else { outputTrace.replace() }
-            idleUntil = clock.monotonicMs + 60_000
             }
         }
         watchdogDeadline.phase(3)

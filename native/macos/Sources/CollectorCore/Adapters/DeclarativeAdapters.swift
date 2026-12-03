@@ -27,7 +27,7 @@ public struct DeclarativeAdapter: AppAdapter, Equatable {
         staticTextProbe: .standard,
         preferredRoles: ["AXTextArea", "AXTextField", "AXStaticText", "AXWebArea"],
         ignoredRoles: ["AXMenuBar", "AXMenu", "AXScrollBar"],
-        pageSize: 8,
+        pageSize: 16,
         maxNodeTextUnits: 128
     ))
 

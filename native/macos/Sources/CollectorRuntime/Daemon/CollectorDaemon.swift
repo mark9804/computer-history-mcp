@@ -103,6 +103,7 @@ final class CollectorDaemon {
         worker.menuAction = { [weak engine] record in engine?.menuAction(record) }
         worker.menuTracking = { [weak engine] active in engine?.workerMenuTracking(active) }
         worker.readDeadlineReached = { [weak engine] ticket in engine?.workerReadDeadlineReached(ticket) }
+        worker.retiringReadDeadlineReached = { [weak engine] ticket in engine?.workerRetiringReadDeadlineReached(ticket) }
         worker.inputDisabled = { [weak engine] reason in engine?.inputSessionUnavailable(reason) }
         worker.secureInput = { [weak engine, weak environment] in
             environment?.noteExternalDesktopBoundary()

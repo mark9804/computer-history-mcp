@@ -326,4 +326,195 @@ final class SnapshotDeduplicationTests: XCTestCase {
             XCTAssertThrowsError(try validator.encodeFrame(frame)) // Invalid initial blanks are never hidden.
         }
     }
+
+    func testIdleReconciliationBackoffStepsUpGentlyAndResetsImmediatelyOnUserInputOrChange() throws {
+        let h = try start(), baseline = SurfaceBaseline()
+        let app = ApplicationIdentity(applicationId: "test.allowed", processId: 42, processStartTime: "birth")
+
+        // Poll 1 (initial emit): base 1000ms.
+        h.engine.complete(try reply(h, baseline: baseline))
+        XCTAssertEqual(h.env.launched.count, 1)
+
+        // Poll 2 (1st unchanged): keeps warm 1x (1000ms).
+        h.clock.advance(1_000); h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 2)
+        h.engine.complete(try reply(h, baseline: baseline))
+
+        // Poll 3 (2nd unchanged): launches at +1000ms, then steps up to 2x (2000ms).
+        h.clock.advance(1_000); h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 3)
+        h.engine.complete(try reply(h, baseline: baseline))
+        h.clock.advance(1_999); h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 3, "Must wait full 2x interval after 2nd unchanged poll")
+        h.clock.advance(1); h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 4)
+
+        // Poll 4 (3rd unchanged): steps up to 3x (3000ms).
+        h.engine.complete(try reply(h, baseline: baseline))
+        h.clock.advance(2_999); h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 4)
+        h.clock.advance(1); h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 5)
+
+        // Poll 5 (4th unchanged): steps up to 4x cap (4000ms).
+        h.engine.complete(try reply(h, baseline: baseline))
+        h.clock.advance(3_999); h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 5)
+        h.clock.advance(1); h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 6)
+
+        // Poll 6 (5th unchanged): remains capped at 4000ms.
+        h.engine.complete(try reply(h, baseline: baseline))
+
+        // User input arriving 1500ms into a 4000ms backoff resets streak AND pulls
+        // nextRead forward to now (since now >= lastRead + 1000ms).
+        h.clock.advance(1_500)
+        h.engine.inputActivity(.init(application: app, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 7, "User input past base interval must wake reconciliation immediately")
+
+        // After reset, completing unchanged returns to warm 1x (1000ms), not 4000ms.
+        h.engine.complete(try reply(h, baseline: baseline))
+        h.clock.advance(1_000); h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 8)
+
+        // Advance back into 2x backoff (2nd unchanged poll), then send user input
+        // only 300ms after completion -> pulls nextRead forward to lastRead + 1000ms (not 0ms).
+        h.engine.complete(try reply(h, baseline: baseline))
+        h.clock.advance(300)
+        h.engine.inputActivity(.init(application: app, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 8, "Input within base spacing respects base 1000ms floor")
+        h.clock.advance(700); h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 9, "Backed-off schedule must pull forward to base 1000ms")
+
+        // User input arriving WHILE a read is in flight prevents that read from stepping up backoff.
+        h.engine.inputActivity(.init(application: app, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.engine.complete(try reply(h, baseline: baseline))
+        h.clock.advance(1_000); h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 10)
+        // Complete unchanged (1st post-input unchanged -> still 1x), then content change resets again.
+        h.engine.complete(try reply(h, baseline: baseline))
+        h.clock.advance(1_000); h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 11)
+        h.engine.complete(try reply(h, baseline: baseline, text: "Changed"))
+        h.clock.advance(1_000); h.engine.tick()
+        XCTAssertEqual(h.env.launched.count, 12)
+    }
+
+    func testIdleReconciliationBackoffNeverStretchesSlowConfiguredSampleInterval() throws {
+        let h = Harness(fixture: false); h.env.inputAvailable = true
+        let policy = CapturePolicy(inputActivity: true, sampleIntervalMs: 5_000, axCompatibility: true, captureScope: "window")
+        h.engine.receive(.object(["protocolVersion": j(1), "type": .string("configure"), "requestId": .string("config"),
+            "ownerId": .string("owner"), "instanceId": .string("instance"), "policyRevision": j(1),
+            "policy": try JSONValue.parse(JSONEncoder().encode(policy))]))
+        h.control("start", lease: 30_000); h.clock.advance(51); h.engine.tick()
+        let baseline = SurfaceBaseline()
+        for expected in 1...4 {
+            XCTAssertEqual(h.env.launched.count, expected)
+            h.engine.complete(try reply(h, baseline: baseline))
+            h.clock.advance(5_000); h.engine.tick()
+        }
+        XCTAssertEqual(h.env.launched.count, 5, "sampleIntervalMs >= 4000ms must stay at exact configured cadence")
+    }
+
+    func testIdleBackoffRespectsTransientChannelLossMenuActionBackpressureAndFixtureMode() throws {
+        // Subcase 1: Transient channel absence (text disappears while surface stays identical)
+        // clears cached text baseline and must NOT step up idle backoff.
+        do {
+            let h = try start(), baseline = SurfaceBaseline()
+            h.engine.complete(try reply(h, baseline: baseline)) // Poll 1: emit
+            h.clock.advance(1_000); h.engine.tick()
+            h.engine.complete(try reply(h, baseline: baseline)) // Poll 2: 1st unchanged (streak 1 -> 1x)
+            h.clock.advance(1_000); h.engine.tick()
+            var missingText = try reply(h, baseline: baseline)
+            missingText.text = nil // Transient text absence clears lastText while surface is unchanged.
+            h.engine.complete(missingText)
+            h.clock.advance(1_000); h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, 4, "Transient channel loss must keep 1x cadence, not back off to 2x")
+        }
+
+        // Subcase 2: Rejected `inputActivity` (stale timestamp / excluded app) must not reset
+        // backoff, while admitted `menuAction`, `reportBackpressure`, and `workerSubmitDirty` do.
+        do {
+            let h = Harness(fixture: false); h.env.inputAvailable = true
+            let policy = CapturePolicy(inputActivity: true, axCompatibility: true, captureScope: "window", selectionCapture: true, menuActions: true)
+            h.engine.receive(.object(["protocolVersion": j(1), "type": .string("configure"), "requestId": .string("config"),
+                "ownerId": .string("owner"), "instanceId": .string("instance"), "policyRevision": j(1),
+                "policy": try JSONValue.parse(JSONEncoder().encode(policy))]))
+            h.control("start", lease: 30_000); h.clock.advance(51); h.engine.tick()
+            let baseline = SurfaceBaseline()
+            let app = ApplicationIdentity(applicationId: "test.allowed", processId: 42, processStartTime: "birth")
+
+            // Ramp into 2x backoff (2000ms).
+            h.engine.complete(try reply(h, baseline: baseline))
+            h.clock.advance(1_000); h.engine.tick()
+            h.engine.complete(try reply(h, baseline: baseline))
+            h.clock.advance(1_000); h.engine.tick()
+            h.engine.complete(try reply(h, baseline: baseline))
+
+            // Rejected inputActivity samples at +1200ms must not reset or accelerate the 2000ms backoff.
+            h.clock.advance(1_200)
+            h.engine.inputActivity(.init(application: app, category: .pointerRelease, callbackTimeMs: h.clock.unixMs - 500))
+            h.engine.inputActivity(.init(
+                application: ApplicationIdentity(applicationId: "com.1password.1password", processId: 99, processStartTime: "other"),
+                category: .pointerRelease,
+                callbackTimeMs: h.clock.unixMs
+            ))
+            h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, 3, "Rejected inputActivity must not reset idle backoff")
+
+            // Admitted menuAction at +1200ms resets backoff and wakes immediately.
+            h.engine.menuAction(MenuActionRecord(
+                application: app,
+                path: ["File", "Save"],
+                truncated: false,
+                observedAtMs: h.clock.unixMs,
+                privateState: "normal",
+                captureEpoch: h.engine.captureEpoch,
+                foregroundGeneration: h.engine.foregroundGeneration,
+                focusGeneration: h.engine.focusGeneration,
+                policyRevision: h.engine.policyRevision,
+                fieldSecurity: "strict"
+            ))
+            h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, 4, "Admitted menuAction must reset backoff and pull nextRead forward")
+
+            // Backpressure resets streak so next completion re-baselines at 1x.
+            h.engine.complete(try reply(h, baseline: baseline))
+            h.engine.reportBackpressure()
+            h.clock.advance(1_000); h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, 5)
+            h.engine.complete(try reply(h, baseline: baseline))
+            h.clock.advance(1_000); h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, 6)
+
+            // workerSubmitDirty wakes immediately from backed-off schedule into focused fast read.
+            h.engine.complete(try reply(h, baseline: baseline))
+            h.clock.advance(1_000); h.engine.tick()
+            h.engine.complete(try reply(h, baseline: baseline)) // streak 2 -> 2000ms
+            h.clock.advance(200)
+            h.engine.workerSubmitDirty()
+            h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, 8)
+            XCTAssertEqual(h.engine.outstanding?.focusedFastOnly, true)
+        }
+
+        // Subcase 3: Fixture mode never steps up idle backoff.
+        do {
+            let h = Harness(fixture: true); h.env.inputAvailable = true
+            let policy = CapturePolicy(inputActivity: true, sampleIntervalMs: 1_000, axCompatibility: true, captureScope: "window")
+            h.engine.receive(.object(["protocolVersion": j(1), "type": .string("configure"), "requestId": .string("config"),
+                "ownerId": .string("owner"), "instanceId": .string("instance"), "policyRevision": j(1),
+                "policy": try JSONValue.parse(JSONEncoder().encode(policy))]))
+            h.control("start", lease: 30_000); h.clock.advance(51); h.engine.tick()
+            let baseline = SurfaceBaseline()
+            for expected in 1...4 {
+                XCTAssertEqual(h.env.launched.count, expected)
+                h.engine.complete(try reply(h, baseline: baseline))
+                h.clock.advance(1_000); h.engine.tick()
+            }
+            XCTAssertEqual(h.env.launched.count, 5, "fixture mode must stay at exact base cadence")
+        }
+    }
 }

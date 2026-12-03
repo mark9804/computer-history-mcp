@@ -28,7 +28,12 @@ final class AXWorkerSession {
     private(set) var submitDirty = false
     private(set) var invalidatedFocus = false
     private var focusInvalidationSerial: UInt64 = 0
-    var inputFailure: String?
+    var inputFailure: String? {
+        didSet {
+            if inputFailure != nil { onInputFailure?() }
+        }
+    }
+    var onInputFailure: (() -> Void)?
     private(set) var secureInputDetected = false
     private var inputGaps: [String] = []
     private var retiringForProcessExit = false
@@ -102,6 +107,14 @@ final class AXWorkerSession {
     var hasPendingMenuFrame: Bool { menuPipeline.hasPendingFrame }
     var hasPendingDisabledGrace: Bool { menuPipeline.hasPendingDisabledGrace }
     var hasActiveTap: Bool { input?.isListening == true || menuPipeline.hasActiveMonitor || menuPipeline.hasPendingDisabledGrace }
+    /// Only allow `sessionReadDeadlineExit` (76) when the input listener is either
+    /// unattempted or demonstrably healthy, preventing an unhealthy tap from masquerading
+    /// as a recoverable read timeout.
+    var isInputHealthyForDeadlineExit: Bool {
+        guard inputFailure == nil else { return false }
+        if let input { return input.isHealthy }
+        return !inputAttempted
+    }
 
     /// Returns the next monotonic wait ceiling (in milliseconds) needed for buffered
     /// input flush or periodic tap health checks so the worker run loop can sleep
@@ -491,6 +504,7 @@ final class AXWorkerSession {
             return result
         }
         currentTicket = ticket
+        if ticket.policy.inputText == true, let inputFailure { return failure(inputFailure) }
         guard !secureInputDetected else { return failure("secure-input-active") }
         guard desktopReadable() else { return failure(secureInputDetected ? "secure-input-active" : "desktop-unavailable", .desktopUnavailable) }
         guard !WorkerProgress.withValue(api: .isSecureEventInputEnabled, { IsSecureEventInputEnabled() }) else { suppressSecureInput(); return failure("secure-input-active", .secureField) }

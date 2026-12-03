@@ -67,8 +67,15 @@ final class AXFieldProvider: TextFieldProvider {
     private var windowBoundaryFailed = false
     private var ownershipBoundaryFailed = false
     private var surfaceFailures = SurfaceReadDiagnostics()
+    private struct VerifiedApplicationKey: Equatable {
+        let processId: pid_t
+        let bundleId: String
+        let launchTimeInterval: TimeInterval
+    }
+
     var requiredSurfaceBoundary = false
     private var boundaryDiagnostic: AXBoundaryDiagnostic?
+    private var verifiedApplicationKey: VerifiedApplicationKey?
 
     var field: AXUIElement? {
         if case .focused(let element, _, _) = anchor { return element }
@@ -202,12 +209,29 @@ final class AXFieldProvider: TextFieldProvider {
             secureInput()
             return nil
         }
-        guard let current = WorkerProgress.withValue(api: .frontmostApplication, { NSWorkspace.shared.frontmostApplication }),
-              AppIdentityGate.permittedApplication(current, policy: policy),
-              let identity = WorkerProgress.withValue(api: .applicationIdentity, { AppIdentityGate.identity(current) }) else { return nil }
+        guard let current = WorkerProgress.withValue(api: .frontmostApplication, { NSWorkspace.shared.frontmostApplication }) else {
+            return nil
+        }
+        if let verified = verifiedApplicationKey,
+           current.processIdentifier == verified.processId,
+           current.bundleIdentifier == verified.bundleId,
+           current.launchDate?.timeIntervalSince1970 == verified.launchTimeInterval {
+            return expected
+        }
+        guard AppIdentityGate.permittedApplication(current, policy: policy),
+              let identity = WorkerProgress.withValue(api: .applicationIdentity, { AppIdentityGate.identity(current) }) else {
+            return nil
+        }
         guard identity == expected else {
             boundaryDiagnostic?.note(.boundaryMismatch)
             return nil
+        }
+        if let bundleId = current.bundleIdentifier, let launchDate = current.launchDate {
+            verifiedApplicationKey = VerifiedApplicationKey(
+                processId: current.processIdentifier,
+                bundleId: bundleId,
+                launchTimeInterval: launchDate.timeIntervalSince1970
+            )
         }
         return expected
     }
@@ -267,10 +291,7 @@ final class AXFieldProvider: TextFieldProvider {
         return true
     }
 
-    func metadata(_ element: AXUIElement) -> AXMetadataBatch.Snapshot {
-        let snapshot = AXMetadataBatch.read(element: element, permit: {
-            self.permitCall(on: element, attributeCost: AXMetadataBatch.requestCost)
-        })
+    private func recordMetadataDiagnostics(_ snapshot: AXMetadataBatch.Snapshot) {
         if requiredSurfaceBoundary && snapshot.hasSensitiveEvidence {
             noteSurfaceFailure(.securityExcluded)
         }
@@ -283,6 +304,21 @@ final class AXFieldProvider: TextFieldProvider {
         boundaryDiagnostic?.noteAttribute(snapshot.subroleStatus)
         boundaryDiagnostic?.noteAttribute(snapshot.protectedStatus)
         if snapshot.hasSensitiveEvidence { boundaryDiagnostic?.note(.securityExcluded) }
+    }
+
+    func metadata(_ element: AXUIElement) -> AXMetadataBatch.Snapshot {
+        let snapshot = AXMetadataBatch.read(element: element, permit: {
+            self.permitCall(on: element, attributeCost: AXMetadataBatch.requestCost)
+        })
+        recordMetadataDiagnostics(snapshot)
+        return snapshot
+    }
+
+    func securityMetadata(_ element: AXUIElement) -> AXMetadataBatch.Snapshot {
+        let snapshot = AXMetadataBatch.readSecurity(element: element, permit: {
+            self.permitCall(on: element, attributeCost: AXMetadataBatch.requestCost)
+        })
+        recordMetadataDiagnostics(snapshot)
         return snapshot
     }
 
@@ -536,9 +572,22 @@ final class AXFieldProvider: TextFieldProvider {
         )
     }
 
+    /// Reads the local `pid_t` stored in an `AXUIElement` handle without Mach IPC.
+    /// Exempt from `ReadBudget` call charges and `AXUIElementSetMessagingTimeout`
+    /// while still enforcing stage deadlines and text-budget aborts.
     private func readBoundaryPID(_ element: AXUIElement) -> pid_t? {
+        let stageDeadline = currentDeadlineMs
+        let now = SystemCollectorClock().monotonicMs
+        guard boundaryBeforeDeadline() else {
+            if now >= stageDeadline, activeSurfaceSession?.activeSurfaceContext != nil || activeBudget != nil {
+                noteSurfaceFailure(.timeBudget)
+            }
+            return nil
+        }
+        guard !sampleTextBudget.textViolated, activeSurfaceSession?.activeSurfaceContext?.isAborted != true else {
+            return nil
+        }
         var pid: pid_t = 0
-        guard permitCall(on: element) else { return nil }
         let status = NativeOperation.getPid(element, &pid)
         guard status == .success else {
             boundaryDiagnostic?.note(.boundaryAXFailed)
@@ -565,7 +614,7 @@ final class AXFieldProvider: TextFieldProvider {
     private func verifyOwnershipWindow(_ element: AXUIElement, fatalOnFailure: Bool = true) -> Bool {
         let accepted = checkRequiredBoundary {
             guard application() != nil, let pid = readBoundaryPID(element), boundaryPIDMatches(pid) else { return false }
-            let facts = metadata(element)
+            let facts = shouldBlockPrivateWindows ? metadata(element) : securityMetadata(element)
             if facts.hasSensitiveEvidence {
                 noteSurfaceFailure(.securityExcluded)
                 return false
@@ -746,7 +795,7 @@ final class AXFieldProvider: TextFieldProvider {
             maxTextUnits: min(8192, policy.maxTextCodeUnits)
         )
         if case .element(let focused) = focusObservation {
-            let focusedFacts = metadata(focused)
+            let focusedFacts = securityMetadata(focused)
             if focusedFacts.hasSensitiveEvidence {
                 noteSurfaceFailure(.securityExcluded)
                 activeBudget = nil
@@ -888,7 +937,7 @@ final class AXFieldProvider: TextFieldProvider {
     }
 
     func secureStatus(of element: AXUIElement) -> SecureStatus {
-        secureStatus(metadata(element), on: element)
+        secureStatus(securityMetadata(element), on: element)
     }
 
     func secureStatus() -> SecureStatus {
@@ -898,7 +947,7 @@ final class AXFieldProvider: TextFieldProvider {
 
     func inputEligibility() -> TextSecurityGate.InputEligibility {
         guard let field else { return .unknown }
-        let facts = metadata(field)
+        let facts = securityMetadata(field)
         return TextSecurityGate.classifyInputMetadata(
             role: facts.role,
             subrole: facts.subroleRead,
@@ -933,7 +982,7 @@ final class AXFieldProvider: TextFieldProvider {
     }
 
     func fieldMetadataMatches(_ expectedRole: String, on element: AXUIElement) -> Bool {
-        let facts = metadata(element)
+        let facts = securityMetadata(element)
         return boundaryRole(facts.role, matches: expectedRole) && policy.allows(secureStatus(facts, on: element))
     }
 
@@ -1309,7 +1358,7 @@ final class AXFieldProvider: TextFieldProvider {
                     case .noValue, .attributeUnsupported:
                         break
                     case .element(let currentFocus):
-                        let facts = self.metadata(currentFocus)
+                        let facts = self.securityMetadata(currentFocus)
                         if facts.hasSensitiveEvidence {
                             self.noteSurfaceFailure(.securityExcluded)
                             return false

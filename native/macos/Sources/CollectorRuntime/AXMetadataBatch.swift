@@ -43,6 +43,17 @@ enum AXMetadataBatch {
     ]
     nonisolated(unsafe) static let lightAttributesArray: CFArray = lightAttributeNames as CFArray
 
+    /// Security-only 3-attribute metadata batch (`AXRole`, `AXSubrole`,
+    /// `AXContainsProtectedContent`) for pre-read privacy gates and repeated
+    /// security re-verification where display/geometry attributes are unused.
+    static let securityAttributeCount = 3
+    static let securityAttributeNames: [String] = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        NSAccessibility.Attribute.containsProtectedContent.rawValue,
+    ]
+    nonisolated(unsafe) static let securityAttributesArray: CFArray = securityAttributeNames as CFArray
+
     enum BatchStatus: Equatable {
         /// The request and array shape succeeded, not necessarily any attribute.
         case success, notPermitted, malformed
@@ -166,6 +177,12 @@ enum AXMetadataBatch {
             case .apiFailure, .notRead: return .failure
             }
         }
+        /// True when this batch queried display metadata (`AXTitle` / `AXDescription`).
+        /// Callers caching static labels check this so 3-attribute security re-checks
+        /// preserve labels captured during the initial full metadata read.
+        var includesDisplayMetadata: Bool {
+            titleStatus != .notRead || descriptionStatus != .notRead
+        }
         /// Positive evidence survives an unrelated malformed/failed attribute.
         /// Callers must inspect this before rejecting an absent or wrong role.
         var hasSensitiveEvidence: Bool {
@@ -284,6 +301,37 @@ enum AXMetadataBatch {
             enabledStatus: decode(values, index: 3, typed: AXValueCodec.bool),
             titleStatus: decode(values, index: 4, typed: AXValueCodec.string),
             descriptionStatus: decode(values, index: 5, typed: AXValueCodec.string)
+        )
+    }
+
+    /// Reads the 3-attribute security-only metadata batch (`AXRole`, `AXSubrole`,
+    /// `AXContainsProtectedContent`) using the same type-checked decoder and
+    /// fail-closed sensitivity rules as `read`.
+    static func readSecurity(element: AXUIElement, permit: () -> Bool,
+                             copy: Copy = { AXUIElementCopyMultipleAttributeValues($0, $1, $2, $3) }) -> Snapshot {
+        guard permit() else {
+            return Snapshot(status: .notPermitted, roleStatus: .notRead, subroleStatus: .notRead, protectedStatus: .notRead)
+        }
+        var values: CFArray?
+        let status = WorkerProgress.withCall(api: .copyMultipleAttributeValues, attribute: .securityMetadataBatch) {
+            copy(element, securityAttributesArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+        }
+        guard status == .success else {
+            return Snapshot(status: .apiFailure(status), roleStatus: .notRead, subroleStatus: .notRead, protectedStatus: .notRead)
+        }
+        guard let values, CFArrayGetCount(values) == securityAttributeCount else {
+            return Snapshot(
+                status: .malformed,
+                roleStatus: .malformed,
+                subroleStatus: .malformed,
+                protectedStatus: .malformed
+            )
+        }
+        return Snapshot(
+            status: .success,
+            roleStatus: decode(values, index: 0, typed: AXValueCodec.string),
+            subroleStatus: decode(values, index: 1, typed: AXValueCodec.string),
+            protectedStatus: decode(values, index: 2, typed: AXValueCodec.bool)
         )
     }
 

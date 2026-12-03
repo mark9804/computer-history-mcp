@@ -49,6 +49,11 @@ public final class CollectorEngine {
     private var menuTrackingUntilMs: Int64?
     private var captureDiagnostics: JSONValue?
     private var inputSessionEstablished = false
+    private var retiringTicket: ReadTicket?
+    private var secureInputTimeoutReapStartedMs: Int64?
+    private var pendingSecureInputTimeoutGap = false
+    private var unchangedReconcileStreak = 0
+    private var inputActivitySinceReadLaunch = false
 
     public var state: String { lifecycle.wireState }
     public var shouldExit: Bool { lifecycle.isStopped }
@@ -98,6 +103,9 @@ public final class CollectorEngine {
                 // Retry waitpid every 25ms while awaiting child exit, bounded by the 1s reap cutoff.
                 consider(min(recovery.started + ReadRecoveryController.reapTimeoutMs, clock.monotonicMs + 25))
             }
+        }
+        if lifecycle.isSecureInputPaused, let started = secureInputTimeoutReapStartedMs {
+            consider(min(started + ReadRecoveryController.reapTimeoutMs, clock.monotonicMs + 25))
         }
         if let ticket = outstanding {
             consider(ticket.deadlineMonotonicMs)
@@ -240,13 +248,28 @@ public final class CollectorEngine {
     }
 
     @discardableResult
-    private func boundary(_ unresolved: String, endInput: Bool = true, retireInput: Bool = false, aborting ticket: ReadTicket? = nil) -> ReadTimeoutCleanup {
+    private func boundary(
+        _ unresolved: String,
+        endInput: Bool = true,
+        retireInput: Bool = false,
+        aborting ticket: ReadTicket? = nil,
+        preservePrivateWindowSuppression: Bool = false
+    ) -> ReadTimeoutCleanup {
         deduplicator.clearUnavailable()
         // Gate closes before cancellation; no partial activity bucket is flushed.
         if endInput { inputListenerActive = false; environment.endInputActivity() }
-        clearInputActivity(); privateWindowActivitySuppressed = false; observedApplication = nil
+        clearInputActivity()
+        if !preservePrivateWindowSuppression { privateWindowActivitySuppressed = false }
+        observedApplication = nil
+        if retireInput {
+            if retiringTicket == nil { retiringTicket = outstanding }
+        } else {
+            retiringTicket = nil
+        }
         nextRead = nil; pendingHint = nil; outstanding = nil; workerIdentity = nil; dirtySince = nil; captureDiagnostics = nil
         nextReadFastOnly = false; pendingSubmitFastRead = false; menuTrackingUntilMs = nil
+        secureInputTimeoutReapStartedMs = nil; pendingSecureInputTimeoutGap = false
+        unchangedReconcileStreak = 0; inputActivitySinceReadLaunch = false
         deduplicator.clearSnapshots()
         captureEpoch += 1; focusGeneration += 1
         target = .unresolved(reason: unresolved)
@@ -325,6 +348,9 @@ public final class CollectorEngine {
         if environment.secureInputBlocked && accessibility {
             secureInputDetected(); return
         }
+        if lifecycle.isSecureInputPaused, secureInputTimeoutReapStartedMs != nil, newStatus == .unlocked, accessibility {
+            if !resolveSecureInputTimeoutReap() { return }
+        }
         if lifecycle.isSecureInputPaused && !environment.readyForRead(), newStatus == .unlocked, accessibility { return }
 
         if newStatus != .unlocked || !accessibility {
@@ -350,12 +376,16 @@ public final class CollectorEngine {
                 }
                 inputListenerActive = true
             }
+            let emitTimeoutGap = pendingSecureInputTimeoutGap
             // Retire completed before this fresh result; drop all pre/end-of-interval
             // buckets, dedup baselines and timestamp fences before the new read.
             boundary("not-observed", endInput: false)
             inputSessionEstablished = false
             lifecycle = .running; schedule()
             stateMessage("secure-input", "secure-input-cleared")
+            if emitTimeoutGap {
+                gap("timeout", diagnostic: ReadDiagnostic(code: .readDeadline))
+            }
             CollectorDebugTrace.record("collector-secure-input", flags: ["blocked": false])
         } else if case .paused(.transientDesktop) = lifecycle, policy?.inputActivity != true && policy?.inputText != true {
             boundary("not-observed"); lifecycle = .running; schedule()
@@ -417,6 +447,7 @@ public final class CollectorEngine {
             clearInputActivity(); return
         }
         deduplicator.clearUnavailable() // An admitted event is not an idle polling repetition.
+        resetIdleReconcileBackoff(accelerateIfDelayed: true)
         observedApplication = sample.application
         flushInputActivity()
         guard lifecycle.isRunning, inputListenerActive, !privateWindowActivitySuppressed,
@@ -447,6 +478,27 @@ public final class CollectorEngine {
     /// Minimum quiet time after completion/timeout, not a strict wall-clock
     /// sample period. Application boundaries retain the initial debounce path.
     private var reconciliationSpacing: Int64 { max(spacing, Int64(policy?.sampleIntervalMs ?? (fixture ? 150 : 1_000))) }
+    /// Gentle steady-state idle backoff (`1x -> 1x -> 2x -> 3x -> 4x`, capped at `4s` or
+    /// `reconciliationSpacing` if already >= `4s`) starting after two consecutive unchanged
+    /// session-worker reads. Reset immediately on any user input, dirty signal, or change.
+    private var idleReconciliationSpacing: Int64 {
+        let base = reconciliationSpacing
+        guard unchangedReconcileStreak >= 2, base < 4_000 else { return base }
+        return min(4_000, base * Int64(unchangedReconcileStreak))
+    }
+
+    private func resetIdleReconcileBackoff(accelerateIfDelayed: Bool) {
+        let wasBackedOff = unchangedReconcileStreak >= 2
+        unchangedReconcileStreak = 0
+        inputActivitySinceReadLaunch = true
+        guard accelerateIfDelayed, wasBackedOff,
+              lifecycle.isRunning, outstanding == nil, menuTrackingUntilMs == nil,
+              let scheduled = nextRead else { return }
+        let baseDue = max(clock.monotonicMs, (lastRead ?? clock.monotonicMs) + reconciliationSpacing)
+        if scheduled > baseDue {
+            nextRead = baseDue
+        }
+    }
     private var isMenuTrackingActive: Bool {
         guard let until = menuTrackingUntilMs else { return false }
         if clock.monotonicMs >= until {
@@ -538,6 +590,7 @@ public final class CollectorEngine {
             eventTarget: appTarget.json,
             eventStamp: record.stamp
         )
+        resetIdleReconcileBackoff(accelerateIfDelayed: true)
     }
 
     /// Worker observer notifications contain no content and only advance an
@@ -545,6 +598,7 @@ public final class CollectorEngine {
     public func workerDirty() {
         guard lifecycle.isRunning, let policy, policy.usesSessionWorker else { return }
         deduplicator.clearUnavailable()
+        resetIdleReconcileBackoff(accelerateIfDelayed: false)
         let now = clock.monotonicMs
         if dirtySince == nil { dirtySince = now }
         let due = min(now + Int64(policy.debounceMs), dirtySince! + Int64(policy.maxWaitMs))
@@ -557,6 +611,7 @@ public final class CollectorEngine {
     public func workerSubmitDirty() {
         guard lifecycle.isRunning, let policy, policy.usesSessionWorker else { return }
         deduplicator.clearUnavailable()
+        resetIdleReconcileBackoff(accelerateIfDelayed: false)
         if outstanding == nil {
             nextReadFastOnly = true
             nextRead = clock.monotonicMs
@@ -571,6 +626,80 @@ public final class CollectorEngine {
         guard outstanding == ticket, ticket.captureEpoch == captureEpoch, ticket.policyRevision == policyRevision,
               lifecycle.isRunning, clock.monotonicMs >= ticket.deadlineMonotonicMs else { return }
         expireRead(ticket, reason: "timeout")
+    }
+
+    /// Handles an in-flight AX read hitting its watchdog deadline (`exit 76`) while
+    /// the parent is awaiting retirement ACK after an app switch or Secure Input boundary.
+    /// Routes through bounded `ReadRecoveryController` (requiring exact `exit 76`) without
+    /// overwriting `.paused(.secureInput)` or clearing `privateWindowActivitySuppressed`.
+    public func workerRetiringReadDeadlineReached(_ ticket: ReadTicket) {
+        guard retiringTicket == ticket,
+              outstanding == nil,
+              ticket.policy.inputText == true,
+              ticket.policyRevision == policyRevision,
+              clock.monotonicMs >= ticket.deadlineMonotonicMs else { return }
+        retiringTicket = nil
+        if lifecycle.isRunning {
+            expireRead(ticket, reason: "timeout", ineligibleReason: WorkerRetirement.Failure.ackFailed.rawValue)
+            return
+        }
+        if lifecycle.isSecureInputPaused {
+            let now = clock.monotonicMs
+            if recoveryController.pruneAndCheckExhausted(now: now) {
+                _ = environment.abortTimedOutRead(ticket)
+                inputSessionEstablished = false
+                guard lifecycle.isSecureInputPaused else { return }
+                let recovery = ReadRecoveryState(
+                    attempt: ReadRecoveryController.maxAttemptsPerWindow,
+                    started: now,
+                    due: now,
+                    requestId: ticket.debugRequestId
+                )
+                // Use `input` requestId so Host accepts pause transition from `secure-input-suppressed`
+                // (Host routes `read-recovery` notices only from running / active readRecovery states).
+                blockReadRecovery("limit", reason: "read-timeout-exhausted", recovery, requestIdOverride: "input")
+                return
+            }
+            let cleanup = environment.abortTimedOutRead(ticket)
+            guard lifecycle.isSecureInputPaused else { return }
+            switch cleanup {
+            case .reaped:
+                _ = recoveryController.beginAttempt(now: now, reconciliationSpacing: reconciliationSpacing, requestId: ticket.debugRequestId)
+                inputSessionEstablished = false
+                readOnlyAXEnablement = true
+                // Defer gap emission until `secure-input-cleared` reopens Host dispatch.
+                pendingSecureInputTimeoutGap = true
+            case .awaitingExit:
+                _ = recoveryController.beginAttempt(now: now, reconciliationSpacing: reconciliationSpacing, requestId: ticket.debugRequestId)
+                inputSessionEstablished = false
+                readOnlyAXEnablement = true
+                secureInputTimeoutReapStartedMs = now
+            case .ineligible, .unconfirmed:
+                inputSessionUnavailable(WorkerRetirement.Failure.ackFailed.rawValue)
+            }
+        }
+    }
+
+    /// Resolves a pending retiring-read reap started during `.paused(.secureInput)`.
+    /// Returns `true` when safe to proceed (no pending reap or confirmed exact exit 76),
+    /// and `false` while still awaiting exit or after latching a non-76/timeout fault.
+    @discardableResult
+    private func resolveSecureInputTimeoutReap() -> Bool {
+        guard lifecycle.isSecureInputPaused, let started = secureInputTimeoutReapStartedMs else { return true }
+        let now = clock.monotonicMs
+        switch environment.timedOutReadCleanup() {
+        case .reaped where now - started < ReadRecoveryController.reapTimeoutMs:
+            secureInputTimeoutReapStartedMs = nil
+            pendingSecureInputTimeoutGap = true
+            return true
+        case .awaitingExit where now - started < ReadRecoveryController.reapTimeoutMs:
+            return false
+        case .reaped, .awaitingExit, .unconfirmed, .ineligible:
+            secureInputTimeoutReapStartedMs = nil
+            pendingSecureInputTimeoutGap = false
+            inputSessionUnavailable(WorkerRetirement.Failure.ackFailed.rawValue)
+            return false
+        }
     }
 
     // MARK: - Bounded Read-Timeout Recovery
@@ -588,11 +717,16 @@ public final class CollectorEngine {
         stateMessage(requestId, reason)
     }
 
-    private func blockReadRecovery(_ cause: String, reason: String, _ recovery: ReadRecoveryState) {
+    private func blockReadRecovery(_ cause: String, reason: String, _ recovery: ReadRecoveryState, requestIdOverride: String? = nil) {
         lifecycle = .paused(.latched(primaryReason: nil))
         boundary("policy-boundary")
         ReadRecoveryController.trace("blocked", cause, recovery, now: clock.monotonicMs)
-        stateMessage(ReadRecoveryController.correlationRequestId(forCause: cause), reason)
+        let requestId = requestIdOverride ?? (
+            reason == WorkerRetirement.Failure.ackFailed.rawValue
+                ? "input"
+                : ReadRecoveryController.correlationRequestId(forCause: cause)
+        )
+        stateMessage(requestId, reason)
     }
 
     private func updateReadCleanup(_ cleanup: ReadTimeoutCleanup, _ recovery: ReadRecoveryState) -> Bool {
@@ -672,10 +806,11 @@ public final class CollectorEngine {
         ReadRecoveryController.trace("resumed", "fresh-gates", recovery, now: clock.monotonicMs)
     }
 
-    private func expireRead(_ ticket: ReadTicket, reason: String) {
+    private func expireRead(_ ticket: ReadTicket, reason: String, ineligibleReason: String? = nil) {
         deduplicator.clearUnavailable()
         if ticket.policy.inputText == true {
             let now = clock.monotonicMs
+            let preservePrivateSuppression = privateWindowActivitySuppressed
             if CollectorDebugTrace.enabled {
                 var numbers = ["readRemainingMs": ticket.deadlineMonotonicMs - now]
                 if let requestId = ticket.debugRequestId { numbers["requestId"] = requestId }
@@ -689,16 +824,21 @@ public final class CollectorEngine {
                 let recovery = ReadRecoveryState(attempt: ReadRecoveryController.maxAttemptsPerWindow, started: now, due: now, requestId: ticket.debugRequestId)
                 lifecycle = .paused(.readRecovery(recovery, primaryReason: nil))
                 // Use the same bounded transport cleanup even without a retry.
-                _ = boundary("policy-boundary", aborting: ticket)
+                _ = boundary("policy-boundary", aborting: ticket, preservePrivateWindowSuppression: preservePrivateSuppression)
                 inputSessionEstablished = false
                 // Synchronous boundary drain inside abortTimedOutRead may already have
                 // interrupted recovery for input-monitoring-* or secure-input; never overwrite it.
                 guard lifecycle.readRecovery != nil else { return }
                 blockReadRecovery("limit", reason: "read-timeout-exhausted", recovery); return
             }
-            let (recovery, delay) = recoveryController.beginAttempt(now: now, reconciliationSpacing: reconciliationSpacing, requestId: ticket.debugRequestId)
+            let (recovery, delay) = recoveryController.beginAttempt(
+                now: now,
+                reconciliationSpacing: reconciliationSpacing,
+                requestId: ticket.debugRequestId,
+                ineligibleReason: ineligibleReason
+            )
             lifecycle = .paused(.readRecovery(recovery, primaryReason: nil))
-            let cleanup = boundary("policy-boundary", endInput: false, aborting: ticket)
+            let cleanup = boundary("policy-boundary", endInput: false, aborting: ticket, preservePrivateWindowSuppression: preservePrivateSuppression)
             inputSessionEstablished = false
             guard lifecycle.readRecovery != nil else { return }
             if cleanup == .reaped || cleanup == .awaitingExit {
@@ -720,6 +860,11 @@ public final class CollectorEngine {
         guard !shouldExit else { return }
         guard parentAlive else { stop("parent-death"); return }
         guard clock.monotonicMs < leaseUntil else { stop("lease-expired", requestId: "lease"); return }
+        if lifecycle.isSecureInputPaused, secureInputTimeoutReapStartedMs != nil {
+            if !resolveSecureInputTimeoutReap() && !lifecycle.isSecureInputPaused {
+                return
+            }
+        }
         if let recovery = lifecycle.readRecovery {
             continueReadRecovery(recovery)
             if !lifecycle.isRunning { return }
@@ -744,7 +889,8 @@ public final class CollectorEngine {
         if CollectorDebugTrace.enabled, debugRequestSerial < 9_007_199_254_740_991 {
             debugRequestSerial += 1; ticket.debugRequestId = debugRequestSerial
         }
-        outstanding = ticket; lastRead = clock.monotonicMs; nextRead = nil; pendingHint = nil; dirtySince = nil
+        outstanding = ticket; retiringTicket = nil; lastRead = clock.monotonicMs; nextRead = nil; pendingHint = nil; dirtySince = nil
+        inputActivitySinceReadLaunch = false
         if ticket.policy.inputText == true { inputSessionEstablished = true }
         environment.launch(ticket)
     }
@@ -878,6 +1024,9 @@ public final class CollectorEngine {
     public func complete(_ result: ReadResult) {
         guard let ticket = outstanding, result.token == ticket.token else { return }
         outstanding = nil
+        let priorUnchangedStreak = unchangedReconcileStreak
+        unchangedReconcileStreak = 0
+        defer { inputActivitySinceReadLaunch = false }
         let isFastOnly = ticket.focusedFastOnly == true
         guard isAuthorized(for: ticket) else {
             nextReadFastOnly = false; pendingSubmitFastRead = false
@@ -1046,6 +1195,7 @@ public final class CollectorEngine {
 
         // Stable identities are accepted only from the same worker-owned AX
         // equality epoch while target remains resolved. Legacy one-shot workers always rebaseline.
+        let seqBefore = seq
         let changed = result.sessionIdentity == nil || result.sessionIdentity != workerIdentity || !target.isResolved
         if changed { deduplicator.clearSnapshots(); foregroundGeneration += 1; focusGeneration += 1 }
         workerIdentity = result.sessionIdentity
@@ -1070,9 +1220,9 @@ public final class CollectorEngine {
         let gate = ContentGate(secure: ticket.policy.contentGateSecure, privateState: privateState, policyRevision: policyRevision)
 
         emitInputRecords(result: result, ticket: ticket, app: app, privateState: privateState)
-        emitTextChannel(result: result, nodeId: nodeId, gate: gate)
-        emitSurfaceChannel(result: result, ticket: ticket, isFastOnly: isFastOnly, gate: gate)
-        emitSelectionChannel(result: result, ticket: ticket, isFastOnly: isFastOnly, gate: gate)
+        let clearedText = emitTextChannel(result: result, nodeId: nodeId, gate: gate)
+        let clearedSurface = emitSurfaceChannel(result: result, ticket: ticket, isFastOnly: isFastOnly, gate: gate)
+        let clearedSelection = emitSelectionChannel(result: result, ticket: ticket, isFastOnly: isFastOnly, gate: gate)
         reportSurfaceFailure()
         if result.focusAbsent == true && result.surface == nil {
             // Only emit focused-field-unavailable when window surface capture also
@@ -1084,6 +1234,26 @@ public final class CollectorEngine {
                 guard let reason = InputTextGapReason(rawValue: raw) else { continue }
                 gap(reason.gapReason, diagnostic: reason.diagnostic, providerApplicationId: providerAppId)
             }
+        }
+        let emittedAnyObservation = seq > seqBefore
+        let clearedAnyChannel = clearedText || clearedSurface || clearedSelection
+        let canStepUpIdleBackoff = !fixture &&
+            ticket.policy.usesSessionWorker &&
+            !isFastOnly &&
+            !pendingSubmitFastRead &&
+            !nextReadFastOnly &&
+            !changed &&
+            !emittedAnyObservation &&
+            !clearedAnyChannel &&
+            !inputActivitySinceReadLaunch &&
+            result.reason == nil &&
+            result.surfaceFailure == nil &&
+            (result.inputRecords ?? []).isEmpty &&
+            (result.inputGaps ?? []).isEmpty &&
+            lifecycle.isRunning
+        if canStepUpIdleBackoff {
+            unchangedReconcileStreak = min(4, priorUnchangedStreak + 1)
+            nextRead = clock.monotonicMs + idleReconciliationSpacing
         }
     }
 
@@ -1103,10 +1273,9 @@ public final class CollectorEngine {
         }
     }
 
-    private func emitTextChannel(result: ReadResult, nodeId: String, gate: ContentGate) {
+    private func emitTextChannel(result: ReadResult, nodeId: String, gate: ContentGate) -> Bool {
         guard let read = result.text else {
-            deduplicator.clearTextChannel()
-            return
+            return deduplicator.clearTextChannel()
         }
         let monotonicNow = clock.monotonicMs
         let nextSeq = seq + 1
@@ -1155,12 +1324,13 @@ public final class CollectorEngine {
             )
             observation(payload, eventTime: result.captureEndMs)
         }
+        return false
     }
 
-    private func emitSurfaceChannel(result: ReadResult, ticket: ReadTicket, isFastOnly: Bool, gate: ContentGate) {
+    private func emitSurfaceChannel(result: ReadResult, ticket: ReadTicket, isFastOnly: Bool, gate: ContentGate) -> Bool {
         guard let surface = result.surface, result.validSurface(policy: ticket.policy) else {
-            if !isFastOnly { deduplicator.clearSurfaceChannel() }
-            return
+            if !isFastOnly { return deduplicator.clearSurfaceChannel() }
+            return false
         }
         let monotonicNow = clock.monotonicMs
         let nextSeq = seq + 1
@@ -1209,15 +1379,16 @@ public final class CollectorEngine {
             )
             observation(payload, eventTime: result.captureEndMs)
         }
+        return false
     }
 
-    private func emitSelectionChannel(result: ReadResult, ticket: ReadTicket, isFastOnly: Bool, gate: ContentGate) {
+    private func emitSelectionChannel(result: ReadResult, ticket: ReadTicket, isFastOnly: Bool, gate: ContentGate) -> Bool {
         guard let selection = result.selection, let identity = result.sessionIdentity,
               ticket.policy.selectionCapture == true,
               selection.text.utf16.count <= ticket.policy.maxTextCodeUnits,
               selection.rangeStart >= 0 else {
-            if !isFastOnly { deduplicator.clearSelectionChannel() }
-            return
+            if !isFastOnly { return deduplicator.clearSelectionChannel() }
+            return false
         }
         let monotonicNow = clock.monotonicMs
         let nextSeq = seq + 1
@@ -1264,6 +1435,7 @@ public final class CollectorEngine {
             )
             observation(payload, eventTime: result.captureEndMs)
         }
+        return false
     }
 
     // MARK: - Unavailable & Observation Helpers
@@ -1293,7 +1465,11 @@ public final class CollectorEngine {
         gap(gapReason, diagnostic: result.diagnostic, providerApplicationId: providerApplicationId, preservingUnavailableState: true)
     }
 
-    public func reportBackpressure() { deduplicator.clearSnapshots(); gap("backpressure") }
+    public func reportBackpressure() {
+        unchangedReconcileStreak = 0
+        deduplicator.clearSnapshots()
+        gap("backpressure")
+    }
 
     private func gap(_ reason: String, diagnostic: ReadDiagnostic? = nil, providerApplicationId: String? = nil, preservingUnavailableState: Bool = false) {
         observation(

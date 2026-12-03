@@ -857,3 +857,54 @@ test('stopOwned waits briefly for clean Windows collector exit before falling ba
   assert.equal(stoppedHung.state, 'stopped');
   assert.equal(hung.terminated, 1);
 });
+
+test('retiring-read failure notices via input requestId and deferred secure-input timeout gap integrate cleanly with supervisor', async t => {
+  // 1. Retiring non-76 exit reported with requestId: 'input' and reason: 'worker-retirement-ack-failed'
+  //    pauses cleanly without triggering unexpected-helper-response.
+  {
+    const h = await setup(t, { multiSource: true });
+    await h.supervisor.start({ ...policy, inputText: true });
+    const recovering = { ...h.stamp, captureEpoch: h.stamp.captureEpoch + 1 };
+    h.send(readRecoveryFrame(h.instance, recovering, 'paused', 'read-timeout-recovering'));
+    const failed = { ...recovering, captureEpoch: recovering.captureEpoch + 1 };
+    h.send({ ...readRecoveryFrame(h.instance, failed, 'paused', 'worker-retirement-ack-failed'), requestId: 'input' });
+    assert.equal(h.supervisor.status().state, 'paused');
+    assert.equal(h.supervisor.status().reason, 'worker-retirement-ack-failed');
+    assert.equal(h.terminated, 0);
+  }
+
+  // 2. Budget exhaustion during secure-input-suppressed reported with requestId: 'input'
+  //    transitions cleanly to paused / read-timeout-exhausted without faulting.
+  {
+    const h = await setup(t, { multiSource: true });
+    await h.supervisor.start({ ...policy, inputText: true });
+    const secure = { ...h.stamp, captureEpoch: h.stamp.captureEpoch + 1 };
+    h.send({ ...readRecoveryFrame(h.instance, secure, 'paused', 'secure-input-suppressed'), requestId: 'secure-input' });
+    assert.equal(h.supervisor.status().reason, 'secure-input-suppressed');
+    const exhausted = { ...secure, captureEpoch: secure.captureEpoch + 1 };
+    h.send({ ...readRecoveryFrame(h.instance, exhausted, 'paused', 'read-timeout-exhausted'), requestId: 'input' });
+    assert.equal(h.supervisor.status().state, 'paused');
+    assert.equal(h.supervisor.status().reason, 'read-timeout-exhausted');
+    assert.equal(h.terminated, 0);
+  }
+
+  // 3. Deferred timeout gap emitted AFTER secure-input-cleared is accepted with dropped === 0.
+  {
+    const h = await setup(t, { multiSource: true });
+    await h.supervisor.start({ ...policy, inputText: true });
+    const secure = { ...h.stamp, captureEpoch: h.stamp.captureEpoch + 1 };
+    h.send({ ...readRecoveryFrame(h.instance, secure, 'paused', 'secure-input-suppressed'), requestId: 'secure-input' });
+    const cleared = { ...secure, captureEpoch: secure.captureEpoch + 1 };
+    h.send({ ...readRecoveryFrame(h.instance, cleared, 'running', 'secure-input-cleared'), requestId: 'secure-input' });
+    h.text({
+      stamp: cleared,
+      target: { kind: 'unresolved', reason: 'not-observed' },
+      payload: { kind: 'gap', reason: 'timeout', count: 1, diagnostic: { code: 'read-deadline' } },
+    });
+    await turn();
+    assert.equal(h.supervisor.status().state, 'running');
+    assert.equal(h.supervisor.status().dropped, 0);
+    assert.equal(h.supervisor.status().accepted.gaps, 1);
+    assert.equal(h.terminated, 0);
+  }
+});

@@ -103,19 +103,28 @@ struct SnapshotDeduplicator {
         selectionHadNonblank = false
     }
 
-    mutating func clearTextChannel() {
+    @discardableResult
+    mutating func clearTextChannel() -> Bool {
+        let had = lastText != nil
         lastText = nil
         textHadNonblank = false
+        return had
     }
 
-    mutating func clearSurfaceChannel() {
+    @discardableResult
+    mutating func clearSurfaceChannel() -> Bool {
+        let had = lastSurface != nil
         lastSurface = nil
         lastSurfaceRevision = nil
+        return had
     }
 
-    mutating func clearSelectionChannel() {
+    @discardableResult
+    mutating func clearSelectionChannel() -> Bool {
+        let had = lastSelection != nil
         lastSelection = nil
         selectionHadNonblank = false
+        return had
     }
 
     mutating func clearUnavailable() {

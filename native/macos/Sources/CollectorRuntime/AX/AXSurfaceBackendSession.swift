@@ -68,10 +68,15 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
     }
 
     private func cacheStaticLabels(for index: Int, facts: AXMetadataBatch.Snapshot) {
-        guard !facts.hasSensitiveEvidence, facts.role == "AXStaticText" else {
+        guard !facts.hasSensitiveEvidence,
+              facts.role == "AXStaticText",
+              TextSecurityGate.mayTraverse(subrole: facts.subroleRead, protectedContent: facts.protectedRead) else {
             staticLabels.removeValue(forKey: index)
             return
         }
+        // Preserve display labels captured during initial traversal when a subsequent
+        // 3-attribute security re-check confirms the node is still safe AXStaticText.
+        guard facts.includesDisplayMetadata else { return }
         if facts.safeTitle != nil || facts.safeDescription != nil {
             staticLabels[index] = CachedStaticLabels(title: facts.safeTitle, description: facts.safeDescription)
         } else {
@@ -194,7 +199,13 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         )
     }
 
-    func inspectBackendNode(_ index: Int, isRoot: Bool) -> AXBackendInspection {
+    private enum BaseNodeInspection {
+        case ready(element: AXUIElement, isFocused: Bool, facts: AXMetadataBatch.Snapshot, role: String)
+        case pruned(WeightedSurfaceTraversalReason)
+        case fatal(SurfaceReadFailure)
+    }
+
+    private func fetchBaseNodeInspection(_ index: Int, isRoot: Bool, securityOnly: Bool) -> BaseNodeInspection {
         guard index >= 0, index < handles.count else { return .pruned(.providerRefused) }
         if provider.secureInputObserved || provider.privateWindowBlocked || provider.sensitiveWindowBlocked {
             rects.removeValue(forKey: index)
@@ -205,7 +216,7 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         let isFocused = focusedAnchor.map { CFEqual(element, $0) } ?? false
         let (factsResult, evidence) = provider.captureBoundaryDiagnostic { () -> AXMetadataBatch.Snapshot? in
             guard provider.elementOwnedByWindow(element, isRoot: isRoot) else { return nil }
-            return provider.metadata(element)
+            return securityOnly ? provider.securityMetadata(element) : provider.metadata(element)
         }
         guard let facts = factsResult, let role = facts.role else {
             rects.removeValue(forKey: index)
@@ -252,7 +263,7 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
             }
             return .pruned(.securityPruned)
         }
-        if isRoot && (role == "AXWindow" || CFEqual(element, window)) &&
+        if !securityOnly && isRoot && (role == "AXWindow" || CFEqual(element, window)) &&
             provider.rejectIfPrivateWindow(element, facts: facts) {
             rects.removeValue(forKey: index)
             staticLabels.removeValue(forKey: index)
@@ -263,11 +274,39 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
             staticLabels.removeValue(forKey: index)
             return .fatal(role.isEmpty ? .boundaryAXFailed : .boundaryMismatch)
         }
+        return .ready(element: element, isFocused: isFocused, facts: facts, role: role)
+    }
+
+    func inspectBackendNode(_ index: Int, isRoot: Bool) -> AXBackendInspection {
+        let element: AXUIElement
+        let isFocused: Bool
+        let facts: AXMetadataBatch.Snapshot
+        let role: String
+        switch fetchBaseNodeInspection(index, isRoot: isRoot, securityOnly: false) {
+        case .pruned(let reason): return .pruned(reason)
+        case .fatal(let failure): return .fatal(failure)
+        case let .ready(readyElement, readyFocused, readyFacts, readyRole):
+            element = readyElement
+            isFocused = readyFocused
+            facts = readyFacts
+            role = readyRole
+        }
+        let safeSubrole: String?
+        if case .value(let sub) = facts.subroleRead, !sub.isEmpty {
+            safeSubrole = sub
+        } else {
+            safeSubrole = nil
+        }
+        let isIgnoredNode = !isRoot && !isFocused && (
+            provider.adapter.spec.ignoredRoles.contains(role) ||
+            (safeSubrole.map { provider.adapter.spec.ignoredSubroles.contains($0) } ?? false)
+        )
         var childCount: CFIndex = 0
-        if WeightedSurfaceTraversal.rolePolicy(
-            for: role,
-            extraRolePolicies: provider.adapter.spec.extraRolePolicies
-        )?.readsText == false {
+        if !isIgnoredNode,
+           WeightedSurfaceTraversal.rolePolicy(
+               for: role,
+               extraRolePolicies: provider.adapter.spec.extraRolePolicies
+           )?.readsText == false {
             guard provider.permitCall(on: element) else {
                 return .pruned(budgetExhaustionReason() == "tree-time-budget" ? .timeBudget : .workBudget)
             }
@@ -311,6 +350,25 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         )
     }
 
+    func inspectBackendNodeSecurity(_ index: Int, isRoot: Bool) -> AXBackendSecurityInspection {
+        let securityOnly = !(isRoot && provider.shouldBlockPrivateWindows)
+        switch fetchBaseNodeInspection(index, isRoot: isRoot, securityOnly: securityOnly) {
+        case .pruned(let reason): return .pruned(reason)
+        case .fatal(let failure): return .fatal(failure)
+        case let .ready(_, isFocused, facts, role):
+            if !TextSecurityGate.mayTraverse(subrole: facts.subroleRead, protectedContent: facts.protectedRead) {
+                rects.removeValue(forKey: index)
+            }
+            cacheStaticLabels(for: index, facts: facts)
+            return .allowed(
+                role: role,
+                subrole: facts.subroleRead,
+                protectedContent: facts.protectedRead,
+                isFocused: isFocused
+            )
+        }
+    }
+
     func parentBackendNode(of index: Int) -> Int? {
         guard index >= 0, index < handles.count,
               let parent = provider.elementAttribute(handles[index], kAXParentAttribute as CFString) else {
@@ -328,7 +386,7 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
             }
             return .unavailable(.securityPruned)
         }
-        let facts = provider.metadata(element)
+        let facts = provider.securityMetadata(element)
         if facts.status == .notPermitted || isExplorationBudgetExhausted() {
             return .unavailable(budgetExhaustionReason() == "tree-time-budget" ? .timeBudget : .workBudget)
         }
@@ -383,12 +441,12 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         // verifyFinalSurfaceBoundary using reserved calls; per-leaf reads check
         // only local element safety and budget/deadline so one leaf never aborts the tree.
         func verifyLocalLeafSafety() -> LocalLeafSafety {
-            if provider.secureInputObserved || provider.privateWindowBlocked {
+            if provider.secureInputObserved || provider.privateWindowBlocked || provider.sensitiveWindowBlocked {
                 staticLabels.removeValue(forKey: index)
                 return .sensitive
             }
             if isExplorationBudgetExhausted() { return .budgetExhausted }
-            let facts = provider.metadata(element)
+            let facts = provider.securityMetadata(element)
             if facts.hasSensitiveEvidence {
                 staticLabels.removeValue(forKey: index)
                 return .sensitive
@@ -553,14 +611,8 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
             return .unavailable(reasons: ["static-text-length-unverified", "node-text-unavailable"])
         }
 
-        switch verifyLocalLeafSafety() {
-        case .ok: break
-        case .budgetExhausted:
-            return .unavailable(reasons: [budgetExhaustionReason()])
-        case .sensitive:
-            return isRootOrFocus ? .fatal(.securityExcluded) : .unavailable(reasons: ["node-security-excluded"])
-        case .unavailable:
-            return .unavailable(reasons: ["node-text-unavailable"])
+        if provider.secureInputObserved || provider.privateWindowBlocked || provider.sensitiveWindowBlocked {
+            return .fatal(.securityExcluded)
         }
 
         let requested = min(total ?? maxUnits, maxUnits)
@@ -570,6 +622,40 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         }
         if text == nil && isExplorationBudgetExhausted() {
             return .unavailable(reasons: [budgetExhaustionReason()])
+        }
+
+        func tryBoundedKnownLengthValue(expectedTotal: Int) -> AXBackendTextRead? {
+            guard provider.numberOfCharacters(of: element) == expectedTotal else {
+                return .unavailable(reasons: [isExplorationBudgetExhausted() ? budgetExhaustionReason() : "node-text-unavailable"])
+            }
+            switch verifyLocalLeafSafety() {
+            case .ok:
+                text = provider.boundedKnownLengthValue(of: element)
+                if provider.sampleTextBudgetViolated || (activeSurfaceContext?.budget.textViolated ?? false) {
+                    return .fatal(.boundaryUnverified)
+                }
+                if text == nil && isExplorationBudgetExhausted() {
+                    return .unavailable(reasons: [budgetExhaustionReason()])
+                }
+                return nil
+            case .budgetExhausted:
+                return .unavailable(reasons: [budgetExhaustionReason()])
+            case .sensitive:
+                return isRootOrFocus ? .fatal(.securityExcluded) : .unavailable(reasons: ["node-security-excluded"])
+            case .unavailable:
+                return .unavailable(reasons: ["node-text-unavailable"])
+            }
+        }
+
+        // For short known-length leaves (<= 1024 UTF-16 code units), prefer a single
+        // verified AXValue read over multi-IPC text-marker traversal when AXStringForRange
+        // is unsupported, keeping exact pre/post character count and security checks.
+        var triedBoundedValue = false
+        if text == nil, let total, total > 0, total <= min(maxUnits, 1024) {
+            triedBoundedValue = true
+            if let earlyReturn = tryBoundedKnownLengthValue(expectedTotal: total) {
+                return earlyReturn
+            }
         }
         if text == nil, provider.policy.textMarkers == true {
             var markerSensitive = false
@@ -590,19 +676,9 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
                 return .unavailable(reasons: [budgetExhaustionReason()])
             }
         }
-        if text == nil, let total, total <= maxUnits {
-            guard provider.numberOfCharacters(of: element) == total else {
-                return .unavailable(reasons: [isExplorationBudgetExhausted() ? budgetExhaustionReason() : "node-text-unavailable"])
-            }
-            switch verifyLocalLeafSafety() {
-            case .ok:
-                text = provider.boundedKnownLengthValue(of: element)
-            case .budgetExhausted:
-                return .unavailable(reasons: [budgetExhaustionReason()])
-            case .sensitive:
-                return isRootOrFocus ? .fatal(.securityExcluded) : .unavailable(reasons: ["node-security-excluded"])
-            case .unavailable:
-                return .unavailable(reasons: ["node-text-unavailable"])
+        if text == nil, !triedBoundedValue, let total, total <= maxUnits {
+            if let earlyReturn = tryBoundedKnownLengthValue(expectedTotal: total) {
+                return earlyReturn
             }
         }
         if text == nil, expectedRole == "AXStaticText" {

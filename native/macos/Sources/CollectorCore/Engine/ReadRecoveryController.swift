@@ -7,13 +7,15 @@ struct ReadRecoveryState: Equatable {
     var due: Int64
     let requestId: Int64?
     var reaped: Bool
+    let ineligibleReason: String?
 
-    init(attempt: Int, started: Int64, due: Int64, requestId: Int64?, reaped: Bool = false) {
+    init(attempt: Int, started: Int64, due: Int64, requestId: Int64?, reaped: Bool = false, ineligibleReason: String? = nil) {
         self.attempt = attempt
         self.started = started
         self.due = due
         self.requestId = requestId
         self.reaped = reaped
+        self.ineligibleReason = ineligibleReason
     }
 }
 
@@ -44,12 +46,13 @@ struct ReadRecoveryController {
     mutating func beginAttempt(
         now: Int64,
         reconciliationSpacing: Int64,
-        requestId: Int64?
+        requestId: Int64?,
+        ineligibleReason: String? = nil
     ) -> (recovery: ReadRecoveryState, delay: Int64) {
         attempts.append(now)
         let attempt = attempts.count
         let delay = min(Self.maxBackoffMs, max(reconciliationSpacing, Int64(1_000 << (attempt - 1))))
-        let recovery = ReadRecoveryState(attempt: attempt, started: now, due: now + delay, requestId: requestId)
+        let recovery = ReadRecoveryState(attempt: attempt, started: now, due: now + delay, requestId: requestId, ineligibleReason: ineligibleReason)
         return (recovery, delay)
     }
 
@@ -62,7 +65,7 @@ struct ReadRecoveryController {
         case .reaped, .awaitingExit, .unconfirmed:
             return .block(cause: "worker-exit-unconfirmed", reason: "worker-exit-unconfirmed")
         case .ineligible:
-            return .block(cause: "worker-ineligible", reason: "read-timeout-unrecoverable")
+            return .block(cause: "worker-ineligible", reason: recovery.ineligibleReason ?? "read-timeout-unrecoverable")
         }
     }
 
