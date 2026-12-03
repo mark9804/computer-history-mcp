@@ -54,6 +54,7 @@ private final class TimeoutRecoveryEnvironment: CollectorEnvironment {
     func readyForRead() -> Bool { ready }
     func launch(_ ticket: ReadTicket) { launched.append(ticket); owned = ticket }
     func cancelRead() { owned = nil }
+    func retireRead() {}
     func abortTimedOutRead(_ ticket: ReadTicket) -> ReadTimeoutCleanup {
         aborted.append(ticket)
         guard owned == ticket else { return .ineligible }
@@ -588,6 +589,245 @@ final class ReadTimeoutRecoveryTests: XCTestCase {
             h.env.onGraceCheck = nil
             XCTAssertEqual(h.engine.state, "paused")
             XCTAssertEqual(h.reason, .string("input-monitoring-required"))
+        }
+    }
+
+    func testRetiringReadDeadlineWhileRunningRecoversAndPreservesPrivateWindowSuppression() throws {
+        // Subcase 1: Retiring in-flight read after an app switch hits exact exit 76
+        // while engine is running -> routes through bounded ReadRecovery and recovers.
+        do {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            let retiringTicket = try XCTUnwrap(h.engine.outstanding)
+            h.engine.applicationEvent(.init(application: h.app, eventTimeMs: h.clock.unixMs))
+            XCTAssertNil(h.engine.outstanding)
+
+            h.clock.advance(retiringTicket.deadlineMonotonicMs - h.clock.monotonicMs)
+            h.engine.workerRetiringReadDeadlineReached(retiringTicket)
+            XCTAssertEqual(h.env.aborted, [retiringTicket])
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("read-timeout-recovering"))
+
+            h.tick(after: 1_000)
+            XCTAssertEqual(h.engine.state, "running")
+            XCTAssertEqual(h.reason, .string("read-timeout-recovered"))
+            XCTAssertEqual(h.observations("gap").last?["payload"]?["diagnostic"]?["code"], .string("read-deadline"))
+        }
+
+        // Subcase 2: Timeout recovery while privateWindowActivitySuppressed is active
+        // must preserve suppression (never clear it without a verified non-private result).
+        do {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            let first = try XCTUnwrap(h.engine.outstanding)
+            var privateResult = ReadResult(
+                token: first.token,
+                reason: "policy-boundary",
+                diagnostic: ReadDiagnostic(code: .browserExcluded),
+                captureStartMs: h.clock.unixMs,
+                captureEndMs: h.clock.unixMs
+            )
+            privateResult.surfaceFailure = .securityExcluded
+            h.engine.complete(privateResult)
+
+            h.tick(after: 1_000)
+            let second = try XCTUnwrap(h.engine.outstanding)
+            h.expire(second)
+            XCTAssertEqual(h.reason, .string("read-timeout-recovering"))
+            h.tick(after: 1_000)
+            XCTAssertEqual(h.engine.state, "running")
+            XCTAssertEqual(h.reason, .string("read-timeout-recovered"))
+
+            h.coarseSample()
+            h.tick(after: 1_000)
+            XCTAssertTrue(h.observations("input.activity").isEmpty, "privateWindowActivitySuppressed must survive timeout recovery")
+        }
+
+        // Subcase 3: Non-76 (.ineligible) exit on retiring in-flight read reports
+        // `requestId: "input"` and `worker-retirement-ack-failed` so Host pauses cleanly.
+        do {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            let retiringTicket = try XCTUnwrap(h.engine.outstanding)
+            h.env.abortResult = .ineligible
+            h.engine.applicationEvent(.init(application: h.app, eventTimeMs: h.clock.unixMs))
+            h.clock.advance(retiringTicket.deadlineMonotonicMs - h.clock.monotonicMs)
+            h.engine.workerRetiringReadDeadlineReached(retiringTicket)
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.stateFrames.last?["requestId"], .string("input"))
+            XCTAssertEqual(h.reason, .string("worker-retirement-ack-failed"))
+        }
+
+        // Subcase 4: Stale or duplicate workerRetiringReadDeadlineReached callbacks
+        // are ignored once consumed or when a new read is already outstanding.
+        do {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            let firstTicket = try XCTUnwrap(h.engine.outstanding)
+            h.engine.applicationEvent(.init(application: h.app, eventTimeMs: h.clock.unixMs))
+            h.tick(after: 50)
+            let liveTicket = try XCTUnwrap(h.engine.outstanding)
+            h.clock.advance(firstTicket.deadlineMonotonicMs - h.clock.monotonicMs)
+            let abortedBefore = h.env.aborted.count
+            h.engine.workerRetiringReadDeadlineReached(firstTicket)
+            XCTAssertEqual(h.env.aborted.count, abortedBefore, "Stale retiring callback must not kill a live read")
+            XCTAssertEqual(h.engine.state, "running")
+            XCTAssertEqual(h.engine.outstanding, liveTicket)
+        }
+    }
+
+    func testRetiringReadDeadlineDuringSecureInputPreservesSecureInputPauseAndBoundsBudget() throws {
+        // Subcase 1: Exact exit 76 (.reaped) during Secure Input preserves `.paused(.secureInput)`,
+        // defers gap emission while Host dispatch is closed, and emits gap AFTER `secure-input-cleared`.
+        do {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            let retiringTicket = try XCTUnwrap(h.engine.outstanding)
+            h.env.secureInputBlocked = true
+            h.engine.secureInputDetected()
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("secure-input-suppressed"))
+
+            h.clock.advance(retiringTicket.deadlineMonotonicMs - h.clock.monotonicMs)
+            h.engine.workerRetiringReadDeadlineReached(retiringTicket)
+            XCTAssertEqual(h.env.aborted, [retiringTicket])
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("secure-input-suppressed"), "Must not overwrite secure-input pause with read-timeout-recovering")
+            XCTAssertTrue(h.observations("gap").isEmpty, "Gap must be deferred until secure-input-cleared reopens Host dispatch")
+
+            // Duplicate callback for already-consumed retiring ticket must be ignored.
+            h.engine.workerRetiringReadDeadlineReached(retiringTicket)
+            XCTAssertEqual(h.env.aborted.count, 1)
+            XCTAssertEqual(h.reason, .string("secure-input-suppressed"))
+
+            h.env.secureInputBlocked = false
+            h.engine.desktopChanged(.unlocked, accessibility: true)
+            XCTAssertEqual(h.engine.state, "running")
+            XCTAssertEqual(h.reason, .string("secure-input-cleared"))
+            XCTAssertEqual(h.observations("gap").last?["payload"]?["diagnostic"]?["code"], .string("read-deadline"))
+            let clearedAt = try XCTUnwrap(h.frames.lastIndex { $0["reason"] == .string("secure-input-cleared") })
+            let gapAt = try XCTUnwrap(h.frames.lastIndex { $0["payload"]?["kind"] == .string("gap") })
+            XCTAssertLessThan(clearedAt, gapAt, "Host must see secure-input-cleared before the deferred timeout gap")
+        }
+
+        // Subcase 2: `.awaitingExit` -> `.reaped` via `tick()` polls on a 25ms cadence while
+        // preserving `.paused(.secureInput)`, then emits deferred gap on Secure Input clear.
+        do {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            let retiringTicket = try XCTUnwrap(h.engine.outstanding)
+            h.env.abortResult = .awaitingExit
+            h.env.cleanupResult = .awaitingExit
+            h.env.secureInputBlocked = true
+            h.engine.secureInputDetected()
+
+            h.clock.advance(retiringTicket.deadlineMonotonicMs - h.clock.monotonicMs)
+            h.engine.workerRetiringReadDeadlineReached(retiringTicket)
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("secure-input-suppressed"))
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, h.clock.monotonicMs + 25)
+            XCTAssertTrue(h.observations("gap").isEmpty)
+
+            h.tick(after: 100)
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("secure-input-suppressed"))
+
+            h.env.cleanupResult = .reaped
+            h.tick(after: 25)
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("secure-input-suppressed"))
+            XCTAssertTrue(h.observations("gap").isEmpty)
+
+            h.env.secureInputBlocked = false
+            h.engine.desktopChanged(.unlocked, accessibility: true)
+            XCTAssertEqual(h.engine.state, "running")
+            XCTAssertEqual(h.reason, .string("secure-input-cleared"))
+            XCTAssertEqual(h.observations("gap").last?["payload"]?["diagnostic"]?["code"], .string("read-deadline"))
+        }
+
+        // Subcase 3: `.awaitingExit` exceeding the 1s reap cutoff OR `.ineligible` latches
+        // `worker-retirement-ack-failed` (`requestId: "input"`) and blocks automatic Secure Input resume.
+        for mode in ["reap-timeout", "ineligible"] {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            let retiringTicket = try XCTUnwrap(h.engine.outstanding)
+            h.env.abortResult = mode == "ineligible" ? .ineligible : .awaitingExit
+            h.env.cleanupResult = .awaitingExit
+            h.env.secureInputBlocked = true
+            h.engine.secureInputDetected()
+
+            h.clock.advance(retiringTicket.deadlineMonotonicMs - h.clock.monotonicMs)
+            h.engine.workerRetiringReadDeadlineReached(retiringTicket)
+            if mode == "reap-timeout" {
+                h.tick(after: 1_000)
+            }
+            XCTAssertEqual(h.engine.state, "paused", mode)
+            XCTAssertEqual(h.stateFrames.last?["requestId"], .string("input"), mode)
+            XCTAssertEqual(h.reason, .string("worker-retirement-ack-failed"), mode)
+            h.env.secureInputBlocked = false
+            h.engine.desktopChanged(.unlocked, accessibility: true)
+            XCTAssertEqual(h.engine.state, "paused", "\(mode) must remain latched after Secure Input ends")
+        }
+
+        // Subcase 4: Exhausting the 3/60s sliding timeout budget during Secure Input latches
+        // `read-timeout-exhausted` with `requestId: "input"` so Host transitions cleanly from secure-input-suppressed.
+        do {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            for delay: Int64 in [1_000, 2_000, 4_000] {
+                h.expire(try XCTUnwrap(h.engine.outstanding))
+                h.tick(after: delay)
+            }
+            let fourth = try XCTUnwrap(h.engine.outstanding)
+            h.env.secureInputBlocked = true
+            h.engine.secureInputDetected()
+            h.clock.advance(fourth.deadlineMonotonicMs - h.clock.monotonicMs)
+            h.engine.workerRetiringReadDeadlineReached(fourth)
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.stateFrames.last?["requestId"], .string("input"))
+            XCTAssertEqual(h.reason, .string("read-timeout-exhausted"))
+            h.env.secureInputBlocked = false
+            h.engine.desktopChanged(.unlocked, accessibility: true)
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("read-timeout-exhausted"))
+        }
+
+        // Subcase 5: `desktopChanged(.unlocked, accessibility: true)` arriving BEFORE `tick()`
+        // while `secureInputTimeoutReapStartedMs != nil` must resolve the pending reap first:
+        // a non-76 `.ineligible` exit (even with `readyForRead == true`) must latch, never auto-resume.
+        do {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            let retiringTicket = try XCTUnwrap(h.engine.outstanding)
+            h.env.abortResult = .awaitingExit
+            h.env.cleanupResult = .ineligible
+            h.env.ready = true // Models WorkerManager.poll() clearing timedOutWorker after exit 70.
+            h.env.secureInputBlocked = true
+            h.engine.secureInputDetected()
+
+            h.clock.advance(retiringTicket.deadlineMonotonicMs - h.clock.monotonicMs)
+            h.engine.workerRetiringReadDeadlineReached(retiringTicket)
+            XCTAssertEqual(h.reason, .string("secure-input-suppressed"))
+
+            // Background patrol completes with Secure Input cleared before `tick()` runs.
+            h.env.secureInputBlocked = false
+            h.engine.desktopChanged(.unlocked, accessibility: true)
+            XCTAssertEqual(h.engine.state, "paused", "Non-76 exit during Secure Input reap must NEVER silently resume")
+            XCTAssertEqual(h.stateFrames.last?["requestId"], .string("input"))
+            XCTAssertEqual(h.reason, .string("worker-retirement-ack-failed"))
+            XCTAssertEqual(h.env.launched.count, 1)
+        }
+
+        // Subcase 6: Same race when child actually exited 76 (`.reaped` < 1s):
+        // `desktopChanged` before `tick()` resolves the reap, resumes, and emits the deferred gap.
+        do {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            let retiringTicket = try XCTUnwrap(h.engine.outstanding)
+            h.env.abortResult = .awaitingExit
+            h.env.cleanupResult = .reaped
+            h.env.ready = true
+            h.env.secureInputBlocked = true
+            h.engine.secureInputDetected()
+
+            h.clock.advance(retiringTicket.deadlineMonotonicMs - h.clock.monotonicMs)
+            h.engine.workerRetiringReadDeadlineReached(retiringTicket)
+            h.clock.advance(50)
+            h.env.secureInputBlocked = false
+            h.engine.desktopChanged(.unlocked, accessibility: true)
+            XCTAssertEqual(h.engine.state, "running")
+            XCTAssertEqual(h.reason, .string("secure-input-cleared"))
+            XCTAssertEqual(h.observations("gap").last?["payload"]?["diagnostic"]?["code"], .string("read-deadline"))
         }
     }
 }

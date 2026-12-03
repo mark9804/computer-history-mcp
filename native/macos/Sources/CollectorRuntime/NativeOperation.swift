@@ -60,6 +60,7 @@ enum NativeAttribute: Int64, CaseIterable, Sendable {
     case menuBar = 25
     case selectedChildren = 26
     case menuMetadataBatch = 27
+    case securityMetadataBatch = 28
 }
 
 /// Closed diagnostic codes for worker execution stages recorded in shared memory

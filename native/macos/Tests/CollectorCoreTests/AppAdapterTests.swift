@@ -2037,4 +2037,150 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertTrue(backend.textReads.isEmpty, "No text read permitted for focused \(variant.name)")
         }
     }
+
+    func testSafeAXContextReadTextUsesSecurityOnlyInspectionForInspectedNodesAndFallsBackForUninspected() {
+        final class SecurityTrackingBackend: AXSurfaceBackend {
+            var nodes: [Int: MockNode]
+            var fullInspects: [Int] = []
+            var securityInspects: [Int] = []
+            var boundsReads: [Int] = []
+            var textReads: [Int] = []
+            let windowRect = SurfaceAbsoluteRect(x: 0, y: 0, width: 800, height: 600)
+
+            init(_ nodes: [Int: MockNode]) { self.nodes = nodes }
+            func verifyDesktopAndApplication() -> SurfaceReadFailure? { nil }
+            func inspectBackendNode(_ index: Int, isRoot: Bool) -> AXBackendInspection {
+                fullInspects.append(index)
+                guard let node = nodes[index] else { return .pruned(.providerRefused) }
+                return .allowed(
+                    role: node.role,
+                    subrole: node.subrole,
+                    protectedContent: node.protectedContent,
+                    childCount: node.children.count,
+                    isFocused: node.isFocused,
+                    observedAtMs: 1_000,
+                    windowTitle: isRoot ? node.windowTitle : nil,
+                    absoluteRect: node.bounds,
+                    label: node.label
+                )
+            }
+            func inspectBackendNodeSecurity(_ index: Int, isRoot: Bool) -> AXBackendSecurityInspection {
+                securityInspects.append(index)
+                guard let node = nodes[index] else { return .pruned(.providerRefused) }
+                return .allowed(
+                    role: node.role,
+                    subrole: node.subrole,
+                    protectedContent: node.protectedContent,
+                    isFocused: node.isFocused
+                )
+            }
+            func parentBackendNode(of index: Int) -> Int? { nodes[index]?.parent }
+            func childrenBackendPage(of index: Int, expectedRole: String, offset: Int, limit: Int) -> WeightedSurfaceChildrenRead<Int> {
+                guard let node = nodes[index], node.role == expectedRole else { return .unavailable(.securityPruned) }
+                return .values(Array(node.children.dropFirst(offset).prefix(limit)))
+            }
+            func readBackendNodeText(_ index: Int, expectedRole: String, maxUnits: Int, staticTextProbe: StaticTextPolicy) -> AXBackendTextRead {
+                textReads.append(index)
+                guard let raw = nodes[index]?.text else { return .unavailable(reasons: ["node-text-unavailable"]) }
+                return .text(value: raw, complete: true, reasons: [])
+            }
+            func readBackendNodeBounds(_ index: Int, windowRect: SurfaceAbsoluteRect) -> (SurfaceBounds, Int64)? {
+                boundsReads.append(index)
+                guard let rect = nodes[index]?.bounds, let rel = rect.relative(to: windowRect) else { return nil }
+                return (rel, 1_050)
+            }
+            func readBackendWindowRect() -> SurfaceAbsoluteRect? { windowRect }
+            func verifyFinalSurfaceBoundary() -> SurfaceReadFailure? { nil }
+        }
+
+        XCTAssertEqual(DeclarativeAdapter.generic.spec.pageSize, 16)
+
+        let backend = SecurityTrackingBackend([
+            0: MockNode(role: "AXWindow", children: [1, 2]),
+            1: MockNode(role: "AXStaticText", parent: 0, text: "Inspected Label", bounds: SurfaceAbsoluteRect(x: 10, y: 20, width: 100, height: 24)),
+            2: MockNode(role: "AXTextField", subrole: .value("AXStandardTextField"), parent: 0, text: "Uninspected Input", bounds: SurfaceAbsoluteRect(x: 10, y: 50, width: 200, height: 30)),
+        ])
+        let app = ApplicationIdentity(applicationId: "org.example.security-fastpath", processId: 77, processStartTime: "birth")
+        let policy = CapturePolicy(allowedApplicationIds: ["org.example.security-fastpath"], captureScope: "window", fieldSecurity: "denylist")
+        let context = SafeAXContext(
+            application: app,
+            policy: policy,
+            spec: DeclarativeAdapter.generic.spec,
+            scope: "window",
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: backend
+        )
+        context.initialWindowRect = backend.windowRect
+
+        // Inspect node 1 during traversal -> full inspect captures bounds.
+        XCTAssertNotNil(context.inspect(AXNodeHandle(index: 1)))
+        XCTAssertEqual(backend.fullInspects, [1])
+        XCTAssertTrue(backend.securityInspects.isEmpty)
+
+        // Reading text of already-inspected node 1 uses 3-attr security re-check and
+        // reuses cached bounds without re-fetching full metadata or bounds.
+        let text1 = context.readText(of: AXNodeHandle(index: 1))
+        XCTAssertEqual(text1?.text, "Inspected Label")
+        XCTAssertEqual(backend.fullInspects, [1])
+        XCTAssertEqual(backend.securityInspects, [1])
+        XCTAssertTrue(backend.boundsReads.isEmpty)
+
+        // Reading text of an uninspected node 2 falls back to full inspectBackendNode.
+        let text2 = context.readText(of: AXNodeHandle(index: 2))
+        XCTAssertEqual(text2?.text, "Uninspected Input")
+        XCTAssertEqual(backend.fullInspects, [1, 2])
+        XCTAssertEqual(backend.securityInspects, [1])
+
+        // If node 1 mutates into a sensitive field before a subsequent readText,
+        // the security-only path still fails closed and blocks text extraction.
+        backend.nodes[1]?.protectedContent = .value(true)
+        let blocked = context.readText(of: AXNodeHandle(index: 1))
+        XCTAssertNil(blocked)
+        XCTAssertEqual(backend.securityInspects, [1, 1])
+        XCTAssertEqual(backend.textReads, [1, 2], "Sensitive mutation must block before readBackendNodeText")
+
+        // When an already-inspected node had no cached bounds (e.g. initialWindowRect was nil
+        // during inspect), readText still uses security-only inspect and falls back to readBackendNodeBounds.
+        let deferredBoundsContext = SafeAXContext(
+            application: app,
+            policy: policy,
+            spec: DeclarativeAdapter.generic.spec,
+            scope: "window",
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: backend
+        )
+        backend.nodes[1]?.protectedContent = .value(false)
+        XCTAssertNotNil(deferredBoundsContext.inspect(AXNodeHandle(index: 1)))
+        deferredBoundsContext.initialWindowRect = backend.windowRect
+        let textWithFallbackBounds = deferredBoundsContext.readText(of: AXNodeHandle(index: 1))
+        XCTAssertEqual(textWithFallbackBounds?.text, "Inspected Label")
+        XCTAssertEqual(backend.boundsReads, [1], "Missing sampledBounds must still fall back to readBackendNodeBounds")
+
+        // For a browser root node, readText must keep full inspectBackendNode even after inspect
+        // so private window title changes on root cannot be bypassed.
+        let browserBackend = SecurityTrackingBackend([
+            0: MockNode(role: "AXTextField", subrole: .value("AXStandardTextField"), text: "Query", windowTitle: "Google Chrome"),
+        ])
+        let browserApp = ApplicationIdentity(applicationId: "com.google.Chrome", processId: 78, processStartTime: "birth")
+        let browserPolicy = CapturePolicy(applicationScope: "denylist", allowBrowserContent: true, captureScope: "focused", fieldSecurity: "denylist")
+        let browserContext = SafeAXContext(
+            application: browserApp,
+            policy: browserPolicy,
+            spec: DeclarativeAdapter.browserFamily.spec,
+            scope: "focused",
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: browserBackend,
+            isBrowserCandidate: true
+        )
+        XCTAssertNotNil(browserContext.inspect(AXNodeHandle(index: 0)))
+        XCTAssertEqual(browserBackend.fullInspects, [0])
+        browserBackend.nodes[0]?.windowTitle = "Google Chrome (Incognito)"
+        XCTAssertNil(browserContext.readText(of: AXNodeHandle(index: 0)))
+        XCTAssertEqual(browserBackend.fullInspects, [0, 0], "Browser root readText must run full inspectBackendNode")
+        XCTAssertTrue(browserBackend.securityInspects.isEmpty)
+        XCTAssertEqual(browserContext.abortFailure, .securityExcluded)
+    }
 }

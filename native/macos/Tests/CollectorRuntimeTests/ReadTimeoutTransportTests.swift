@@ -160,4 +160,131 @@ final class ReadTimeoutTransportTests: XCTestCase {
             XCTAssertEqual(secureNotices, revision == 8 ? 1 : 0, "revision \(revision)")
         }
     }
+
+    func testRetiringInFlightReadRoutesExactDeadlineExitToRecoveryWithoutSIGKILLMaskingNon76Exit() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath()
+            .appendingPathComponent("dsh-retire-timeout-fixture-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { if root.lastPathComponent.hasPrefix("dsh-retire-timeout-fixture-"), root == root.resolvingSymlinksInPath() { try? FileManager.default.removeItem(at: root) } }
+
+        let source = root.appendingPathComponent("retire_timeout.c")
+        let exe = root.appendingPathComponent("retire_timeout")
+        try #"""
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <time.h>
+        #include <unistd.h>
+        int main(void) {
+            char bytes[65536];
+            if (!fgets(bytes, sizeof(bytes), stdin)) return 6;
+            char *mark = strstr(bytes, "\"deadlineMonotonicMs\":");
+            char *rev = strstr(bytes, "\"policyRevision\":");
+            if (!mark || !rev) return 7;
+            long long end = strtoll(strchr(mark, ':') + 1, 0, 10);
+            long revision = strtol(strchr(rev, ':') + 1, 0, 10);
+            alarm(4);
+            // Simulate a blocked in-flight AX IPC that never reads queued retire until deadline.
+            for (;;) {
+                struct timespec at;
+                clock_gettime(CLOCK_UPTIME_RAW, &at);
+                if (at.tv_sec * 1000LL + at.tv_nsec / 1000000 >= end) break;
+                struct timespec step = {0, 1000000};
+                nanosleep(&step, 0);
+            }
+            if (revision == 101) _exit(76);
+            if (revision == 102) _exit(70);
+            if (revision == 103) {
+                // Close stdout at deadline to trigger EOF, but stay alive without exiting 76.
+                close(STDOUT_FILENO);
+                for (;;) pause();
+            }
+            if (revision == 104) {
+                // Mirror XNU exit1->fdfree closing fd 0 before fd 1: close stdin first so
+                // parent's queued retire write hits EPIPE while stdout is still open, then _exit(76).
+                close(STDIN_FILENO);
+                struct timespec gap = {0, 35000000};
+                nanosleep(&gap, 0);
+                _exit(76);
+            }
+            return 99;
+        }
+        """#.write(to: source, atomically: true, encoding: .utf8)
+
+        let compiler = Process()
+        compiler.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        compiler.arguments = [source.path, "-o", exe.path]
+        try compiler.run()
+        compiler.waitUntilExit()
+        XCTAssertEqual(compiler.terminationStatus, 0)
+
+        for revision in [101, 102, 103, 104] {
+            let manager = WorkerManager(executable: exe.path, fixture: false, scenario: "unused")
+            defer { manager.cancel() }
+            let clock = SystemCollectorClock()
+            let ticket = ReadTicket(
+                token: UUID().uuidString,
+                policyRevision: Int64(revision),
+                captureEpoch: 1,
+                policy: CapturePolicy(inputText: true),
+                hint: nil,
+                deadlineMonotonicMs: clock.monotonicMs + 180,
+                deviceId: "test-device",
+                osSessionId: "test-session",
+                desktopId: "test-desktop"
+            )
+            var retiringDeadlines: [ReadTicket] = []
+            var abortResult: ReadTimeoutCleanup?
+            var faults: [String] = []
+            manager.retiringReadDeadlineReached = { reached in
+                retiringDeadlines.append(reached)
+                abortResult = manager.abortTimedOutRead(reached)
+            }
+            manager.inputDisabled = { faults.append($0) }
+
+            manager.launch(ticket)
+            if revision == 104 {
+                // Wait until child has closed stdin right at deadline, then queue retire so
+                // Darwin.write(input, ...) hits EPIPE while stdout is still open for 35ms.
+                while clock.monotonicMs < ticket.deadlineMonotonicMs + 10 {
+                    Thread.sleep(forTimeInterval: 0.004)
+                }
+                manager.retire()
+            } else {
+                // Start retirement while the read is still in flight.
+                manager.retire()
+            }
+            XCTAssertFalse(manager.readyForRead)
+
+            let waitLimit = clock.monotonicMs + 2_000
+            while retiringDeadlines.isEmpty && faults.isEmpty && clock.monotonicMs < waitLimit {
+                manager.poll()
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            XCTAssertEqual(retiringDeadlines, [ticket], "revision \(revision)")
+            XCTAssertTrue(faults.isEmpty, "revision \(revision) must route via retiringReadDeadlineReached, not fail directly")
+
+            var finalCleanup = try XCTUnwrap(abortResult, "revision \(revision)")
+            if revision == 103 {
+                // Hung child after stdout EOF must NOT be pre-emptively SIGKILLed into .reaped.
+                let probeUntil = clock.monotonicMs + 120
+                while finalCleanup == .awaitingExit && clock.monotonicMs < probeUntil {
+                    Thread.sleep(forTimeInterval: 0.005)
+                    finalCleanup = manager.timedOutReadCleanup()
+                }
+                XCTAssertEqual(finalCleanup, .awaitingExit, "retiring EOF without exit must stay awaitingExit without SIGKILL")
+                manager.cancel()
+                XCTAssertTrue(manager.readyForRead)
+            } else {
+                let reapLimit = clock.monotonicMs + 800
+                while finalCleanup == .awaitingExit && clock.monotonicMs < reapLimit {
+                    Thread.sleep(forTimeInterval: 0.004)
+                    finalCleanup = manager.timedOutReadCleanup()
+                }
+                let expected: ReadTimeoutCleanup = (revision == 101 || revision == 104) ? .reaped : .ineligible
+                XCTAssertEqual(finalCleanup, expected, "revision \(revision)")
+                XCTAssertTrue(manager.readyForRead, "revision \(revision)")
+            }
+        }
+    }
 }

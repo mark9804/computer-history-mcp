@@ -92,6 +92,7 @@ final class WorkerManager {
     private var idleUntil: Int64 = 0
     private var launchToken: String?
     private var retirement: WorkerRetirement?
+    private var retiringReadTicket: ReadTicket?
     private var timedOutWorker: TimedOutWorker?
     private var timeoutCleanup: ReadTimeoutCleanup = .ineligible
 
@@ -108,6 +109,7 @@ final class WorkerManager {
 
     var readyForRead: Bool { retirement == nil && timedOutWorker == nil && timeoutCleanup != .unconfirmed }
     var readDeadlineReached: (ReadTicket) -> Void = { _ in }
+    var retiringReadDeadlineReached: (ReadTicket) -> Void = { _ in }
     var dirty: () -> Void = {}
     var submitDirty: () -> Void = {}
     var menuAction: (MenuActionRecord) -> Void = { _ in }
@@ -347,10 +349,11 @@ final class WorkerManager {
         guard retirement == nil else { return } // Repeated A→B→C never replaces the handshake.
         guard pid > 0, session, sessionPolicy?.inputText == true, let launchToken else { cancel(); return }
         let now = retirementNow()
+        let inFlightTicket = ticket
         let state = WorkerRetirement(pid: pid, sessionToken: launchToken, retireToken: UUID().uuidString,
-            nowMs: now, readDeadlineMs: ticket?.deadlineMonotonicMs)
-        let readRemainingMs = (ticket?.deadlineMonotonicMs ?? now) - now, inFlight = ticket != nil
-        retirement = state; ticket = nil; readTrace = nil; idleUntil = 0
+            nowMs: now, readDeadlineMs: inFlightTicket?.deadlineMonotonicMs)
+        let readRemainingMs = (inFlightTicket?.deadlineMonotonicMs ?? now) - now, inFlight = inFlightTicket != nil
+        retirement = state; retiringReadTicket = inFlightTicket; ticket = nil; readTrace = nil; idleUntil = 0
         let command = JSONValue.object(["retire": .string(state.retireToken), "sessionToken": .string(launchToken)])
         guard var encoded = try? command.canonicalData() else { faultInput(stage: "worker-retire-encode"); return }
         encoded.append(10); pending.append(encoded)
@@ -437,6 +440,7 @@ final class WorkerManager {
             else { CollectorDebugTrace.record(stage, numbers: ["childPid": Int64(pid)], stack: true, line: line)
                 cancel(); if let activeTicket { failure(activeTicket) } }
         }
+        var deferredWritePipeError: Int32?
         if input >= 0, !pending.isEmpty {
             let (count, writeError): (Int, Int32) = pending.withUnsafeBytes {
                 let n = Darwin.write(input, $0.baseAddress, $0.count)
@@ -450,10 +454,22 @@ final class WorkerManager {
                 if pending.isEmpty, let retirement {
                     CollectorDebugTrace.record("worker-retire-sent", numbers: ["childPid": Int64(pid), "remainingMs": retirement.deadlineMs - retirementNow()])
                 }
+            } else if count < 0 && writeError != EAGAIN && writeError != EWOULDBLOCK && writeError != EINTR {
+                let deadlineTicket = ticket ?? (retirement?.acknowledged == false ? retiringReadTicket : nil)
+                if writeError == EPIPE, session,
+                   let deadlineTicket, deadlineTicket.policy.inputText == true,
+                   clock.monotonicMs >= deadlineTicket.deadlineMonotonicMs {
+                    // Child stdin closed at or past the read deadline (e.g. watchdog _exit(76)
+                    // before queued retire bytes drained). Still drain stdout first so any
+                    // inputDisabled/secureInput frame or EOF deadline recovery runs cleanly.
+                    closeInputDescriptor()
+                    deferredWritePipeError = writeError
+                } else {
+                    fail("worker-pipe-write", osError: writeError); return
+                }
             }
-            else if count < 0 && writeError != EAGAIN && writeError != EWOULDBLOCK && writeError != EINTR { fail("worker-pipe-write", osError: writeError); return }
             if pending.isEmpty && !session { closeInputDescriptor() }
-            else { syncInputWriteInterest() }
+            else if input >= 0 { syncInputWriteInterest() }
         }
         var eof = false
         for _ in 0..<16 {
@@ -589,7 +605,32 @@ final class WorkerManager {
                 readDeadlineReached(ticket)
                 if pid == 0 { return } // Exact expired ticket was sealed in the callback.
             }
+            if session, let retirement, !retirement.acknowledged,
+               let retiringTicket = retiringReadTicket,
+               retiringTicket.policy.inputText == true,
+               clock.monotonicMs >= retiringTicket.deadlineMonotonicMs {
+                retiringReadDeadlineReached(retiringTicket)
+                if pid == 0 { return } // Exact retiring read timeout was sealed in the callback.
+            }
             fail("worker-eof")
+            return
+        }
+        if let deferredWritePipeError {
+            if session, let active = ticket, active.policy.inputText == true,
+               clock.monotonicMs >= active.deadlineMonotonicMs {
+                readDeadlineReached(active)
+                if pid == 0 { return }
+            }
+            if session, let retirement, !retirement.acknowledged,
+               let retiringTicket = retiringReadTicket,
+               retiringTicket.policy.inputText == true,
+               clock.monotonicMs >= retiringTicket.deadlineMonotonicMs {
+                // XNU closes fd 0 before fd 1 during _exit(76): input EPIPE can arrive
+                // microseconds before stdout EOF. Keep waiting for stdout EOF / exit
+                // notification (bounded by retirement.deadlineMs) instead of faulting.
+                return
+            }
+            fail("worker-pipe-write", osError: deferredWritePipeError)
         }
     }
 
@@ -600,6 +641,7 @@ final class WorkerManager {
         let requestId: Int64?
         let diagnostic: WorkerReadTrace?
         let progress: WorkerProgressPage?
+        let requireExplicitDeadlineExit: Bool
         var signalAttempted = false
         var forced = false
     }
@@ -688,7 +730,9 @@ final class WorkerManager {
         let now = clock.monotonicMs
         let isActiveTicket = self.ticket == ticket
         let isLateCompletion = self.completingTicket == ticket
-        guard now >= ticket.deadlineMonotonicMs, (isActiveTicket || isLateCompletion), retirement == nil,
+        let isRetiringTicket = retirement != nil && retirement?.acknowledged == false && self.retiringReadTicket == ticket
+        guard now >= ticket.deadlineMonotonicMs, (isActiveTicket || isLateCompletion || isRetiringTicket),
+              (isRetiringTicket || retirement == nil),
               pid > 0, timedOutWorker == nil, session, ticket.policy.inputText == true else { return .ineligible }
         if scanPendingBoundaryFramesBeforeAbort() {
             return .ineligible
@@ -698,10 +742,13 @@ final class WorkerManager {
         // Probe and SIGKILL live child BEFORE sealing/closing pipes so a still-running
         // session worker cannot observe stdin EOF (exit 0) or stdout EPIPE (exit 74)
         // and race ahead of SIGKILL into an unrecoverable non-deadline exit status.
+        // For retiring workers triggered by stdout EOF, do NOT SIGKILL ahead of reap:
+        // require the authentic `sessionReadDeadlineExit` (76) from the child watchdog.
         let observed = probeExit(child)
         var owned = TimedOutWorker(pid: child, startedMs: now, deadlineMs: ticket.deadlineMonotonicMs,
-            requestId: ticket.debugRequestId, diagnostic: diagnostic, progress: progress)
-        if case .pending = observed {
+            requestId: ticket.debugRequestId, diagnostic: diagnostic, progress: progress,
+            requireExplicitDeadlineExit: isRetiringTicket)
+        if !isRetiringTicket, case .pending = observed {
             owned.signalAttempted = true
             if kill(child, SIGKILL) == 0 { owned.forced = true }
             else { let error = errno; if error != ESRCH { traceCleanup("unconfirmed", owned, error: error) } }
@@ -722,7 +769,7 @@ final class WorkerManager {
         case .pending:
             // Only waitpid returning 0 proves the PID is still our child. An
             // interrupted wait does not. The control loop never blocks here.
-            if !child.signalAttempted {
+            if !child.requireExplicitDeadlineExit, !child.signalAttempted {
                 var signalled = child
                 signalled.signalAttempted = true
                 if kill(child.pid, SIGKILL) == 0 { signalled.forced = true }
@@ -748,7 +795,9 @@ final class WorkerManager {
             let wait = POSIXWaitStatus(raw: status)
             // 70 was also used for unrelated errors. SessionTransport's
             // private deadline-only code is distinct from those exits.
-            let knownDeadlineExit = (wait.termSignal == SIGKILL && child.forced) || wait.exitCode == sessionReadDeadlineExit
+            let knownDeadlineExit = child.requireExplicitDeadlineExit
+                ? (wait.exitCode == sessionReadDeadlineExit)
+                : ((wait.termSignal == SIGKILL && child.forced) || wait.exitCode == sessionReadDeadlineExit)
             if clock.monotonicMs - child.startedMs >= 1_000 {
                 // Owner must explicitly resume; we did eventually see the exact exit.
                 traceCleanup("unconfirmed", child, status: status); timeoutCleanup = .ineligible
@@ -769,7 +818,7 @@ final class WorkerManager {
     private func sealWorker() {
         detachChildEventSources()
         progressPage = nil
-        pid = 0; ticket = nil; readTrace = nil
+        pid = 0; ticket = nil; retiringReadTicket = nil; readTrace = nil
         session = false; sessionPolicy = nil; sessionEpoch = nil; idleUntil = 0; launchToken = nil; retirement = nil
         pending.removeAll(keepingCapacity: false); bytes.removeAll(keepingCapacity: false)
     }

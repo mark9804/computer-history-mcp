@@ -434,4 +434,46 @@ done
         XCTAssertEqual(idle.phase, 5)
         XCTAssertFalse(idle.inRequestDeadline)
     }
+
+    func testWorkerDeadlineInputFailureLatchesOutRequestDeadlineExit() {
+        let watchdog = WorkerDeadline(1_000)
+        watchdog.beginRequest(1_500)
+        XCTAssertTrue(watchdog.watchdogSnapshot(1_500).inRequestDeadline)
+
+        // Once the input listener fails, the watchdog extends its deadline so the
+        // main thread can flush `inputDisabled`, and must never emit exit 76
+        // (recoverable read deadline), even if a subsequent request is armed.
+        watchdog.markInputFailure(now: 1_200)
+        let beforeExtendedDeadline = watchdog.watchdogSnapshot(1_500)
+        XCTAssertFalse(beforeExtendedDeadline.expired)
+        XCTAssertFalse(beforeExtendedDeadline.inRequestDeadline)
+
+        let atExtendedDeadline = watchdog.watchdogSnapshot(6_700)
+        XCTAssertTrue(atExtendedDeadline.expired)
+        XCTAssertFalse(atExtendedDeadline.inRequestDeadline)
+
+        watchdog.beginRequest(2_500)
+        let rearmed = watchdog.watchdogSnapshot(2_500)
+        XCTAssertTrue(rearmed.expired)
+        XCTAssertFalse(rearmed.inRequestDeadline)
+    }
+
+    func testSessionInputFailureImmediatelyLatchesWatchdogAndShortCircuitsReadWithoutOSCalls() {
+        let watchdog = WorkerDeadline(1_000)
+        watchdog.beginRequest(1_500)
+        XCTAssertTrue(watchdog.watchdogSnapshot(1_500).inRequestDeadline)
+
+        let session = AXWorkerSession()
+        session.onInputFailure = { watchdog.markInputFailure(now: 1_200) }
+        session.inputFailure = "input-monitoring-disabled"
+
+        XCTAssertFalse(watchdog.watchdogSnapshot(1_500).inRequestDeadline)
+        XCTAssertFalse(session.isInputHealthyForDeadlineExit)
+
+        // Read must fail fast with the recorded input failure before touching desktop/AX APIs.
+        let result = session.read(request())
+        XCTAssertEqual(result.reason, "input-monitoring-disabled")
+        XCTAssertNil(result.text)
+        XCTAssertNil(result.surface)
+    }
 }

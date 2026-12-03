@@ -19,6 +19,17 @@ public enum AXBackendInspection {
     case fatal(SurfaceReadFailure)
 }
 
+public enum AXBackendSecurityInspection {
+    case allowed(
+        role: String,
+        subrole: TextSecurityGate.SubroleRead,
+        protectedContent: TextSecurityGate.ProtectedContentRead,
+        isFocused: Bool
+    )
+    case pruned(WeightedSurfaceTraversalReason)
+    case fatal(SurfaceReadFailure)
+}
+
 public enum AXBackendTextRead {
     case text(value: String, complete: Bool, reasons: [String])
     case unavailable(reasons: [String])
@@ -30,6 +41,7 @@ public protocol AXSurfaceBackend: AnyObject {
     func bindSurfaceContext(_ context: SafeAXContext?)
     func verifyDesktopAndApplication() -> SurfaceReadFailure?
     func inspectBackendNode(_ index: Int, isRoot: Bool) -> AXBackendInspection
+    func inspectBackendNodeSecurity(_ index: Int, isRoot: Bool) -> AXBackendSecurityInspection
     func parentBackendNode(of index: Int) -> Int?
     func childrenBackendPage(of index: Int, expectedRole: String, offset: Int, limit: Int) -> WeightedSurfaceChildrenRead<Int>
     func readBackendNodeText(_ index: Int, expectedRole: String, maxUnits: Int, staticTextProbe: StaticTextPolicy) -> AXBackendTextRead
@@ -46,6 +58,21 @@ public protocol AXSurfaceBackend: AnyObject {
 
 public extension AXSurfaceBackend {
     func bindSurfaceContext(_ context: SafeAXContext?) {}
+    func inspectBackendNodeSecurity(_ index: Int, isRoot: Bool) -> AXBackendSecurityInspection {
+        switch inspectBackendNode(index, isRoot: isRoot) {
+        case let .allowed(role, subrole, protectedContent, _, isFocused, _, _, _, _, _, _, _):
+            return .allowed(
+                role: role,
+                subrole: subrole,
+                protectedContent: protectedContent,
+                isFocused: isFocused
+            )
+        case .pruned(let reason):
+            return .pruned(reason)
+        case .fatal(let failure):
+            return .fatal(failure)
+        }
+    }
     func resolveRegionParentRoot() -> Int? { nil }
     func classifyStrictNodeSecurity(
         _ index: Int,
@@ -74,6 +101,25 @@ public final class SafeAXContext {
 
     private enum NodeGateOutcome {
         case allowed(VerifiedNode)
+        case pruned(WeightedSurfaceTraversalReason)
+        case aborted
+    }
+
+    private struct VerifiedNodeSecurity {
+        let role: String
+        let subrole: TextSecurityGate.SubroleRead
+        let protectedContent: TextSecurityGate.ProtectedContentRead
+        let isFocused: Bool
+    }
+
+    private enum SecurityGateOutcome {
+        case allowed(VerifiedNodeSecurity)
+        case pruned(WeightedSurfaceTraversalReason)
+        case aborted
+    }
+
+    private enum GateCheckResult {
+        case pass
         case pruned(WeightedSurfaceTraversalReason)
         case aborted
     }
@@ -233,6 +279,53 @@ public final class SafeAXContext {
         budget.beginFinalValidation()
     }
 
+    /// Shared pre-read privacy and budget gate for both full node inspection
+    /// and 3-attribute security re-verification.
+    private func checkNodeSecurityGate(
+        node: AXNodeHandle,
+        isRoot: Bool,
+        role: String,
+        subrole: TextSecurityGate.SubroleRead,
+        protectedContent: TextSecurityGate.ProtectedContentRead,
+        isFocused: Bool,
+        callsBefore: Int
+    ) -> GateCheckResult {
+        if role == "AXSecureTextField" || protectedContent == .value(true) {
+            if isRoot || isFocused || node == focus {
+                abort(.securityExcluded)
+                return .aborted
+            }
+            if budget.calls == callsBefore, !recordBackendCalls(1) {
+                return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
+            }
+            return .pruned(.securityPruned)
+        }
+        if case .value(let sub) = subrole, TextSecurityGate.isSensitiveSubrole(sub) {
+            if isRoot || isFocused || node == focus {
+                abort(.securityExcluded)
+                return .aborted
+            }
+            if budget.calls == callsBefore, !recordBackendCalls(1) {
+                return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
+            }
+            return .pruned(.securityPruned)
+        }
+        guard TextSecurityGate.mayTraverse(subrole: subrole, protectedContent: protectedContent) else {
+            if isRoot {
+                abort(.boundaryUnverified)
+                return .aborted
+            }
+            if budget.calls == callsBefore, !recordBackendCalls(1) {
+                return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
+            }
+            return .pruned(.securityPruned)
+        }
+        if budget.calls == callsBefore, !recordBackendCalls(1) {
+            return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
+        }
+        return .pass
+    }
+
     /// Unified kernel inspection and pre-read privacy gate shared by traversal,
     /// text reads, and future non-text control-state read primitives.
     private func fetchAndGateNode(_ node: AXNodeHandle, enforceIgnoredFilter: Bool) -> NodeGateOutcome {
@@ -261,38 +354,18 @@ public final class SafeAXContext {
                 abort(.securityExcluded)
                 return .aborted
             }
-            if role == "AXSecureTextField" || protectedContent == .value(true) {
-                if isRoot || isFocused || node == focus {
-                    abort(.securityExcluded)
-                    return .aborted
-                }
-                if budget.calls == before, !recordBackendCalls(1) {
-                    return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
-                }
-                return .pruned(.securityPruned)
-            }
-            if case .value(let sub) = subrole, TextSecurityGate.isSensitiveSubrole(sub) {
-                if isRoot || isFocused || node == focus {
-                    abort(.securityExcluded)
-                    return .aborted
-                }
-                if budget.calls == before, !recordBackendCalls(1) {
-                    return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
-                }
-                return .pruned(.securityPruned)
-            }
-            guard TextSecurityGate.mayTraverse(subrole: subrole, protectedContent: protectedContent) else {
-                if isRoot {
-                    abort(.boundaryUnverified)
-                    return .aborted
-                }
-                if budget.calls == before, !recordBackendCalls(1) {
-                    return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
-                }
-                return .pruned(.securityPruned)
-            }
-            if budget.calls == before, !recordBackendCalls(1) {
-                return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
+            switch checkNodeSecurityGate(
+                node: node,
+                isRoot: isRoot,
+                role: role,
+                subrole: subrole,
+                protectedContent: protectedContent,
+                isFocused: isFocused,
+                callsBefore: before
+            ) {
+            case .aborted: return .aborted
+            case .pruned(let reason): return .pruned(reason)
+            case .pass: break
             }
             let safeSubrole: String?
             if case .value(let sub) = subrole, !sub.isEmpty {
@@ -319,6 +392,49 @@ public final class SafeAXContext {
                 identifier: identifier,
                 label: label
             ))
+        }
+    }
+
+    /// Lightweight 3-attribute security re-verification for nodes whose display
+    /// metadata and bounds were already captured during traversal.
+    private func fetchAndGateNodeSecurity(_ node: AXNodeHandle) -> SecurityGateOutcome {
+        guard verifyKernelGates() else { return .aborted }
+        guard canContinue else {
+            return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
+        }
+        guard let backend else { return .pruned(.providerRefused) }
+        let isRoot = node == root
+        let before = budget.calls
+        let outcome = backend.inspectBackendNodeSecurity(node.index, isRoot: isRoot)
+        switch outcome {
+        case .fatal(let failure):
+            abort(failure)
+            return .aborted
+        case .pruned(let reason):
+            if budget.calls == before, !recordBackendCalls(1) {
+                return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
+            }
+            return .pruned(reason)
+        case let .allowed(role, subrole, protectedContent, isFocused):
+            switch checkNodeSecurityGate(
+                node: node,
+                isRoot: isRoot,
+                role: role,
+                subrole: subrole,
+                protectedContent: protectedContent,
+                isFocused: isFocused,
+                callsBefore: before
+            ) {
+            case .aborted: return .aborted
+            case .pruned(let reason): return .pruned(reason)
+            case .pass:
+                return .allowed(VerifiedNodeSecurity(
+                    role: role,
+                    subrole: subrole,
+                    protectedContent: protectedContent,
+                    isFocused: isFocused
+                ))
+            }
         }
     }
 
@@ -448,73 +564,112 @@ public final class SafeAXContext {
     }
 
     public func readText(of node: AXNodeHandle, maxUnits: Int? = nil) -> (text: String, complete: Bool, reasons: [String])? {
-        let verified: VerifiedNode
-        switch fetchAndGateNode(node, enforceIgnoredFilter: false) {
-        case .aborted:
-            return nil
-        case .pruned(let reason):
+        func recordPrunedReason(_ reason: WeightedSurfaceTraversalReason) {
             switch reason {
             case .workBudget: extraReasons.insert("tree-call-budget")
             case .timeBudget: extraReasons.insert("tree-time-budget")
             case .securityPruned: extraReasons.insert("node-security-excluded")
             default: extraReasons.insert("node-text-unavailable")
             }
-            return nil
-        case .allowed(let value):
-            verified = value
         }
 
-        if let prior = inspectedNodes[node], prior.role != verified.role {
+        let prior = inspectedNodes[node]
+        let requiresFullInspect = prior == nil || (
+            node == root && BrowserGate.shouldBlockPrivateWindows(
+                applicationId: application.applicationId,
+                spec: spec,
+                isBrowserCandidate: isBrowserCandidate
+            )
+        )
+
+        let verifiedRole: String
+        let verifiedSubrole: TextSecurityGate.SubroleRead
+        let verifiedProtectedContent: TextSecurityGate.ProtectedContentRead
+        let verifiedIsFocused: Bool
+        var fullVerified: VerifiedNode?
+
+        if requiresFullInspect {
+            switch fetchAndGateNode(node, enforceIgnoredFilter: false) {
+            case .aborted:
+                return nil
+            case .pruned(let reason):
+                recordPrunedReason(reason)
+                return nil
+            case .allowed(let value):
+                fullVerified = value
+                verifiedRole = value.role
+                verifiedSubrole = value.subrole
+                verifiedProtectedContent = value.protectedContent
+                verifiedIsFocused = value.isFocused
+            }
+        } else {
+            switch fetchAndGateNodeSecurity(node) {
+            case .aborted:
+                return nil
+            case .pruned(let reason):
+                recordPrunedReason(reason)
+                return nil
+            case .allowed(let value):
+                verifiedRole = value.role
+                verifiedSubrole = value.subrole
+                verifiedProtectedContent = value.protectedContent
+                verifiedIsFocused = value.isFocused
+            }
+        }
+
+        if let prior, prior.role != verifiedRole {
             if node == root { abort(.boundaryMismatch) }
             else { extraReasons.insert("node-role-changed") }
             return nil
         }
         let security = TextSecurityGate.classifyMetadata(
-            role: verified.role,
-            subrole: verified.subrole,
-            protectedContent: verified.protectedContent,
+            role: verifiedRole,
+            subrole: verifiedSubrole,
+            protectedContent: verifiedProtectedContent,
             policy: policy,
             strictFallback: {
                 if let resolved = self.backend?.classifyStrictNodeSecurity(
                     node.index,
-                    role: verified.role,
-                    subrole: verified.subrole
+                    role: verifiedRole,
+                    subrole: verifiedSubrole
                 ) {
                     return resolved
                 }
-                if case .value(let value) = verified.subrole {
-                    return TextSecurityGate.classify(role: verified.role, subrole: value)
+                if case .value(let value) = verifiedSubrole {
+                    return TextSecurityGate.classify(role: verifiedRole, subrole: value)
                 }
                 return .unknown
             }
         )
         if abortFailure != nil { return nil }
         if security == .sensitive {
-            if node == root || verified.isFocused || node == focus { abort(.securityExcluded) }
+            if node == root || verifiedIsFocused || node == focus { abort(.securityExcluded) }
             extraReasons.insert("node-security-excluded")
             return nil
         }
-        guard ["AXTextField", "AXTextArea", "AXStaticText"].contains(verified.role),
+        guard ["AXTextField", "AXTextArea", "AXStaticText"].contains(verifiedRole),
               policy.allows(security) else {
             extraReasons.insert("node-security-excluded")
             return nil
         }
 
-        let safeLabel = SafeAXDisplayText.label(
-            title: verified.label,
-            description: chargedDisplayText[node],
-            maxUnits: spec.maxNodeTextUnits
-        )
-        inspectedNodes[node] = AXNodeInfo(
-            handle: node,
-            role: verified.role,
-            childCount: verified.childCount,
-            isFocused: verified.isFocused,
-            observedAtMs: verified.observedAtMs,
-            identifier: verified.identifier,
-            subrole: verified.safeSubrole,
-            label: safeLabel
-        )
+        if let verified = fullVerified {
+            let safeLabel = SafeAXDisplayText.label(
+                title: verified.label,
+                description: chargedDisplayText[node],
+                maxUnits: spec.maxNodeTextUnits
+            )
+            inspectedNodes[node] = AXNodeInfo(
+                handle: node,
+                role: verified.role,
+                childCount: verified.childCount,
+                isFocused: verified.isFocused,
+                observedAtMs: verified.observedAtMs,
+                identifier: verified.identifier,
+                subrole: verified.safeSubrole,
+                label: safeLabel
+            )
+        }
 
         let nodeLimit = min(maxUnits ?? (scope == "window" ? spec.maxNodeTextUnits : budget.maxTextUnits), budget.remainingTextUnits)
         guard nodeLimit > 0 else {
@@ -527,7 +682,7 @@ public final class SafeAXContext {
         let beforeText = budget.textUnits
         let result = backend.readBackendNodeText(
             node.index,
-            expectedRole: verified.role,
+            expectedRole: verifiedRole,
             maxUnits: nodeLimit,
             staticTextProbe: spec.staticTextProbe
         )
@@ -553,9 +708,11 @@ public final class SafeAXContext {
             guard verifyKernelGates() else { return nil }
             extraReasons.formUnion(reasons)
             if let windowRect = initialWindowRect, canContinue {
-                if let rect = verified.absoluteRect, let relative = rect.relative(to: windowRect) {
+                if let verified = fullVerified,
+                   let rect = verified.absoluteRect,
+                   let relative = rect.relative(to: windowRect) {
                     sampledBounds[node] = (relative, verified.observedAtMs)
-                } else {
+                } else if sampledBounds[node] == nil {
                     let beforeBoundsCalls = budget.calls
                     if let sampled = backend.readBackendNodeBounds(node.index, windowRect: windowRect) {
                         if budget.calls == beforeBoundsCalls { _ = recordBackendCalls(1) }

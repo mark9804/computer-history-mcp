@@ -343,4 +343,61 @@ final class AXMetadataBatchTests: XCTestCase {
         XCTAssertEqual(snapshot.subroleRead, .failure)
         XCTAssertEqual(snapshot.protectedRead, .failure)
     }
+
+    func testReadSecurityQueriesThreeAttributesDetectsSensitivityAndFlagsDisplayMetadataAbsent() {
+        var requestedAttributes: [String] = []
+        let ok = AXMetadataBatch.readSecurity(element: handle(), permit: { true }, copy: { _, attrs, _, output in
+            requestedAttributes = (attrs as? [String]) ?? []
+            output.pointee = self.array(["AXStaticText" as NSString, "" as NSString, kCFBooleanFalse!])
+            return .success
+        })
+        XCTAssertEqual(requestedAttributes, AXMetadataBatch.securityAttributeNames)
+        XCTAssertEqual(requestedAttributes.count, 3)
+        XCTAssertEqual(ok.status, .success)
+        XCTAssertEqual(ok.role, "AXStaticText")
+        XCTAssertEqual(ok.subroleRead, .value(""))
+        XCTAssertEqual(ok.protectedRead, .value(false))
+        XCTAssertFalse(ok.hasSensitiveEvidence)
+        XCTAssertFalse(ok.includesDisplayMetadata, "3-attribute security batch must signal display metadata was not read")
+        XCTAssertNil(ok.safeTitle)
+        XCTAssertNil(ok.safeDescription)
+
+        let full = read(fullArray(role: "AXStaticText" as NSString, subrole: "" as NSString, protected: kCFBooleanFalse!, title: "Hello" as NSString))
+        XCTAssertTrue(full.includesDisplayMetadata)
+        XCTAssertEqual(full.safeTitle, "Hello")
+
+        let sensitive = AXMetadataBatch.readSecurity(element: handle(), permit: { true }, copy: { _, _, _, output in
+            output.pointee = self.array(["AXTextField" as NSString, "AXSecureTextField" as NSString, kCFBooleanTrue!])
+            return .success
+        })
+        XCTAssertTrue(sensitive.hasSensitiveEvidence)
+        XCTAssertFalse(sensitive.includesDisplayMetadata)
+
+        let malformed = AXMetadataBatch.readSecurity(element: handle(), permit: { true }, copy: { _, _, _, output in
+            output.pointee = self.array(["AXStaticText" as NSString, "" as NSString])
+            return .success
+        })
+        XCTAssertEqual(malformed.status, .malformed)
+        XCTAssertEqual(malformed.roleStatus, .malformed)
+        XCTAssertFalse(TextSecurityGate.mayTraverse(subrole: malformed.subroleRead, protectedContent: malformed.protectedRead))
+
+        // Partial attribute error in a 3-attribute security read must also fail mayTraverse
+        // so static label / rect caches evict fail-closed even when role is AXStaticText.
+        let untraversable = AXMetadataBatch.readSecurity(element: handle(), permit: { true }, copy: { _, _, _, output in
+            output.pointee = self.array(["AXStaticText" as NSString, self.error(.cannotComplete), kCFBooleanFalse!])
+            return .success
+        })
+        XCTAssertEqual(untraversable.status, .success)
+        XCTAssertEqual(untraversable.role, "AXStaticText")
+        XCTAssertFalse(untraversable.hasSensitiveEvidence)
+        XCTAssertFalse(untraversable.includesDisplayMetadata)
+        XCTAssertFalse(TextSecurityGate.mayTraverse(subrole: untraversable.subroleRead, protectedContent: untraversable.protectedRead))
+
+        let denied = AXMetadataBatch.readSecurity(element: handle(), permit: { false }, copy: { _, _, _, _ in
+            XCTFail("copy must not run when permit fails")
+            return .success
+        })
+        XCTAssertEqual(denied.status, .notPermitted)
+        XCTAssertFalse(denied.includesDisplayMetadata)
+    }
 }
