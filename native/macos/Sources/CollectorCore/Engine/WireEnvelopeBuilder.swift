@@ -15,13 +15,20 @@ struct ExactUTF16String: Equatable {
 }
 
 /// Typed representation of the Wire v1 `Stamp` object.
-struct CaptureStamp: Equatable {
-    let captureEpoch: Int64
-    let foregroundGeneration: Int64
-    let focusGeneration: Int64
-    let policyRevision: Int64
+public struct CaptureStamp: Codable, Equatable, Sendable {
+    public let captureEpoch: Int64
+    public let foregroundGeneration: Int64
+    public let focusGeneration: Int64
+    public let policyRevision: Int64
 
-    var json: JSONValue {
+    public init(captureEpoch: Int64, foregroundGeneration: Int64, focusGeneration: Int64, policyRevision: Int64) {
+        self.captureEpoch = captureEpoch
+        self.foregroundGeneration = foregroundGeneration
+        self.focusGeneration = focusGeneration
+        self.policyRevision = policyRevision
+    }
+
+    public var json: JSONValue {
         .object([
             "captureEpoch": j(captureEpoch),
             "foregroundGeneration": j(foregroundGeneration),

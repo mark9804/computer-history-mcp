@@ -15,6 +15,7 @@ import CollectorCore
 final class CollectorDaemon {
     let output: BoundedOutput
     let worker: WorkerManager
+    let surfaceWorker: SurfaceWorkerManager?
     let environment: NativeEnvironment
     let engine: CollectorEngine
     private let input: InputFrames
@@ -55,8 +56,10 @@ final class CollectorDaemon {
         self.installSignalSources = installSignalSources
 
         let output = BoundedOutput(validator: validator, outputFD: outputFD, clock: clock)
-        let worker = WorkerManager(executable: executable, fixture: options.fixture, scenario: options.scenario, eventQueue: eventQueue, clock: clock)
-        let environment = NativeEnvironment(fixture: options.fixture, scenario: options.scenario, worker: worker, clock: clock)
+        let anchorKeyHex = options.fixture ? "" : AnchorTitleHMAC.generateRandomHexKey()
+        let worker = WorkerManager(executable: executable, fixture: options.fixture, scenario: options.scenario, anchorKeyHex: anchorKeyHex, eventQueue: eventQueue, clock: clock)
+        let surfaceWorker = options.fixture ? nil : SurfaceWorkerManager(executable: executable, anchorKeyHex: anchorKeyHex, eventQueue: eventQueue, clock: clock)
+        let environment = NativeEnvironment(fixture: options.fixture, scenario: options.scenario, worker: worker, surfaceWorker: surfaceWorker, clock: clock)
         let engine = CollectorEngine(
             ownerId: options.owner,
             instanceId: options.instance,
@@ -70,6 +73,7 @@ final class CollectorDaemon {
         )
         self.output = output
         self.worker = worker
+        self.surfaceWorker = surfaceWorker
         self.environment = environment
         self.engine = engine
         self.input = InputFrames(validator, inputFD: inputFD)
@@ -79,6 +83,7 @@ final class CollectorDaemon {
 
     deinit {
         teardownSources()
+        environment.cancelSurfaceRead()
         environment.cancelRead()
         environment.endMonitoring()
     }
@@ -95,6 +100,7 @@ final class CollectorDaemon {
         environment.inputActivityEvent = { [weak engine] sample in engine?.inputActivity(sample) }
         environment.inputActivityInvalidated = { [weak engine] in engine?.clearInputActivity() }
         environment.inputActivityDisabled = { [weak engine] reason in engine?.inputActivityUnavailable(reason) }
+        environment.isEngineRunning = { [weak engine] in engine?.state == "running" }
         environment.onWakeup = { [weak self] in self?.step() }
 
         worker.completed = { [weak engine] result in engine?.complete(result) }
@@ -110,6 +116,9 @@ final class CollectorDaemon {
             engine?.secureInputDetected()
         }
         worker.onEvent = { [weak self] in self?.step() }
+
+        surfaceWorker?.completed = { [weak engine] response in engine?.completeSurface(response) }
+        surfaceWorker?.onEvent = { [weak self] in self?.step() }
     }
 
     /// Runs the event-driven main loop until `engine.shouldExit` and buffered
@@ -124,6 +133,7 @@ final class CollectorDaemon {
         installEventSources()
         defer {
             teardownSources()
+            environment.cancelSurfaceRead()
             environment.cancelRead()
             environment.endMonitoring()
         }
