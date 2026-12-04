@@ -125,10 +125,22 @@ final class RunLoopTurnObserver {
     }
 }
 
+/// Minimal control surface of a passive `CGEventTap`, enabling hermetic unit
+/// tests of tap-disable and Secure Input races without live OS permissions.
+protocol EventTapControlling: AnyObject {
+    var status: PassiveEventTap.Status { get }
+    @discardableResult func reenable() -> Bool
+    func invalidate()
+}
+
+extension EventTapControlling {
+    var isValidAndEnabled: Bool { status == .active }
+}
+
 /// RAII owner for a listen-only `CGEventTap` and its `CFRunLoopSource`.
 /// Disables the tap, detaches the run loop source, and invalidates both in
 /// `deinit`, structurally eliminating `Unmanaged.passUnretained` UAF risks.
-final class PassiveEventTap {
+final class PassiveEventTap: EventTapControlling {
     enum Status: Equatable {
         case active
         case disabled
@@ -150,8 +162,6 @@ final class PassiveEventTap {
         guard let tap, CFMachPortIsValid(tap) else { return .invalid }
         return CGEvent.tapIsEnabled(tap: tap) ? .active : .disabled
     }
-
-    var isValidAndEnabled: Bool { status == .active }
 
     private init() {}
 

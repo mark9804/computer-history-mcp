@@ -224,13 +224,21 @@ public final class CollectorEngine {
             }
             if let policy, policy.inputActivity == true {
                 guard environment.beginInputActivity(policy: policy) else {
-                    if environment.inputActivityReason == "secure-input-active" {
+                    let reason = environment.inputActivityReason
+                    if reason == "secure-input-active" {
                         lifecycle = .running
                         secureInputDetected(request); return
                     }
                     environment.endInputActivity()
                     lifecycle = .paused(.latched(primaryReason: nil))
-                    stateMessage(request, environment.inputActivityReason); return
+                    if reason == "desktop-unavailable" {
+                        desktop = environment.desktopReason == "screen-locked" ? .locked : .unknown
+                        stateMessage(request, environment.desktopReason); return
+                    }
+                    if reason == "permission-denied" {
+                        stateMessage(request, "permission-denied"); return
+                    }
+                    stateMessage(request, reason); return
                 }
                 inputListenerActive = true
             }
@@ -308,15 +316,17 @@ public final class CollectorEngine {
         lifecycle = .stopped; stateMessage(requestId, reason)
     }
 
-    /// A known privacy interval, not a listener failure or an owner pause. Every
-    /// potentially input-bearing worker still needs its original healthy ACK/reap.
+    /// A known privacy interval, not a listener failure or an owner pause. Tear
+    /// down the daemon's coarse input monitor (`endInput: true`) so no CGEventTap
+    /// stays active during Secure Input, while every potentially input-bearing
+    /// worker still completes its original healthy ACK/reap.
     public func secureInputDetected(_ requestId: String = "secure-input") {
         if lifecycle.readRecovery != nil {
             interruptReadRecovery("secure-input", requestId: "desktop", reason: "secure-input-active"); return
         }
         guard hasStarted, policy?.enabled == true, lifecycle.isRunning else { return }
         lifecycle = .paused(.secureInput)
-        boundary("policy-boundary", endInput: false, retireInput: inputSessionEstablished && policy?.inputText == true)
+        boundary("policy-boundary", endInput: true, retireInput: inputSessionEstablished && policy?.inputText == true)
         CollectorDebugTrace.record("collector-secure-input", flags: ["blocked": true])
         stateMessage(requestId, "secure-input-suppressed")
     }
@@ -369,9 +379,29 @@ public final class CollectorEngine {
         } else if lifecycle.isSecureInputPaused && clock.monotonicMs < leaseUntil && environment.readyForRead() {
             if let policy, policy.inputActivity == true, !inputListenerActive {
                 guard environment.beginInputActivity(policy: policy) else {
-                    if environment.inputActivityReason != "secure-input-active" {
-                        inputActivityUnavailable(environment.inputActivityReason)
+                    guard !shouldExit, lifecycle.isSecureInputPaused else { return }
+                    guard clock.monotonicMs < leaseUntil else { stop("lease-expired", requestId: "lease"); return }
+                    let reason = environment.inputActivityReason
+                    if reason == "secure-input-active" { return }
+                    if reason == "desktop-unavailable" || reason == "permission-denied" {
+                        if reason == "desktop-unavailable" {
+                            desktop = environment.desktopReason == "screen-locked" ? .locked : .unknown
+                        }
+                        lifecycle = .paused(.latched(primaryReason: nil))
+                        boundary("desktop-unavailable")
+                        stateMessage("desktop", reason == "desktop-unavailable" ? environment.desktopReason : "permission-denied")
+                        return
                     }
+                    inputActivityUnavailable(reason)
+                    return
+                }
+                guard !shouldExit, lifecycle.isSecureInputPaused else {
+                    environment.endInputActivity()
+                    return
+                }
+                guard clock.monotonicMs < leaseUntil else {
+                    environment.endInputActivity()
+                    stop("lease-expired", requestId: "lease")
                     return
                 }
                 inputListenerActive = true

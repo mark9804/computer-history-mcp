@@ -22,7 +22,8 @@ final class FakeEnvironment: CollectorEnvironment {
     var inputEnds = 0
     var inputClears = 0
     var inputActivityReason = "input-monitoring-unavailable"
-    func beginInputActivity(policy: CapturePolicy) -> Bool { inputBegins += 1; return inputAvailable }
+    var onBeginInputActivity: (() -> Void)?
+    func beginInputActivity(policy: CapturePolicy) -> Bool { inputBegins += 1; onBeginInputActivity?(); return inputAvailable }
     func endInputActivity() { inputEnds += 1 }
     func clearInputActivity() { inputClears += 1 }
     func validateInputActivity(application: ApplicationIdentity) -> Bool { inputValid && inputAvailable && desktop == .unlocked }

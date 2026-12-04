@@ -405,4 +405,111 @@ final class P123Tests: XCTestCase {
         let count = h.env.launched.count; h.engine.workerDirty(); h.clock.advance(1000); h.engine.tick()
         XCTAssertEqual(h.engine.state, "paused"); XCTAssertEqual(h.env.launched.count, count)
     }
+    func testSecureInputTearsDownAndRebuildsCoarseInputActivityMonitorCleanly() {
+        let h = Harness(); h.env.inputAvailable = true
+        configure(h, policy: CapturePolicy(inputActivity: true, inputText: true))
+        XCTAssertEqual(h.engine.state, "running")
+        XCTAssertEqual(h.env.inputBegins, 1)
+        let endsBeforeSecure = h.env.inputEnds
+
+        // Entering Secure Input tears down the coarse tap (endInput: true) so no CGEventTap
+        // stays alive during password/secure intervals.
+        h.env.secureInputBlocked = true
+        h.engine.secureInputDetected()
+        XCTAssertEqual(h.engine.state, "paused")
+        XCTAssertEqual(h.frames.last?["reason"], .string("secure-input-suppressed"))
+        XCTAssertEqual(h.env.inputEnds, endsBeforeSecure + 1)
+
+        // If Secure Input flickers back on during rebuild, remain cleanly in secure-input pause.
+        h.env.secureInputBlocked = false
+        h.env.inputAvailable = false
+        h.env.inputActivityReason = "secure-input-active"
+        h.engine.desktopChanged(.unlocked, accessibility: true)
+        XCTAssertEqual(h.engine.state, "paused")
+        XCTAssertEqual(h.frames.last?["reason"], .string("secure-input-suppressed"))
+        XCTAssertEqual(h.env.inputBegins, 2)
+
+        // Clearing Secure Input rebuilds the coarse tap and resumes running.
+        h.env.inputAvailable = true
+        h.env.inputActivityReason = "input-monitoring-unavailable"
+        h.engine.desktopChanged(.unlocked, accessibility: true)
+        XCTAssertEqual(h.engine.state, "running")
+        XCTAssertEqual(h.frames.last?["reason"], .string("secure-input-cleared"))
+        XCTAssertEqual(h.env.inputBegins, 3)
+
+        // Re-entering Secure Input and losing desktop lock right before rebuild preserves
+        // desktop boundary priority over input-monitoring-unavailable.
+        h.env.secureInputBlocked = true
+        h.engine.secureInputDetected()
+        XCTAssertEqual(h.engine.state, "paused")
+        XCTAssertEqual(h.env.inputEnds, endsBeforeSecure + 2)
+        h.env.secureInputBlocked = false
+        h.env.inputAvailable = false
+        h.env.desktopReason = "screen-locked"
+        h.env.inputActivityReason = "desktop-unavailable"
+        h.engine.desktopChanged(.unlocked, accessibility: true)
+        XCTAssertEqual(h.engine.state, "paused")
+        XCTAssertEqual(h.engine.desktop, .locked)
+        XCTAssertEqual(h.frames.last?["requestId"], .string("desktop"))
+        XCTAssertEqual(h.frames.last?["reason"], .string("screen-locked"))
+
+        // AX revocation during rebuild (even with secureInputBlocked == false) latches permission-denied.
+        h.env.desktop = .unlocked
+        h.env.inputAvailable = true
+        h.env.inputActivityReason = "input-monitoring-unavailable"
+        h.control("resume", lease: 30000)
+        XCTAssertEqual(h.engine.state, "running")
+        h.env.secureInputBlocked = true
+        h.engine.secureInputDetected()
+        h.env.secureInputBlocked = false
+        h.env.inputAvailable = false
+        h.env.inputActivityReason = "permission-denied"
+        h.engine.desktopChanged(.unlocked, accessibility: true)
+        XCTAssertEqual(h.engine.state, "paused")
+        XCTAssertEqual(h.frames.last?["requestId"], .string("desktop"))
+        XCTAssertEqual(h.frames.last?["reason"], .string("permission-denied"))
+
+        // Real tap creation failure or TCC revocation during rebuild latches exact input reason.
+        for reason in ["input-monitoring-required", "input-monitoring-unavailable"] {
+            h.env.inputAvailable = true
+            h.env.inputActivityReason = "input-monitoring-unavailable"
+            h.control("resume", lease: 30000)
+            XCTAssertEqual(h.engine.state, "running", reason)
+            h.env.secureInputBlocked = true
+            h.engine.secureInputDetected()
+            h.env.secureInputBlocked = false
+            h.env.inputAvailable = false
+            h.env.inputActivityReason = reason
+            h.engine.desktopChanged(.unlocked, accessibility: true)
+            XCTAssertEqual(h.engine.state, "paused", reason)
+            XCTAssertEqual(h.frames.last?["requestId"], .string("input"), reason)
+            XCTAssertEqual(h.frames.last?["reason"], .string(reason), reason)
+        }
+
+        // Start/resume also honors desktop-unavailable / permission-denied from beginInputActivity.
+        h.env.inputAvailable = false
+        h.env.desktopReason = "console-unavailable"
+        h.env.inputActivityReason = "desktop-unavailable"
+        h.control("resume", lease: 30000)
+        XCTAssertEqual(h.engine.state, "paused")
+        XCTAssertEqual(h.engine.desktop, .unknown)
+        XCTAssertEqual(h.frames.last?["requestId"], .string("resume"))
+        XCTAssertEqual(h.frames.last?["reason"], .string("console-unavailable"))
+
+        // Lease expiring mid-beginInputActivity tears down the newly created tap and stops cleanly.
+        h.env.inputAvailable = true
+        h.env.inputActivityReason = "input-monitoring-unavailable"
+        h.control("resume", lease: 1_000)
+        XCTAssertEqual(h.engine.state, "running")
+        h.env.secureInputBlocked = true
+        h.engine.secureInputDetected()
+        let endsBeforeLeaseRace = h.env.inputEnds
+        h.env.secureInputBlocked = false
+        h.env.onBeginInputActivity = { h.clock.advance(1_000) }
+        h.engine.desktopChanged(.unlocked, accessibility: true)
+        h.env.onBeginInputActivity = nil
+        XCTAssertTrue(h.engine.shouldExit)
+        XCTAssertEqual(h.frames.last?["reason"], .string("lease-expired"))
+        XCTAssertGreaterThan(h.env.inputEnds, endsBeforeLeaseRace)
+    }
 }

@@ -64,10 +64,19 @@ struct TapTimeoutRecoveryBudget {
 /// Opt-in passive listener. Constructing this object performs no OS inspection.
 /// CGEvent objects never escape the synchronous callback and are never serialized.
 final class InputActivityMonitor {
+    typealias EventTapFactory = (
+        CGEventMask,
+        CFRunLoop,
+        @escaping (CGEventType, CGEvent) -> Void
+    ) -> Result<any EventTapControlling, PassiveEventTap.CreationError>
+
     private let policy: CapturePolicy
     private let desktopUnlocked: () -> Bool
     private let clock: CollectorClock
-    private var tap: PassiveEventTap?
+    private let tccGranted: () -> Bool
+    private let secureInputProvider: () -> Bool
+    private let tapFactory: EventTapFactory
+    private var tap: (any EventTapControlling)?
     private var active = false
     private var acceptAfterNanoseconds: UInt64 = 0
     private var coarseThrottle = InputActivityCoarseThrottle()
@@ -89,27 +98,57 @@ final class InputActivityMonitor {
         active ? disabledGrace.nextWakeDeadlineMs : nil
     }
 
-    private func secureInputActive() -> Bool {
-        guard IsSecureEventInputEnabled() else { return false }
-        invalidateEpoch(); invalidated(); secureInput(); return true
+    private func suppressForSecureInput() {
+        invalidateEpoch()
+        invalidated()
+        // Resolve fresh desktop/AX boundary priority (`locked > desktop/AX > secure-input`)
+        // before reporting Secure Input so a lock screen (which also enables Secure Input)
+        // or concurrent AX revocation never gets shadowed during `.readRecovery`.
+        _ = desktopUnlocked()
+        guard active else { return }
+        reason = "secure-input-active"
+        end()
+        secureInput()
     }
 
-    init(policy: CapturePolicy, clock: CollectorClock = SystemCollectorClock(), desktopUnlocked: @escaping () -> Bool) {
-        self.policy = policy; self.clock = clock; self.desktopUnlocked = desktopUnlocked
+    private func secureInputActive() -> Bool {
+        guard secureInputProvider() else { return false }
+        suppressForSecureInput()
+        return true
+    }
+
+    init(
+        policy: CapturePolicy,
+        clock: CollectorClock = SystemCollectorClock(),
+        tccGranted: @escaping () -> Bool = { CGPreflightListenEventAccess() },
+        secureInputProvider: @escaping () -> Bool = { IsSecureEventInputEnabled() },
+        tapFactory: @escaping EventTapFactory = { mask, runLoop, handler in
+            PassiveEventTap.create(eventsOfInterest: mask, runLoop: runLoop, handler: handler)
+                .map { $0 as any EventTapControlling }
+        },
+        desktopUnlocked: @escaping () -> Bool
+    ) {
+        self.policy = policy
+        self.clock = clock
+        self.tccGranted = tccGranted
+        self.secureInputProvider = secureInputProvider
+        self.tapFactory = tapFactory
+        self.desktopUnlocked = desktopUnlocked
     }
 
     deinit { end() }
 
     func begin() -> Bool {
         end()
+        reason = "input-monitoring-unavailable"
         guard policy.enabled, policy.inputActivity == true else { return false }
-        guard CGPreflightListenEventAccess() else {
+        guard tccGranted() else {
             CollectorDebugTrace.record("input-activity-permission", stack: true)
             reason = "input-monitoring-required"
             return false
         }
-        guard !IsSecureEventInputEnabled() else { reason = "secure-input-active"; return false }
         guard desktopUnlocked() else { return false }
+        guard !secureInputProvider() else { reason = "secure-input-active"; return false }
         let types: [CGEventType] = [
             .leftMouseUp, .rightMouseUp, .otherMouseUp,
             .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel, .keyDown,
@@ -118,14 +157,29 @@ final class InputActivityMonitor {
         invalidateEpoch()
         timeoutRecoveryBudget.reset()
         active = true
-        switch PassiveEventTap.create(eventsOfInterest: mask, runLoop: CFRunLoopGetMain(), handler: { [weak self] type, event in
+        switch tapFactory(mask, CFRunLoopGetMain(), { [weak self] type, event in
             self?.receive(type, event)
         }) {
         case .success(let created):
             tap = created
+            if !tccGranted() {
+                reason = "input-monitoring-required"
+                end()
+                return false
+            }
+            if secureInputProvider() {
+                reason = "secure-input-active"
+                end()
+                return false
+            }
             return true
         case .failure(let error):
             active = false
+            if !tccGranted() {
+                reason = "input-monitoring-required"
+            } else if secureInputProvider() {
+                reason = "secure-input-active"
+            }
             switch error {
             case .tapCreateFailed:
                 CollectorDebugTrace.record("input-activity-tap-create", stack: true)
@@ -169,7 +223,7 @@ final class InputActivityMonitor {
     /// Called by the control tick even if no input reaches the callback.
     func poll() {
         guard active, let tap else { return }
-        if !CGPreflightListenEventAccess() { fail("input-monitoring-required"); return }
+        if !tccGranted() { fail("input-monitoring-required"); return }
         switch tap.status {
         case .active:
             clearDisabledGrace()
@@ -180,8 +234,8 @@ final class InputActivityMonitor {
             // Immediately fence and clear any buffered bucket while the tap is disabled.
             invalidateEpoch()
             invalidated()
-            guard !IsSecureEventInputEnabled() else {
-                fail("input-monitoring-disabled")
+            guard !secureInputProvider() else {
+                suppressForSecureInput()
                 return
             }
             switch disabledGrace.observeDisabled(nowMs: clock.monotonicMs) {
@@ -219,7 +273,7 @@ final class InputActivityMonitor {
     /// Used at bucket flush time by `CollectorEngine.flushInputActivity()`.
     func validate(application: ApplicationIdentity) -> Bool {
         guard active, let tap, tap.isValidAndEnabled else { return false }
-        guard CGPreflightListenEventAccess() else { fail("input-monitoring-required"); return false }
+        guard tccGranted() else { fail("input-monitoring-required"); return false }
         guard !secureInputActive(), desktopUnlocked(),
               foreground() == application, !secureInputActive(), active else { invalidated(); return false }
         return true
@@ -248,6 +302,7 @@ final class InputActivityMonitor {
         guard active else { return }
         if type == .tapDisabledByUserInput {
             clearDisabledGrace()
+            guard tccGranted() else { fail("input-monitoring-required"); return }
             fail("input-monitoring-disabled"); return
         }
         if type == .tapDisabledByTimeout {
@@ -255,23 +310,21 @@ final class InputActivityMonitor {
             let nowNanos = DispatchTime.now().uptimeNanoseconds
             invalidateEpoch()
             invalidated()
-            guard CGPreflightListenEventAccess() else { fail("input-monitoring-required"); return }
-            // macOS already disabled the tap; fail closed once rather than leaving
-            // `active == true && !tap.isValidAndEnabled` for `poll()` to clobber.
-            guard !IsSecureEventInputEnabled() else { fail("input-monitoring-disabled"); return }
+            guard tccGranted() else { fail("input-monitoring-required"); return }
+            guard !secureInputProvider() else { suppressForSecureInput(); return }
             guard timeoutRecoveryBudget.allowRecovery(nowNanoseconds: nowNanos) else {
                 fail("input-monitoring-disabled")
                 return
             }
             let unlocked = desktopUnlocked()
-            // `desktopUnlocked()` may synchronously fire `desktopEvent` (screen lock
-            // or AX revocation) which already ends this monitor and latches the true
-            // pause reason; never overwrite that reason with `input-monitoring-disabled`.
+            // `desktopUnlocked()` may synchronously fire `desktopEvent` (screen lock,
+            // AX revocation, or Secure Input) which already ends this monitor and records
+            // the true pause reason; never overwrite that reason with `input-monitoring-disabled`.
             guard active else { return }
-            guard unlocked,
-                  !IsSecureEventInputEnabled(),
-                  let tap,
-                  tap.reenable() else {
+            guard !secureInputProvider() else { suppressForSecureInput(); return }
+            guard unlocked, let tap, tap.reenable() else {
+                guard tccGranted() else { fail("input-monitoring-required"); return }
+                guard !secureInputProvider() else { suppressForSecureInput(); return }
                 fail("input-monitoring-disabled")
                 return
             }
@@ -279,15 +332,19 @@ final class InputActivityMonitor {
             // complete so HID events generated during the disabled transition window
             // cannot cross the re-enable boundary, then re-verify TCC & Secure Input.
             invalidateEpoch()
-            guard CGPreflightListenEventAccess() else { fail("input-monitoring-required"); return }
-            guard !IsSecureEventInputEnabled() else { fail("input-monitoring-disabled"); return }
+            guard tccGranted() else { fail("input-monitoring-required"); return }
+            guard !secureInputProvider() else { suppressForSecureInput(); return }
             CollectorDebugTrace.record("input-activity-tap-reenabled")
             return
         }
         // Short-circuit on tap status before running heavy synchronous desktop/AX
         // probes: pre-queued events ahead of `.tapDisabledByTimeout` must neither
         // run redundant IPCs nor wipe the grace window; invalid ports fail immediately.
-        guard let tap else { fail("input-monitoring-disabled"); return }
+        guard let tap else {
+            guard tccGranted() else { fail("input-monitoring-required"); return }
+            fail("input-monitoring-disabled")
+            return
+        }
         switch tap.status {
         case .active:
             clearDisabledGrace()
@@ -295,6 +352,7 @@ final class InputActivityMonitor {
             invalidated()
             return
         case .invalid:
+            guard tccGranted() else { fail("input-monitoring-required"); return }
             fail("input-monitoring-disabled")
             return
         }
@@ -314,7 +372,7 @@ final class InputActivityMonitor {
         if coarseThrottle.shouldDrop(category: category, targetPid: targetPid, nowNanoseconds: nowNanos) {
             return
         }
-        guard CGPreflightListenEventAccess() else { fail("input-monitoring-required"); return }
+        guard tccGranted() else { fail("input-monitoring-required"); return }
         guard desktopUnlocked(), active, let identity = foreground(),
               Int64(identity.processId) == targetPid else { invalidated(); return }
         // Post-gate check without duplicating the synchronous desktop/foreground IPCs.
