@@ -23,6 +23,8 @@ final class NativeEnvironment: CollectorEnvironment {
     private let desktopProbeQueue = DispatchQueue(label: "computer-history.desktop-patrol", qos: .utility)
     private let desktopProbeRunner: @Sendable (Bool) -> DesktopValidationSnapshot
     private let secureInputProvider: () -> Bool
+    private let tccGrantedProvider: () -> Bool
+    private let inputTapFactory: InputActivityMonitor.EventTapFactory
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var active = false
     private var nextCheck: Int64 = 0
@@ -60,7 +62,12 @@ final class NativeEnvironment: CollectorEnvironment {
         worker: WorkerManager,
         clock: CollectorClock = SystemCollectorClock(),
         desktopProbeRunner: @escaping @Sendable (Bool) -> DesktopValidationSnapshot = NativeEnvironment.probeDesktop,
-        secureInputProvider: @escaping () -> Bool = { IsSecureEventInputEnabled() }
+        secureInputProvider: @escaping () -> Bool = { IsSecureEventInputEnabled() },
+        tccGrantedProvider: @escaping () -> Bool = { CGPreflightListenEventAccess() },
+        inputTapFactory: @escaping InputActivityMonitor.EventTapFactory = { mask, runLoop, handler in
+            PassiveEventTap.create(eventsOfInterest: mask, runLoop: runLoop, handler: handler)
+                .map { $0 as any EventTapControlling }
+        }
     ) {
         self.fixture = fixture
         self.scenario = scenario
@@ -68,6 +75,8 @@ final class NativeEnvironment: CollectorEnvironment {
         self.clock = clock
         self.desktopProbeRunner = desktopProbeRunner
         self.secureInputProvider = secureInputProvider
+        self.tccGrantedProvider = tccGrantedProvider
+        self.inputTapFactory = inputTapFactory
     }
 
     deinit {
@@ -375,7 +384,7 @@ final class NativeEnvironment: CollectorEnvironment {
         return fresh
     }
 
-    func inputMonitoringGranted() -> Bool { fixture || CGPreflightListenEventAccess() }
+    func inputMonitoringGranted() -> Bool { fixture || tccGrantedProvider() }
 
     func beginInputActivity(policy: CapturePolicy) -> Bool {
         endInputActivity()
@@ -389,15 +398,25 @@ final class NativeEnvironment: CollectorEnvironment {
             nextFixtureInput = 0
             return fixtureInput
         }
-        let monitor = InputActivityMonitor(policy: policy, clock: clock, desktopUnlocked: { [weak self] in
-            guard let self else { return false }
-            let fresh = self.validateBeforeAccept()
-            if !self.inputActivityStarting && (fresh.desktop != .unlocked || !fresh.accessibility || self.secureInputBlocked) {
-                self.desktopEvent(fresh.desktop, fresh.accessibility)
-                self.onWakeup()
+        var startDesktopCheck: (desktop: DesktopStatus, accessibility: Bool, secureInput: Bool)?
+        let monitor = InputActivityMonitor(
+            policy: policy,
+            clock: clock,
+            tccGranted: tccGrantedProvider,
+            secureInputProvider: secureInputProvider,
+            tapFactory: inputTapFactory,
+            desktopUnlocked: { [weak self] in
+                guard let self else { return false }
+                let fresh = self.validateBeforeAccept()
+                if self.inputActivityStarting {
+                    startDesktopCheck = (fresh.desktop, fresh.accessibility, self.secureInputBlocked)
+                } else if fresh.desktop != .unlocked || !fresh.accessibility || self.secureInputBlocked {
+                    self.desktopEvent(fresh.desktop, fresh.accessibility)
+                    self.onWakeup()
+                }
+                return fresh.desktop == .unlocked && fresh.accessibility && !self.secureInputBlocked
             }
-            return fresh.desktop == .unlocked && fresh.accessibility && !self.secureInputBlocked
-        })
+        )
         monitor.sample = { [weak self] sample in
             self?.inputActivityEvent(sample)
             self?.onWakeup()
@@ -413,7 +432,17 @@ final class NativeEnvironment: CollectorEnvironment {
             self?.onWakeup()
         }
         guard monitor.begin() else {
-            inputActivityReason = secureInputBlocked && monitor.reason == "input-monitoring-unavailable" ? "secure-input-active" : monitor.reason
+            if monitor.reason == "input-monitoring-required" {
+                inputActivityReason = "input-monitoring-required"
+            } else if let check = startDesktopCheck, check.accessibility && check.secureInput {
+                inputActivityReason = "secure-input-active"
+            } else if let check = startDesktopCheck, check.desktop != .unlocked {
+                inputActivityReason = "desktop-unavailable"
+            } else if let check = startDesktopCheck, !check.accessibility {
+                inputActivityReason = "permission-denied"
+            } else {
+                inputActivityReason = monitor.reason
+            }
             return false
         }
         inputMonitor = monitor

@@ -1183,4 +1183,389 @@ final class EventDrivenRuntimeTests: XCTestCase {
             XCTAssertNil(weakEnv, "NativeEnvironment must deallocate cleanly after async desktop patrol")
         }
     }
+
+    func testInputActivityMonitorDisabledDuringSecureInputSuppressesInsteadOfLatchingFailure() throws {
+        final class FakeTap: EventTapControlling {
+            var status: PassiveEventTap.Status = .active
+            var reenableCalls = 0
+            var reenableResult = true
+            var onReenable: (() -> Void)?
+            var invalidateCalls = 0
+            func reenable() -> Bool {
+                reenableCalls += 1
+                onReenable?()
+                if reenableResult { status = .active }
+                return reenableResult
+            }
+            func invalidate() {
+                invalidateCalls += 1
+                status = .invalid
+            }
+        }
+        final class FakeClock: CollectorClock {
+            var monotonicMs: Int64 = 1_000
+            var unixMs: Int64 = 10_000
+        }
+
+        let policy = CapturePolicy(enabled: true, inputActivity: true)
+        let dummyEvent = try XCTUnwrap(CGEvent(source: nil))
+
+        // Case 1: poll() observes .disabled while IsSecureEventInputEnabled() == true -> suppress cleanly.
+        do {
+            var secure = false
+            let fakeTap = FakeTap()
+            var secureCalls = 0
+            var disabledReasons: [String] = []
+            let monitor = InputActivityMonitor(
+                policy: policy,
+                clock: FakeClock(),
+                tccGranted: { true },
+                secureInputProvider: { secure },
+                tapFactory: { _, _, _ in .success(fakeTap) },
+                desktopUnlocked: { true }
+            )
+            monitor.secureInput = { secureCalls += 1 }
+            monitor.disabled = { disabledReasons.append($0) }
+            XCTAssertTrue(monitor.begin())
+
+            secure = true
+            fakeTap.status = .disabled
+            monitor.poll()
+            XCTAssertEqual(secureCalls, 1)
+            XCTAssertTrue(disabledReasons.isEmpty)
+            XCTAssertEqual(fakeTap.invalidateCalls, 1)
+            XCTAssertFalse(monitor.isHealthy)
+            XCTAssertEqual(monitor.reason, "secure-input-active")
+        }
+
+        // Case 2: .tapDisabledByTimeout arrives while IsSecureEventInputEnabled() == true -> suppress, no reenable.
+        do {
+            var secure = false
+            let fakeTap = FakeTap()
+            var handler: ((CGEventType, CGEvent) -> Void)?
+            var secureCalls = 0
+            var disabledReasons: [String] = []
+            let monitor = InputActivityMonitor(
+                policy: policy,
+                clock: FakeClock(),
+                tccGranted: { true },
+                secureInputProvider: { secure },
+                tapFactory: { _, _, h in handler = h; return .success(fakeTap) },
+                desktopUnlocked: { true }
+            )
+            monitor.secureInput = { secureCalls += 1 }
+            monitor.disabled = { disabledReasons.append($0) }
+            XCTAssertTrue(monitor.begin())
+
+            secure = true
+            fakeTap.status = .disabled
+            handler?(.tapDisabledByTimeout, dummyEvent)
+            XCTAssertEqual(secureCalls, 1)
+            XCTAssertTrue(disabledReasons.isEmpty)
+            XCTAssertEqual(fakeTap.reenableCalls, 0)
+            XCTAssertEqual(fakeTap.invalidateCalls, 1)
+        }
+
+        // Case 3: TCC revoked takes precedence over Secure Input on .tapDisabledByTimeout and .tapDisabledByUserInput.
+        for eventType in [CGEventType.tapDisabledByTimeout, CGEventType.tapDisabledByUserInput] {
+            var tcc = true
+            var secure = false
+            let fakeTap = FakeTap()
+            var handler: ((CGEventType, CGEvent) -> Void)?
+            var secureCalls = 0
+            var disabledReasons: [String] = []
+            let monitor = InputActivityMonitor(
+                policy: policy,
+                clock: FakeClock(),
+                tccGranted: { tcc },
+                secureInputProvider: { secure },
+                tapFactory: { _, _, h in handler = h; return .success(fakeTap) },
+                desktopUnlocked: { true }
+            )
+            monitor.secureInput = { secureCalls += 1 }
+            monitor.disabled = { disabledReasons.append($0) }
+            XCTAssertTrue(monitor.begin())
+
+            tcc = false
+            secure = true
+            fakeTap.status = .disabled
+            handler?(eventType, dummyEvent)
+            XCTAssertEqual(secureCalls, 0)
+            XCTAssertEqual(disabledReasons, ["input-monitoring-required"])
+        }
+
+        // Case 4: .tapDisabledByUserInput with TCC granted stays fail-closed even during Secure Input.
+        do {
+            var secure = false
+            let fakeTap = FakeTap()
+            var handler: ((CGEventType, CGEvent) -> Void)?
+            var secureCalls = 0
+            var disabledReasons: [String] = []
+            let monitor = InputActivityMonitor(
+                policy: policy,
+                clock: FakeClock(),
+                tccGranted: { true },
+                secureInputProvider: { secure },
+                tapFactory: { _, _, h in handler = h; return .success(fakeTap) },
+                desktopUnlocked: { true }
+            )
+            monitor.secureInput = { secureCalls += 1 }
+            monitor.disabled = { disabledReasons.append($0) }
+            XCTAssertTrue(monitor.begin())
+
+            secure = true
+            handler?(.tapDisabledByUserInput, dummyEvent)
+            XCTAssertEqual(secureCalls, 0)
+            XCTAssertEqual(disabledReasons, ["input-monitoring-disabled"])
+        }
+
+        // Case 5: Secure Input flips true mid-reenable during .tapDisabledByTimeout -> suppress cleanly.
+        do {
+            var secure = false
+            let fakeTap = FakeTap()
+            fakeTap.onReenable = { secure = true }
+            var handler: ((CGEventType, CGEvent) -> Void)?
+            var secureCalls = 0
+            var disabledReasons: [String] = []
+            let monitor = InputActivityMonitor(
+                policy: policy,
+                clock: FakeClock(),
+                tccGranted: { true },
+                secureInputProvider: { secure },
+                tapFactory: { _, _, h in handler = h; return .success(fakeTap) },
+                desktopUnlocked: { true }
+            )
+            monitor.secureInput = { secureCalls += 1 }
+            monitor.disabled = { disabledReasons.append($0) }
+            XCTAssertTrue(monitor.begin())
+
+            fakeTap.status = .disabled
+            handler?(.tapDisabledByTimeout, dummyEvent)
+            XCTAssertEqual(secureCalls, 1)
+            XCTAssertTrue(disabledReasons.isEmpty)
+            XCTAssertEqual(fakeTap.reenableCalls, 1)
+            XCTAssertEqual(fakeTap.invalidateCalls, 1)
+        }
+
+        // Case 6: .tapDisabledByTimeout with reenable() == false handles Secure Input, TCC loss, and hard disable cleanly.
+        for mode in ["secure", "tcc", "hard"] {
+            var tcc = true
+            var secure = false
+            let fakeTap = FakeTap()
+            fakeTap.reenableResult = false
+            fakeTap.onReenable = {
+                if mode == "secure" { secure = true }
+                if mode == "tcc" { tcc = false }
+            }
+            var handler: ((CGEventType, CGEvent) -> Void)?
+            var secureCalls = 0
+            var disabledReasons: [String] = []
+            let monitor = InputActivityMonitor(
+                policy: policy,
+                clock: FakeClock(),
+                tccGranted: { tcc },
+                secureInputProvider: { secure },
+                tapFactory: { _, _, h in handler = h; return .success(fakeTap) },
+                desktopUnlocked: { true }
+            )
+            monitor.secureInput = { secureCalls += 1 }
+            monitor.disabled = { disabledReasons.append($0) }
+            XCTAssertTrue(monitor.begin(), mode)
+
+            fakeTap.status = .disabled
+            handler?(.tapDisabledByTimeout, dummyEvent)
+            if mode == "secure" {
+                XCTAssertEqual(secureCalls, 1, mode)
+                XCTAssertTrue(disabledReasons.isEmpty, mode)
+            } else if mode == "tcc" {
+                XCTAssertEqual(secureCalls, 0, mode)
+                XCTAssertEqual(disabledReasons, ["input-monitoring-required"], mode)
+            } else {
+                XCTAssertEqual(secureCalls, 0, mode)
+                XCTAssertEqual(disabledReasons, ["input-monitoring-disabled"], mode)
+            }
+        }
+
+        // Case 7: Active disabledGrace window cleared cleanly when Secure Input activates on next poll().
+        do {
+            var secure = false
+            let fakeTap = FakeTap()
+            let clock = FakeClock()
+            var secureCalls = 0
+            var disabledReasons: [String] = []
+            let monitor = InputActivityMonitor(
+                policy: policy,
+                clock: clock,
+                tccGranted: { true },
+                secureInputProvider: { secure },
+                tapFactory: { _, _, _ in .success(fakeTap) },
+                desktopUnlocked: { true }
+            )
+            monitor.secureInput = { secureCalls += 1 }
+            monitor.disabled = { disabledReasons.append($0) }
+            XCTAssertTrue(monitor.begin())
+
+            fakeTap.status = .disabled
+            monitor.poll()
+            XCTAssertNotNil(monitor.pendingDisabledDeadlineMs)
+            secure = true
+            clock.monotonicMs += 10
+            monitor.poll()
+            XCTAssertNil(monitor.pendingDisabledDeadlineMs)
+            XCTAssertEqual(secureCalls, 1)
+            XCTAssertTrue(disabledReasons.isEmpty)
+        }
+
+        // Case 8: receive() on invalid tap checks TCC first; begin() post-create & failure paths classify TCC/Secure Input.
+        do {
+            var tcc = true
+            let fakeTap = FakeTap()
+            var handler: ((CGEventType, CGEvent) -> Void)?
+            var disabledReasons: [String] = []
+            let monitor = InputActivityMonitor(
+                policy: policy,
+                clock: FakeClock(),
+                tccGranted: { tcc },
+                secureInputProvider: { false },
+                tapFactory: { _, _, h in handler = h; return .success(fakeTap) },
+                desktopUnlocked: { true }
+            )
+            monitor.disabled = { disabledReasons.append($0) }
+            XCTAssertTrue(monitor.begin())
+            tcc = false
+            fakeTap.status = .invalid
+            handler?(.leftMouseUp, dummyEvent)
+            XCTAssertEqual(disabledReasons, ["input-monitoring-required"])
+        }
+        for mode in ["success-secure", "success-tcc", "fail-secure", "fail-tcc"] {
+            var tcc = true
+            var secure = false
+            let fakeTap = FakeTap()
+            let monitor = InputActivityMonitor(
+                policy: policy,
+                clock: FakeClock(),
+                tccGranted: { tcc },
+                secureInputProvider: { secure },
+                tapFactory: { _, _, _ in
+                    if mode.hasSuffix("secure") { secure = true }
+                    if mode.hasSuffix("tcc") { tcc = false }
+                    return mode.hasPrefix("success") ? .success(fakeTap) : .failure(.tapNotEnabled)
+                },
+                desktopUnlocked: { true }
+            )
+            XCTAssertFalse(monitor.begin(), mode)
+            XCTAssertEqual(monitor.reason, mode.hasSuffix("secure") ? "secure-input-active" : "input-monitoring-required", mode)
+            if mode.hasPrefix("success") {
+                XCTAssertEqual(fakeTap.invalidateCalls, 1, mode)
+            }
+        }
+
+        // Case 9 (P1-1 & P2-1): Desktop lock / AX revocation outranks Secure Input in both
+        // suppressForSecureInput() (including during .readRecovery) and NativeEnvironment.beginInputActivity().
+        do {
+            let unlocked = DesktopValidationSnapshot(
+                assessment: DesktopAssessment(sessionAvailable: true, onConsole: true, loginDone: true, screenLocked: false),
+                accessibilityTrusted: true
+            )
+            let locked = DesktopValidationSnapshot(
+                assessment: DesktopAssessment(sessionAvailable: true, onConsole: true, loginDone: true, screenLocked: true),
+                accessibilityTrusted: false
+            )
+            let axRevoked = DesktopValidationSnapshot(
+                assessment: DesktopAssessment(sessionAvailable: true, onConsole: true, loginDone: true, screenLocked: false),
+                accessibilityTrusted: false
+            )
+            let currentSnapshot = Mutex(unlocked)
+            var secureNow = false
+            let fakeTap = FakeTap()
+            var handler: ((CGEventType, CGEvent) -> Void)?
+            let clock = FakeClock()
+            let worker = WorkerManager(executable: "/usr/bin/true", fixture: false, scenario: "allowed", eventQueue: nil, clock: clock)
+            let env = NativeEnvironment(
+                fixture: false,
+                scenario: "allowed",
+                worker: worker,
+                clock: clock,
+                desktopProbeRunner: { _ in currentSnapshot.withLock { $0 } },
+                secureInputProvider: { secureNow },
+                tccGrantedProvider: { true },
+                inputTapFactory: { _, _, h in handler = h; return .success(fakeTap) }
+            )
+            defer { env.endMonitoring() }
+
+            var desktopEvents: [(DesktopStatus, Bool, String)] = []
+            var secureSignals = 0
+            env.desktopEvent = { [weak env] status, accessible in
+                desktopEvents.append((status, accessible, env?.desktopReason ?? ""))
+                env?.endInputActivity()
+            }
+            env.secureInputEvent = { secureSignals += 1 }
+
+            _ = env.beginMonitoring()
+            XCTAssertTrue(env.beginInputActivity(policy: policy))
+
+            // Lock screen activates Secure Input AND disables tap simultaneously:
+            // suppressForSecureInput() resolves desktopUnlocked() first so screen-locked wins!
+            currentSnapshot.withLock { $0 = locked }
+            secureNow = true
+            fakeTap.status = .disabled
+            handler?(.tapDisabledByTimeout, dummyEvent)
+            XCTAssertEqual(secureSignals, 0, "Lock boundary must outrank Secure Input without firing premature secureInputEvent")
+            XCTAssertEqual(desktopEvents.last?.0, .locked)
+            XCTAssertEqual(desktopEvents.last?.2, "screen-locked")
+
+            // P2-1: AX revocation + Secure Input during beginInputActivity reports permission-denied, NOT secure-input-active.
+            env.endMonitoring()
+            currentSnapshot.withLock { $0 = unlocked }
+            secureNow = false
+            _ = env.beginMonitoring()
+            currentSnapshot.withLock { $0 = axRevoked }
+            secureNow = true
+            XCTAssertFalse(env.beginInputActivity(policy: policy))
+            XCTAssertEqual(env.inputActivityReason, "permission-denied")
+
+            // Screen lock + Secure Input during beginInputActivity reports desktop-unavailable (screen-locked).
+            currentSnapshot.withLock { $0 = locked }
+            XCTAssertFalse(env.beginInputActivity(policy: policy))
+            XCTAssertEqual(env.inputActivityReason, "desktop-unavailable")
+            XCTAssertEqual(env.desktopReason, "screen-locked")
+
+            // SkyLight/IOKit kCGSSessionSecureInputPID (`secureInputMarker: true`) on an
+            // unlocked desktop reports `desktop == .unknown` (`markerOnly`): with AX trusted
+            // it must classify as `secure-input-active` (auto-recoverable), and with AX
+            // revoked it must classify as `desktop-unavailable` (latched), never secure-input.
+            let secureMarkerTrusted = DesktopValidationSnapshot(
+                assessment: DesktopAssessment(
+                    sessionAvailable: true,
+                    onConsole: true,
+                    loginDone: true,
+                    screenLocked: false,
+                    secureInputMarker: true
+                ),
+                accessibilityTrusted: true
+            )
+            let secureMarkerUntrusted = DesktopValidationSnapshot(
+                assessment: DesktopAssessment(
+                    sessionAvailable: true,
+                    onConsole: true,
+                    loginDone: true,
+                    screenLocked: false,
+                    secureInputMarker: true
+                ),
+                accessibilityTrusted: false
+            )
+            env.endMonitoring()
+            currentSnapshot.withLock { $0 = unlocked }
+            secureNow = false
+            _ = env.beginMonitoring()
+            currentSnapshot.withLock { $0 = secureMarkerTrusted }
+            secureNow = true
+            XCTAssertFalse(env.beginInputActivity(policy: policy))
+            XCTAssertEqual(env.inputActivityReason, "secure-input-active")
+
+            currentSnapshot.withLock { $0 = secureMarkerUntrusted }
+            XCTAssertFalse(env.beginInputActivity(policy: policy))
+            XCTAssertEqual(env.inputActivityReason, "desktop-unavailable")
+        }
+    }
 }
