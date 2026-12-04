@@ -52,8 +52,34 @@ public final class CollectorEngine {
     private var retiringTicket: ReadTicket?
     private var secureInputTimeoutReapStartedMs: Int64?
     private var pendingSecureInputTimeoutGap = false
+    private struct PendingSurfaceRead {
+        let ticket: SurfaceReadTicket
+        let inputContentVersion: UInt64
+    }
+
+    private static let typingSurfaceDeferralMs: Int64 = 300
+
     private var unchangedReconcileStreak = 0
     private var inputActivitySinceReadLaunch = false
+    private var outstandingSurface: PendingSurfaceRead?
+    private var pendingSurfaceAnchor: SurfaceReadAnchor?
+    private var surfaceLaunchDueMs: Int64?
+    private var surfaceDeferredSinceMs: Int64?
+    private var typingQuietUntilMs: Int64 = 0
+    private var pendingUnfocusedAnchor: SurfaceReadAnchor?
+    private var inputContentVersion: UInt64 = 0
+    private var lastEmittedEvidenceEndMs: Int64 = 0
+    private var surfaceDriftSessionId: WorkerSurfaceIdentity?
+    private var surfaceDriftRealignCount = 0
+    private var lastSurfaceChanged = false
+    private var currentFocusAbsent = false
+    private var backwardReadRealignUsed = false
+
+    private var usesDualSurfaceWorker: Bool {
+        !fixture && policy?.usesDualSurfaceWorker == true && environment.supportsDualSurfaceWorker
+    }
+
+    public var outstandingSurfaceTicket: SurfaceReadTicket? { outstandingSurface?.ticket }
 
     public var state: String { lifecycle.wireState }
     public var shouldExit: Bool { lifecycle.isStopped }
@@ -110,6 +136,9 @@ public final class CollectorEngine {
         if let ticket = outstanding {
             consider(ticket.deadlineMonotonicMs)
         }
+        if let surface = outstandingSurface {
+            consider(surface.ticket.deadlineMonotonicMs)
+        }
         if let pendingBucket = inputAccumulator.pending {
             let remainingUnixMs = max(1, pendingBucket.intervalEndMs - clock.unixMs)
             consider(clock.monotonicMs + remainingUnixMs)
@@ -120,6 +149,12 @@ public final class CollectorEngine {
         if lifecycle.isRunning, desktop == .unlocked,
            outstanding == nil, menuTrackingUntilMs == nil, let due = nextRead,
            policy?.enabled == true, environment.readyForRead() {
+            consider(due)
+        }
+        if lifecycle.isRunning, desktop == .unlocked,
+           outstandingSurface == nil, menuTrackingUntilMs == nil,
+           pendingSurfaceAnchor != nil, let due = surfaceLaunchDueMs,
+           policy?.enabled == true, environment.readyForSurfaceRead() {
             consider(due)
         }
         return next
@@ -270,6 +305,7 @@ public final class CollectorEngine {
         nextReadFastOnly = false; pendingSubmitFastRead = false; menuTrackingUntilMs = nil
         secureInputTimeoutReapStartedMs = nil; pendingSecureInputTimeoutGap = false
         unchangedReconcileStreak = 0; inputActivitySinceReadLaunch = false
+        clearSurfaceState(cancelWorker: true)
         deduplicator.clearSnapshots()
         captureEpoch += 1; focusGeneration += 1
         target = .unresolved(reason: unresolved)
@@ -595,11 +631,239 @@ public final class CollectorEngine {
 
     /// Worker observer notifications contain no content and only advance an
     /// already-running schedule. Debounce is bounded by maxWait, not endless.
+    private func clearSurfaceState(cancelWorker: Bool) {
+        outstandingSurface = nil
+        pendingSurfaceAnchor = nil
+        surfaceLaunchDueMs = nil
+        surfaceDeferredSinceMs = nil
+        typingQuietUntilMs = 0
+        pendingUnfocusedAnchor = nil
+        surfaceDriftSessionId = nil
+        surfaceDriftRealignCount = 0
+        lastEmittedEvidenceEndMs = 0
+        lastSurfaceChanged = false
+        currentFocusAbsent = false
+        backwardReadRealignUsed = false
+        inputContentVersion &+= 1
+        if cancelWorker {
+            environment.cancelSurfaceRead()
+        }
+    }
+
+    private func cancelPendingAndOutstandingSurface(clearPendingUnfocused: Bool) {
+        if outstandingSurface != nil {
+            outstandingSurface = nil
+            environment.cancelSurfaceRead()
+        }
+        pendingSurfaceAnchor = nil
+        surfaceLaunchDueMs = nil
+        surfaceDeferredSinceMs = nil
+        if clearPendingUnfocused {
+            pendingUnfocusedAnchor = nil
+        }
+    }
+
+    private func closePendingUnfocusedTargetIfStale(for anchor: SurfaceReadAnchor) {
+        guard anchor.focusAbsent, pendingUnfocusedAnchor?.sessionIdentity == anchor.sessionIdentity else { return }
+        pendingUnfocusedAnchor = nil
+        if workerIdentity != anchor.sessionIdentity && target.isResolved {
+            deduplicator.clearSnapshots()
+            lastEmittedEvidenceEndMs = 0
+            workerIdentity = nil
+            currentFocusAbsent = false
+            focusGeneration += 1
+            target = .unresolved(reason: "focus-unavailable")
+            observation(WireEnvelopeBuilder.contextChangedPayload(reason: "focus-unavailable"))
+        }
+    }
+
+    private func isSurfaceSecurityBoundary(_ response: SurfaceReadResponse) -> Bool {
+        response.secureInputDetected == true
+            || response.reason?.hasPrefix("secure-input-") == true
+            || response.reason == "application-excluded"
+            || response.diagnostic?.code == .applicationNotAllowed
+            || response.privateWindowBlocked == true
+            || response.diagnostic?.code == .browserExcluded
+            || response.surfaceFailure == .securityExcluded
+            || response.diagnostic?.code == .surfaceSecurityExcluded
+            || response.diagnostic?.code == .secureField
+    }
+
+    private func emitInputGaps(result: ReadResult, ticket: ReadTicket, providerApplicationId: String?) {
+        guard ticket.policy.inputText == true else { return }
+        for raw in (result.inputGaps ?? []).prefix(4) {
+            guard let reason = InputTextGapReason(rawValue: raw) else { continue }
+            gap(reason.gapReason, diagnostic: reason.diagnostic, providerApplicationId: providerApplicationId)
+        }
+    }
+
+    private func surfaceProviderApplicationId(
+        for anchor: SurfaceReadAnchor,
+        response: SurfaceReadResponse? = nil,
+        suppressForSecurity: Bool = false
+    ) -> String? {
+        guard !suppressForSecurity else { return nil }
+        if let response {
+            guard response.privateWindowBlocked != true,
+                  response.secureInputDetected != true,
+                  response.reason != "application-excluded",
+                  response.reason?.hasPrefix("secure-input-") != true,
+                  response.surfaceFailure != .securityExcluded,
+                  response.diagnostic?.code != .surfaceSecurityExcluded,
+                  response.diagnostic?.code != .secureField,
+                  response.diagnostic?.code != .browserExcluded,
+                  response.diagnostic?.code != .applicationNotAllowed else {
+                return nil
+            }
+        }
+        let appId = anchor.application.applicationId
+        guard Self.isValidProviderApplicationId(appId),
+              let policy,
+              ApplicationPolicy.allows(appId, policy: policy),
+              BrowserGate.allows(appId, policy: policy) else {
+            return nil
+        }
+        return appId
+    }
+
+    private func isAllowedPrivateState(_ privateState: String, applicationId: String, policy: CapturePolicy) -> Bool {
+        if BrowserGate.isKnownBrowser(applicationId) {
+            return privateState == "user-authorized"
+                && policy.applicationScope == "denylist"
+                && policy.allowBrowserContent == true
+        }
+        return privateState == "normal"
+            || (privateState == "user-authorized" && policy.applicationScope == "denylist" && policy.allowBrowserContent == true)
+    }
+
+    /// P1-3: Any new input.text, text.snapshot, or Return-submit invalidates an
+    /// in-flight SurfaceReadTicket so a slower surface walk can never land after
+    /// fresher content and invert EvidenceCorrelator monotonic timestamps.
+    private func invalidateOutstandingSurface() {
+        inputContentVersion &+= 1
+        guard outstandingSurface != nil else { return }
+        outstandingSurface = nil
+        environment.cancelSurfaceRead()
+    }
+
+    /// P1-5: Defer launching a new SurfaceReadTicket briefly during active typing
+    /// bursts (capped at `max(1s, reconciliationSpacing)`) to prevent target main-thread
+    /// contention without starving surface updates during continuous typing.
+    private func noteTypingActivity(now: Int64) {
+        typingQuietUntilMs = max(typingQuietUntilMs, now + Self.typingSurfaceDeferralMs)
+        if pendingSurfaceAnchor != nil {
+            let firstDeferred = surfaceDeferredSinceMs ?? now
+            surfaceDeferredSinceMs = firstDeferred
+            let maxCap = firstDeferred + max(1_000, reconciliationSpacing)
+            let deferredDue = min(typingQuietUntilMs, maxCap)
+            surfaceLaunchDueMs = max(surfaceLaunchDueMs ?? deferredDue, deferredDue)
+        }
+    }
+
+    private func queueSurfaceRead(
+        anchor: SurfaceReadAnchor,
+        isNewFocusOrWindow: Bool,
+        deferForTyping: Bool,
+        launchImmediately: Bool = true
+    ) {
+        guard usesDualSurfaceWorker, lifecycle.isRunning, desktop == .unlocked,
+              let policy, policy.enabled else { return }
+        var stampedAnchor = anchor
+        stampedAnchor.stamp = currentStamp
+        let now = clock.monotonicMs
+        if let active = outstandingSurface {
+            if active.ticket.anchor.sessionIdentity == stampedAnchor.sessionIdentity && !isNewFocusOrWindow {
+                // Keep the in-flight surface read alive for the same focus/unfocused window.
+                return
+            }
+            outstandingSurface = nil
+            environment.cancelSurfaceRead()
+        }
+        pendingSurfaceAnchor = stampedAnchor
+        if deferForTyping && !isNewFocusOrWindow && typingQuietUntilMs > now {
+            let firstDeferred = surfaceDeferredSinceMs ?? now
+            surfaceDeferredSinceMs = firstDeferred
+            let maxCap = firstDeferred + max(1_000, reconciliationSpacing)
+            surfaceLaunchDueMs = min(typingQuietUntilMs, maxCap)
+        } else {
+            surfaceDeferredSinceMs = nil
+            surfaceLaunchDueMs = now
+        }
+        if launchImmediately, let due = surfaceLaunchDueMs, now >= due {
+            launchPendingSurfaceIfReady()
+        }
+    }
+
+    private func launchPendingSurfaceIfReady() {
+        guard usesDualSurfaceWorker, lifecycle.isRunning, desktop == .unlocked,
+              !isMenuTrackingActive, outstandingSurface == nil,
+              let policy, policy.enabled,
+              let anchor = pendingSurfaceAnchor,
+              let due = surfaceLaunchDueMs,
+              clock.monotonicMs >= due,
+              environment.readyForSurfaceRead() else { return }
+        guard anchor.stamp == currentStamp, observedApplication == anchor.application else {
+            pendingSurfaceAnchor = nil
+            surfaceLaunchDueMs = nil
+            surfaceDeferredSinceMs = nil
+            return
+        }
+        var ticket = SurfaceReadTicket(
+            token: UUID().uuidString,
+            policyRevision: policyRevision,
+            captureEpoch: captureEpoch,
+            policy: policy,
+            anchor: anchor,
+            deadlineMonotonicMs: clock.monotonicMs + Int64(policy.readTimeoutMs),
+            maxNodes: policy.maxTreeNodes ?? 64,
+            maxTextUnits: min(8192, policy.maxTextCodeUnits)
+        )
+        if CollectorDebugTrace.enabled, debugRequestSerial < 9_007_199_254_740_991 {
+            debugRequestSerial += 1
+            ticket.debugRequestId = debugRequestSerial
+        }
+        switch environment.launchSurface(ticket) {
+        case .launched:
+            outstandingSurface = PendingSurfaceRead(ticket: ticket, inputContentVersion: inputContentVersion)
+            pendingSurfaceAnchor = nil
+            surfaceLaunchDueMs = nil
+            surfaceDeferredSinceMs = nil
+        case .deferredReaping:
+            // Keep pendingSurfaceAnchor queued with a small retry cushion so an
+            // environment reporting deferredReaping never spins at 0ms wakeups.
+            surfaceLaunchDueMs = max(due, clock.monotonicMs + 25)
+        case .failed:
+            pendingSurfaceAnchor = nil
+            surfaceLaunchDueMs = nil
+            surfaceDeferredSinceMs = nil
+            lastSurfaceChanged = true
+            resetIdleReconcileBackoff(accelerateIfDelayed: true)
+            closePendingUnfocusedTargetIfStale(for: anchor)
+            gap("read-error", diagnostic: ReadDiagnostic(code: .surfaceProviderUnavailable),
+                providerApplicationId: surfaceProviderApplicationId(for: anchor))
+        }
+    }
+
+    private func expireSurfaceRead(_ ticket: SurfaceReadTicket) {
+        outstandingSurface = nil
+        environment.cancelSurfaceRead()
+        _ = deduplicator.clearSurfaceChannel()
+        let anchor = ticket.anchor
+        closePendingUnfocusedTargetIfStale(for: anchor)
+        lastSurfaceChanged = true
+        resetIdleReconcileBackoff(accelerateIfDelayed: true)
+        gap("timeout", diagnostic: ReadDiagnostic(code: .surfaceTimeBudget),
+            providerApplicationId: surfaceProviderApplicationId(for: anchor))
+    }
+
     public func workerDirty() {
         guard lifecycle.isRunning, let policy, policy.usesSessionWorker else { return }
         deduplicator.clearUnavailable()
         resetIdleReconcileBackoff(accelerateIfDelayed: false)
         let now = clock.monotonicMs
+        if usesDualSurfaceWorker, workerIdentity != nil, !currentFocusAbsent, pendingUnfocusedAnchor == nil {
+            noteTypingActivity(now: now)
+        }
         if dirtySince == nil { dirtySince = now }
         let due = min(now + Int64(policy.debounceMs), dirtySince! + Int64(policy.maxWaitMs))
         nextRead = min(nextRead ?? due, due)
@@ -612,6 +876,7 @@ public final class CollectorEngine {
         guard lifecycle.isRunning, let policy, policy.usesSessionWorker else { return }
         deduplicator.clearUnavailable()
         resetIdleReconcileBackoff(accelerateIfDelayed: false)
+        invalidateOutstandingSurface()
         if outstanding == nil {
             nextReadFastOnly = true
             nextRead = clock.monotonicMs
@@ -849,6 +1114,7 @@ public final class CollectorEngine {
             return
         }
         outstanding = nil; nextReadFastOnly = false; pendingSubmitFastRead = false
+        clearSurfaceState(cancelWorker: true)
         environment.cancelRead(); deduplicator.clearSnapshots()
         gap(reason, diagnostic: ReadDiagnostic(code: .readDeadline))
         nextRead = clock.monotonicMs + reconciliationSpacing
@@ -873,8 +1139,12 @@ public final class CollectorEngine {
             expireRead(ticket, reason: "timeout")
             if !lifecycle.isRunning { return }
         }
+        if let surface = outstandingSurface, clock.monotonicMs >= surface.ticket.deadlineMonotonicMs {
+            expireSurfaceRead(surface.ticket)
+        }
         flushInputActivity()
         guard !isMenuTrackingActive else { return }
+        launchPendingSurfaceIfReady()
         guard lifecycle.isRunning, desktop == .unlocked, outstanding == nil,
               let due = nextRead, clock.monotonicMs >= due, let policy, policy.enabled, environment.readyForRead() else { return }
         var ticket = ReadTicket(token: UUID().uuidString, policyRevision: policyRevision, captureEpoch: captureEpoch, policy: policy, hint: pendingHint,
@@ -883,6 +1153,9 @@ public final class CollectorEngine {
         if nextReadFastOnly {
             ticket.focusedFastOnly = true
             nextReadFastOnly = false
+        }
+        if usesDualSurfaceWorker {
+            ticket.skipSurface = true
         }
         // Exhaustion stops diagnostic IDs rather than wrapping/reusing them. It
         // never stops or changes capture scheduling, authorization or deadlines.
@@ -1047,7 +1320,7 @@ public final class CollectorEngine {
                 if let requestId = ticket.debugRequestId { numbers["requestId"] = requestId }
                 CollectorDebugTrace.record("engine-negative-focus", numbers: numbers)
             }
-            deduplicator.clearSnapshots(); clearInputActivity(); workerIdentity = nil
+            deduplicator.clearSnapshots(); clearInputActivity(); workerIdentity = nil; clearSurfaceState(cancelWorker: true)
             if isVerifiedNonPrivateResult(result, policy: ticket.policy, ticket: ticket),
                !environment.secureInputBlocked, desktop == .unlocked {
                 clearPrivateWindowActivitySuppression()
@@ -1122,13 +1395,14 @@ public final class CollectorEngine {
         if negativeApplication {
             nextReadFastOnly = false; pendingSubmitFastRead = false
             nextRead = clock.monotonicMs + reconciliationSpacing
-            deduplicator.clearSnapshots(); clearInputActivity(); workerIdentity = nil
+            deduplicator.clearSnapshots(); clearInputActivity(); workerIdentity = nil; clearSurfaceState(cancelWorker: true)
             pendingHint = nil; dirtySince = nil
             reportUnavailable(result, unresolved: "policy-boundary", gapReason: "policy-boundary",
                               providerApplicationId: diagnosticProviderApplicationId(for: result, ticket: ticket))
             return
         }
 
+        let delegatedSurface = ticket.skipSurface == true
         let surfaceRequested = !isFastOnly && (ticket.policy.captureScope == "region" || ticket.policy.captureScope == "window")
         let providerAppId = diagnosticProviderApplicationId(for: result, ticket: ticket)
         func reportSurfaceFailure() {
@@ -1141,9 +1415,9 @@ public final class CollectorEngine {
               ApplicationPolicy.allows(app.applicationId, policy: ticket.policy),
               BrowserGate.allows(app.applicationId, policy: ticket.policy),
               result.captureEndMs >= result.captureStartMs,
-              result.validWindowOnlyChannels(policy: ticket.policy),
+              result.validWindowOnlyChannels(policy: ticket.policy, delegatedSurface: delegatedSurface),
               result.text.map({ validRead($0, policy: ticket.policy) }) != false,
-              result.text != nil || result.surface != nil || result.selection != nil || !(result.inputRecords ?? []).isEmpty || (ticket.policy.inputText == true && result.sessionIdentity != nil),
+              result.text != nil || (!delegatedSurface && result.surface != nil) || result.selection != nil || !(result.inputRecords ?? []).isEmpty || (ticket.policy.inputText == true && result.sessionIdentity != nil) || (delegatedSurface && result.surfaceAnchor != nil && result.surfaceAnchor?.application == app && result.surfaceAnchor?.sessionIdentity == result.sessionIdentity && result.surfaceAnchor?.focusAbsent == (result.focusAbsent == true)),
               ticket.hint == nil || ticket.hint?.application == app else {
             deduplicator.clearSnapshots()
             let reason = result.reason ?? "read-error"
@@ -1166,9 +1440,14 @@ public final class CollectorEngine {
             }
             if reason == "focus-unavailable" || reason == "policy-boundary" {
                 workerIdentity = nil
+                clearSurfaceState(cancelWorker: true)
                 focusGeneration += 1
                 target = .unresolved(reason: reason == "policy-boundary" ? "policy-boundary" : "focus-unavailable")
                 observation(WireEnvelopeBuilder.contextChangedPayload(reason: "focus-unavailable"))
+            } else {
+                // Cancel stale/in-flight surface work on any Pipe A read failure
+                // (e.g. `.focusChanged`, `.securityExcluded`, or read-error).
+                cancelPendingAndOutstandingSurface(clearPendingUnfocused: true)
             }
             gap(["policy-boundary", "stale", "timeout", "budget", "desktop-unavailable"].contains(reason) ? reason : "read-error",
                 diagnostic: result.diagnostic, providerApplicationId: providerAppId)
@@ -1182,6 +1461,7 @@ public final class CollectorEngine {
             return
         }
 
+        let previousObservedApplication = observedApplication
         if let known = observedApplication, known != app {
             // Missed activation: an AX reconciliation must not leave the prior app's bucket alive.
             let due = nextRead
@@ -1193,11 +1473,106 @@ public final class CollectorEngine {
         }
         observedApplication = app
 
+        // P1-4: Unfocused window delegated to `SurfaceReadWorker`. Never advance
+        // `focusGeneration` or kill an in-flight `SurfaceReadWorker` when a second
+        // fast read observes the same pending or already-promoted unfocused window.
+        if delegatedSurface, result.focusAbsent == true, let anchor = result.surfaceAnchor {
+            let privateState = result.privateState ?? (BrowserGate.isKnownBrowser(app.applicationId) ? "user-authorized" : "normal")
+            guard isAllowedPrivateState(privateState, applicationId: app.applicationId, policy: ticket.policy),
+                  anchor.privateState == privateState else {
+                deduplicator.clearSnapshots(); clearSurfaceState(cancelWorker: true); return
+            }
+            clearPrivateWindowActivitySuppression()
+            let alreadyPromoted = workerIdentity == anchor.sessionIdentity && target.isResolved
+            let matchesPending = pendingUnfocusedAnchor?.sessionIdentity == anchor.sessionIdentity
+            if alreadyPromoted {
+                pendingUnfocusedAnchor = nil
+                queueSurfaceRead(anchor: anchor, isNewFocusOrWindow: false, deferForTyping: false, launchImmediately: false)
+            } else if matchesPending {
+                pendingUnfocusedAnchor = anchor
+                queueSurfaceRead(anchor: anchor, isNewFocusOrWindow: false, deferForTyping: false, launchImmediately: false)
+            } else {
+                // Keep prior resolved deduplicator & timestamp fence intact until
+                // the pending unfocused window is actually promoted on valid surface.
+                // P0-3: Preserve drift budget if the same unfocused sessionIdentity is re-aligning.
+                if surfaceDriftSessionId != anchor.sessionIdentity {
+                    surfaceDriftSessionId = nil
+                    surfaceDriftRealignCount = 0
+                }
+                if outstandingSurface != nil {
+                    outstandingSurface = nil
+                    environment.cancelSurfaceRead()
+                } else if previousObservedApplication == app {
+                    environment.resetSurfaceWorker(for: app, policy: ticket.policy, policyRevision: policyRevision, captureEpoch: captureEpoch)
+                } else {
+                    environment.cancelSurfaceRead()
+                }
+                pendingUnfocusedAnchor = anchor
+                queueSurfaceRead(anchor: anchor, isNewFocusOrWindow: true, deferForTyping: false, launchImmediately: false)
+            }
+            emitInputGaps(result: result, ticket: ticket, providerApplicationId: providerAppId)
+            let canStepUpIdleBackoff = !fixture &&
+                ticket.policy.usesSessionWorker &&
+                !isFastOnly &&
+                !pendingSubmitFastRead &&
+                !nextReadFastOnly &&
+                alreadyPromoted &&
+                !lastSurfaceChanged &&
+                !inputActivitySinceReadLaunch &&
+                (result.inputGaps ?? []).isEmpty &&
+                lifecycle.isRunning
+            if canStepUpIdleBackoff {
+                unchangedReconcileStreak = min(4, priorUnchangedStreak + 1)
+                nextRead = clock.monotonicMs + idleReconciliationSpacing
+            }
+            // Launch after complete() finishes all state updates (non-reentrant).
+            launchPendingSurfaceIfReady()
+            return
+        }
+
         // Stable identities are accepted only from the same worker-owned AX
         // equality epoch while target remains resolved. Legacy one-shot workers always rebaseline.
         let seqBefore = seq
         let changed = result.sessionIdentity == nil || result.sessionIdentity != workerIdentity || !target.isResolved
-        if changed { deduplicator.clearSnapshots(); foregroundGeneration += 1; focusGeneration += 1 }
+        let hadPendingUnfocused = pendingUnfocusedAnchor != nil
+        pendingUnfocusedAnchor = nil
+        currentFocusAbsent = false
+        if !changed && hadPendingUnfocused {
+            if outstandingSurface?.ticket.anchor.focusAbsent == true {
+                outstandingSurface = nil
+                environment.cancelSurfaceRead()
+            }
+            if pendingSurfaceAnchor?.focusAbsent == true {
+                pendingSurfaceAnchor = nil
+                surfaceLaunchDueMs = nil
+                surfaceDeferredSinceMs = nil
+            }
+        }
+        if changed {
+            deduplicator.clearSnapshots()
+            foregroundGeneration += 1
+            focusGeneration += 1
+            if surfaceDriftSessionId != result.sessionIdentity {
+                surfaceDriftSessionId = nil
+                surfaceDriftRealignCount = 0
+            }
+            lastEmittedEvidenceEndMs = 0
+            backwardReadRealignUsed = false
+            pendingSurfaceAnchor = nil
+            surfaceLaunchDueMs = nil
+            surfaceDeferredSinceMs = nil
+            if delegatedSurface {
+                if outstandingSurface != nil {
+                    outstandingSurface = nil
+                    environment.cancelSurfaceRead()
+                } else if previousObservedApplication == app {
+                    // P1-5: In-place reset on idle intra-app focus switch avoids posix_spawn churn.
+                    environment.resetSurfaceWorker(for: app, policy: ticket.policy, policyRevision: policyRevision, captureEpoch: captureEpoch)
+                } else {
+                    environment.cancelSurfaceRead()
+                }
+            }
+        }
         workerIdentity = result.sessionIdentity
         snapshotSerial += 1
         let windowId = result.sessionIdentity?.windowId ?? UUID().uuidString
@@ -1212,40 +1587,98 @@ public final class CollectorEngine {
         }
 
         let privateState = result.privateState ?? (BrowserGate.isKnownBrowser(app.applicationId) ? "user-authorized" : "normal")
-        guard ["normal", "user-authorized"].contains(privateState),
-              privateState != "user-authorized" || (ticket.policy.applicationScope == "denylist" && ticket.policy.allowBrowserContent == true) else {
-            deduplicator.clearSnapshots(); return
+        guard isAllowedPrivateState(privateState, applicationId: app.applicationId, policy: ticket.policy) else {
+            deduplicator.clearSnapshots(); clearSurfaceState(cancelWorker: true); return
         }
         clearPrivateWindowActivitySuppression()
         let gate = ContentGate(secure: ticket.policy.contentGateSecure, privateState: privateState, policyRevision: policyRevision)
 
-        emitInputRecords(result: result, ticket: ticket, app: app, privateState: privateState)
-        let clearedText = emitTextChannel(result: result, nodeId: nodeId, gate: gate)
-        let clearedSurface = emitSurfaceChannel(result: result, ticket: ticket, isFastOnly: isFastOnly, gate: gate)
-        let clearedSelection = emitSelectionChannel(result: result, ticket: ticket, isFastOnly: isFastOnly, gate: gate)
-        reportSurfaceFailure()
-        if result.focusAbsent == true && result.surface == nil {
-            // Only emit focused-field-unavailable when window surface capture also
-            // failed; a successful window-only snapshot is normal.
-            gap("read-error", diagnostic: ReadDiagnostic(code: .focusedFieldUnavailable), providerApplicationId: providerAppId)
+        let emittedInput = emitInputRecords(result: result, ticket: ticket, app: app, privateState: privateState)
+        // P1-3 symmetric monotonic fence: if a concurrent Pipe B surface.snapshot
+        // landed with a slightly newer captureEndMs while this Pipe A read was in
+        // flight on the same focus, do not emit a backward-timestamp text/selection
+        // snapshot that would clear EvidenceCorrelator; schedule an immediate fresh read.
+        let backwardSameSurfaceRead = !changed && delegatedSurface && result.captureEndMs < lastEmittedEvidenceEndMs
+        let textOutcome: (cleared: Bool, emitted: Bool)
+        let selectionOutcome: (cleared: Bool, emitted: Bool)
+        let clearedSurface: Bool
+        if backwardSameSurfaceRead {
+            textOutcome = (false, false)
+            selectionOutcome = (false, false)
+            clearedSurface = false
+            // Pull nextRead forward at most once when wall clock has caught up
+            // (real Pipe A/B race); never spin at 0ms under an NTP clock rollback.
+            if (result.text != nil || result.selection != nil),
+               lifecycle.isRunning,
+               clock.unixMs >= lastEmittedEvidenceEndMs,
+               !backwardReadRealignUsed {
+                backwardReadRealignUsed = true
+                nextRead = min(nextRead ?? clock.monotonicMs, clock.monotonicMs)
+            }
+        } else {
+            backwardReadRealignUsed = false
+            textOutcome = emitTextChannel(result: result, nodeId: nodeId, gate: gate)
+            clearedSurface = delegatedSurface ? false : emitSurfaceChannel(result: result, ticket: ticket, isFastOnly: isFastOnly, gate: gate)
+            selectionOutcome = emitSelectionChannel(result: result, ticket: ticket, isFastOnly: isFastOnly, gate: gate)
         }
-        if ticket.policy.inputText == true {
-            for raw in (result.inputGaps ?? []).prefix(4) {
-                guard let reason = InputTextGapReason(rawValue: raw) else { continue }
-                gap(reason.gapReason, diagnostic: reason.diagnostic, providerApplicationId: providerAppId)
+        var queuedDelegatedSurface = false
+        if delegatedSurface {
+            let hadContentMutation = emittedInput || textOutcome.emitted || selectionOutcome.emitted
+            if hadContentMutation && !changed && !hadPendingUnfocused {
+                noteTypingActivity(now: clock.monotonicMs)
+            }
+            if !isFastOnly && !backwardSameSurfaceRead {
+                if let anchor = result.surfaceAnchor,
+                   anchor.focusAbsent == false,
+                   anchor.application == app,
+                   anchor.sessionIdentity == result.sessionIdentity,
+                   anchor.privateState == privateState {
+                    queueSurfaceRead(
+                        anchor: anchor,
+                        isNewFocusOrWindow: changed || hadPendingUnfocused,
+                        deferForTyping: hadContentMutation && !changed && !hadPendingUnfocused,
+                        launchImmediately: false
+                    )
+                    queuedDelegatedSurface = true
+                } else {
+                    pendingSurfaceAnchor = nil
+                    surfaceLaunchDueMs = nil
+                    surfaceDeferredSinceMs = nil
+                    _ = deduplicator.clearSurfaceChannel()
+                    if result.surfaceFailure == .securityExcluded
+                        || result.diagnostic?.code == .surfaceSecurityExcluded
+                        || result.diagnostic?.code == .secureField {
+                        lastSurfaceChanged = true
+                        if outstandingSurface != nil {
+                            outstandingSurface = nil
+                            environment.cancelSurfaceRead()
+                        }
+                    }
+                    reportSurfaceFailure()
+                }
+            }
+        } else {
+            reportSurfaceFailure()
+            if result.focusAbsent == true && result.surface == nil {
+                // Only emit focused-field-unavailable when window surface capture also
+                // failed; a successful window-only snapshot is normal.
+                gap("read-error", diagnostic: ReadDiagnostic(code: .focusedFieldUnavailable), providerApplicationId: providerAppId)
             }
         }
+        emitInputGaps(result: result, ticket: ticket, providerApplicationId: providerAppId)
         let emittedAnyObservation = seq > seqBefore
-        let clearedAnyChannel = clearedText || clearedSurface || clearedSelection
+        let clearedAnyChannel = textOutcome.cleared || clearedSurface || selectionOutcome.cleared
         let canStepUpIdleBackoff = !fixture &&
             ticket.policy.usesSessionWorker &&
             !isFastOnly &&
             !pendingSubmitFastRead &&
             !nextReadFastOnly &&
             !changed &&
+            !backwardSameSurfaceRead &&
             !emittedAnyObservation &&
             !clearedAnyChannel &&
             !inputActivitySinceReadLaunch &&
+            (!delegatedSurface || !lastSurfaceChanged) &&
             result.reason == nil &&
             result.surfaceFailure == nil &&
             (result.inputRecords ?? []).isEmpty &&
@@ -1255,12 +1688,226 @@ public final class CollectorEngine {
             unchangedReconcileStreak = min(4, priorUnchangedStreak + 1)
             nextRead = clock.monotonicMs + idleReconciliationSpacing
         }
+        if queuedDelegatedSurface {
+            // Launch after complete() has finished emitting all Pipe A observations
+            // and updating schedules (`launchSurface` is strictly non-reentrant).
+            launchPendingSurfaceIfReady()
+        }
+    }
+
+    /// Admits or rejects an asynchronous `SurfaceReadResponse` from `SurfaceReadWorker`.
+    /// Enforces P0-2 dual-pipe priority draining, P0-3 drift re-align budget,
+    /// P1-3 EvidenceCorrelator monotonic timestamp fencing, and P1-4 unfocused promotion.
+    public func completeSurface(_ response: SurfaceReadResponse) {
+        guard let initialPending = outstandingSurface, initialPending.ticket.token == response.token else { return }
+        // P0-2: Synchronously drain higher-priority Pipe A (`InputSessionWorker` +
+        // `InputActivityMonitor`) before admitting any Pipe B surface payload.
+        environment.drainInputWorkerBeforeSurfaceAccept()
+        let pending: PendingSurfaceRead
+        let invalidatedBySameStampContent: Bool
+        if let current = outstandingSurface, current.ticket.token == response.token {
+            outstandingSurface = nil
+            pending = current
+            invalidatedBySameStampContent = false
+        } else if isSurfaceSecurityBoundary(response) {
+            // Preserve delivered Pipe B security/privacy boundaries when Pipe A
+            // only invalidated the in-flight surface via same-stamp content mutation.
+            pending = initialPending
+            invalidatedBySameStampContent = true
+        } else {
+            return
+        }
+
+        let ticket = pending.ticket
+        let anchor = ticket.anchor
+        guard !shouldExit, lifecycle.isRunning, desktop == .unlocked,
+              clock.monotonicMs < leaseUntil,
+              ticket.captureEpoch == captureEpoch,
+              ticket.policyRevision == policyRevision,
+              anchor.stamp == currentStamp,
+              observedApplication == anchor.application else { return }
+
+        let isUnfocused = anchor.focusAbsent
+        func stillOwnsAnchorIdentity() -> Bool {
+            if isUnfocused {
+                return pendingUnfocusedAnchor?.sessionIdentity == anchor.sessionIdentity
+                    || (pendingUnfocusedAnchor == nil && workerIdentity == anchor.sessionIdentity && target.isResolved)
+            }
+            return pendingUnfocusedAnchor == nil && workerIdentity == anchor.sessionIdentity && target.isResolved
+        }
+        guard stillOwnsAnchorIdentity() else { return }
+
+        let fresh = environment.validateBeforeAccept()
+        guard !shouldExit, lifecycle.isRunning,
+              ticket.captureEpoch == captureEpoch,
+              ticket.policyRevision == policyRevision,
+              anchor.stamp == currentStamp else { return }
+        if fresh.accessibility, environment.secureInputBlocked {
+            desktop = fresh.desktop
+            secureInputDetected()
+            return
+        }
+        guard fresh.desktop == .unlocked, fresh.accessibility else {
+            desktopChanged(fresh.desktop, accessibility: fresh.accessibility)
+            return
+        }
+        // Re-verify mutable anchor ownership & lease after synchronous validateBeforeAccept().
+        guard desktop == .unlocked,
+              observedApplication == anchor.application,
+              stillOwnsAnchorIdentity() else { return }
+        guard clock.monotonicMs < leaseUntil else { stop("lease-expired", requestId: "lease"); return }
+
+        // Security/privacy boundaries discovered independently by SurfaceReadWorker
+        // ALWAYS outrank read deadline, same-stamp content invalidation, and timestamps.
+        if response.secureInputDetected == true || response.reason?.hasPrefix("secure-input-") == true {
+            secureInputDetected()
+            return
+        }
+        if response.reason == "application-excluded" || response.diagnostic?.code == .applicationNotAllowed {
+            boundary("policy-boundary", endInput: false, retireInput: ticket.policy.inputText == true)
+            guard lifecycle.isRunning else { return }
+            nextRead = clock.monotonicMs + reconciliationSpacing
+            return
+        }
+        if response.privateWindowBlocked == true || response.diagnostic?.code == .browserExcluded {
+            let due = nextRead ?? (clock.monotonicMs + reconciliationSpacing)
+            boundary("policy-boundary", endInput: false, retireInput: ticket.policy.inputText == true)
+            guard lifecycle.isRunning else { return }
+            privateWindowActivitySuppressed = true
+            nextRead = due
+            observation(WireEnvelopeBuilder.contextChangedPayload(reason: "focus-unavailable"))
+            gap("policy-boundary", diagnostic: ReadDiagnostic(code: .browserExcluded), providerApplicationId: nil)
+            return
+        }
+        if response.surfaceFailure == .securityExcluded
+            || response.diagnostic?.code == .surfaceSecurityExcluded
+            || response.diagnostic?.code == .secureField {
+            cancelPendingAndOutstandingSurface(clearPendingUnfocused: false)
+            _ = deduplicator.clearSurfaceChannel()
+            lastSurfaceChanged = true
+            resetIdleReconcileBackoff(accelerateIfDelayed: true)
+            closePendingUnfocusedTargetIfStale(for: anchor)
+            let isSurfaceExcluded = response.surfaceFailure == .securityExcluded
+                || response.diagnostic?.code == .surfaceSecurityExcluded
+            let code: ReadDiagnostic.Code = isSurfaceExcluded ? .surfaceSecurityExcluded : .secureField
+            gap("policy-boundary", diagnostic: ReadDiagnostic(code: code), providerApplicationId: nil)
+            return
+        }
+
+        // Non-security payloads invalidated by Pipe A during priority drain stop here.
+        guard !invalidatedBySameStampContent else { return }
+
+        guard clock.monotonicMs < ticket.deadlineMonotonicMs else {
+            expireSurfaceRead(ticket)
+            return
+        }
+
+        // P1-3: Drop late surface frames invalidated by fresher input/text/selection
+        // content or whose end timestamp would invert EvidenceCorrelator ordering.
+        // Pending unfocused promotions advance `focusGeneration` below and start a fresh timeline.
+        let isPendingUnfocusedPromotion = isUnfocused && (workerIdentity != anchor.sessionIdentity || !target.isResolved)
+        if pending.inputContentVersion != inputContentVersion
+            || (!isPendingUnfocusedPromotion && response.captureEndMs < lastEmittedEvidenceEndMs) {
+            lastSurfaceChanged = true
+            resetIdleReconcileBackoff(accelerateIfDelayed: true)
+            return
+        }
+
+        // P0-3: Handle anchor drift with a strict cap of 1 immediate re-align per
+        // `sessionIdentity` to prevent dynamic window titles from ping-ponging.
+        if response.anchorDrifted == true {
+            lastSurfaceChanged = true
+            let sameDriftSession = surfaceDriftSessionId == anchor.sessionIdentity
+            let alreadyRealigned = sameDriftSession && surfaceDriftRealignCount >= 1
+            if !alreadyRealigned {
+                if isUnfocused, pendingUnfocusedAnchor?.sessionIdentity == anchor.sessionIdentity {
+                    pendingUnfocusedAnchor = nil
+                }
+                unchangedReconcileStreak = 0
+                surfaceDriftSessionId = anchor.sessionIdentity
+                surfaceDriftRealignCount = sameDriftSession ? (surfaceDriftRealignCount + 1) : 1
+                if outstanding == nil, lifecycle.isRunning {
+                    nextRead = min(nextRead ?? clock.monotonicMs, clock.monotonicMs)
+                }
+            } else {
+                closePendingUnfocusedTargetIfStale(for: anchor)
+                resetIdleReconcileBackoff(accelerateIfDelayed: true)
+            }
+            return
+        }
+
+        guard response.captureEndMs <= clock.unixMs,
+              response.validSurface(policy: ticket.policy, expectedApplication: anchor.application, expectedIdentity: anchor.sessionIdentity),
+              let surface = response.surface,
+              !isUnfocused || (!surface.nodes.isEmpty && surface.nodes.allSatisfy({ $0.focused != true })) else {
+            _ = deduplicator.clearSurfaceChannel()
+            lastSurfaceChanged = true
+            resetIdleReconcileBackoff(accelerateIfDelayed: true)
+            closePendingUnfocusedTargetIfStale(for: anchor)
+            let providerAppId = surfaceProviderApplicationId(for: anchor, response: response)
+            var emittedCode: ReadDiagnostic.Code?
+            if let failure = response.surfaceFailure, let code = ReadDiagnostic.Code(rawValue: failure.rawValue) {
+                emittedCode = code
+                gap(failure.gapReason, diagnostic: ReadDiagnostic(code: code), providerApplicationId: providerAppId)
+            } else if let diagnostic = response.diagnostic {
+                emittedCode = diagnostic.code
+                let reason = ["policy-boundary", "stale", "timeout", "budget", "desktop-unavailable"].contains(response.reason ?? "")
+                    ? response.reason! : "read-error"
+                gap(reason, diagnostic: diagnostic, providerApplicationId: providerAppId)
+            }
+            if isUnfocused, response.surfaceFailure != .securityExcluded, emittedCode == nil {
+                gap("read-error", diagnostic: ReadDiagnostic(code: .focusedFieldUnavailable), providerApplicationId: providerAppId)
+            }
+            return
+        }
+
+        guard isAllowedPrivateState(anchor.privateState, applicationId: anchor.application.applicationId, policy: ticket.policy) else {
+            _ = deduplicator.clearSurfaceChannel()
+            return
+        }
+
+        if isUnfocused, (workerIdentity != anchor.sessionIdentity || !target.isResolved) {
+            deduplicator.clearSnapshots()
+            lastEmittedEvidenceEndMs = 0
+            foregroundGeneration += 1
+            focusGeneration += 1
+            workerIdentity = anchor.sessionIdentity
+            pendingUnfocusedAnchor = nil
+            currentFocusAbsent = true
+            target = .resolved(
+                deviceId: deviceId, osSessionId: osSessionId, desktopId: desktopId,
+                application: anchor.application, windowId: anchor.sessionIdentity.windowId,
+                windowGeneration: anchor.sessionIdentity.windowGeneration
+            )
+            observation(WireEnvelopeBuilder.contextChangedPayload(reason: "focus"), eventTime: response.captureStartMs)
+        } else if isUnfocused {
+            pendingUnfocusedAnchor = nil
+            currentFocusAbsent = true
+        }
+
+        let gate = ContentGate(secure: ticket.policy.contentGateSecure, privateState: anchor.privateState, policyRevision: policyRevision)
+        let emitted = emitSurfaceSnapshot(
+            surface: surface,
+            focusAbsent: isUnfocused,
+            captureStartMs: response.captureStartMs,
+            captureEndMs: response.captureEndMs,
+            gate: gate
+        )
+        if emitted {
+            lastEmittedEvidenceEndMs = max(lastEmittedEvidenceEndMs, response.captureEndMs)
+            lastSurfaceChanged = true
+            resetIdleReconcileBackoff(accelerateIfDelayed: true)
+        } else {
+            lastSurfaceChanged = false
+        }
     }
 
     // MARK: - Per-Channel Emitters
 
-    private func emitInputRecords(result: ReadResult, ticket: ReadTicket, app: ApplicationIdentity, privateState: String) {
-        guard ticket.policy.inputText == true, let identity = result.sessionIdentity else { return }
+    @discardableResult
+    private func emitInputRecords(result: ReadResult, ticket: ReadTicket, app: ApplicationIdentity, privateState: String) -> Bool {
+        guard ticket.policy.inputText == true, let identity = result.sessionIdentity else { return false }
+        var emittedAny = false
         for record in (result.inputRecords ?? []).sorted(by: { $0.intervalEndMs < $1.intervalEndMs }).prefix(4) where record.isValid {
             guard record.context.target.application == app, record.context.surfaceId == identity.surfaceId,
                   record.context.target.windowId == identity.windowId, record.context.target.windowGeneration == identity.windowGeneration,
@@ -1270,12 +1917,18 @@ public final class CollectorEngine {
                   record.context.focusGeneration == focusGeneration, record.context.target.deviceId == deviceId,
                   record.context.target.osSessionId == osSessionId, record.context.target.desktopId == desktopId else { continue }
             observation(record.payload(), eventTime: record.intervalEndMs, eventTarget: record.context.target.json, eventStamp: record.context.stamp)
+            lastEmittedEvidenceEndMs = max(lastEmittedEvidenceEndMs, record.intervalEndMs)
+            emittedAny = true
         }
+        if emittedAny {
+            invalidateOutstandingSurface()
+        }
+        return emittedAny
     }
 
-    private func emitTextChannel(result: ReadResult, nodeId: String, gate: ContentGate) -> Bool {
+    private func emitTextChannel(result: ReadResult, nodeId: String, gate: ContentGate) -> (cleared: Bool, emitted: Bool) {
         guard let read = result.text else {
-            return deduplicator.clearTextChannel()
+            return (deduplicator.clearTextChannel(), false)
         }
         let monotonicNow = clock.monotonicMs
         let nextSeq = seq + 1
@@ -1323,15 +1976,20 @@ public final class CollectorEngine {
                 gate: gate
             )
             observation(payload, eventTime: result.captureEndMs)
+            lastEmittedEvidenceEndMs = max(lastEmittedEvidenceEndMs, result.captureEndMs)
+            invalidateOutstandingSurface()
+            return (false, true)
         }
-        return false
+        return (false, false)
     }
 
-    private func emitSurfaceChannel(result: ReadResult, ticket: ReadTicket, isFastOnly: Bool, gate: ContentGate) -> Bool {
-        guard let surface = result.surface, result.validSurface(policy: ticket.policy) else {
-            if !isFastOnly { return deduplicator.clearSurfaceChannel() }
-            return false
-        }
+    private func emitSurfaceSnapshot(
+        surface: SurfaceReadResult,
+        focusAbsent: Bool,
+        captureStartMs: Int64,
+        captureEndMs: Int64,
+        gate: ContentGate
+    ) -> Bool {
         let monotonicNow = clock.monotonicMs
         let nextSeq = seq + 1
         switch deduplicator.decideSurface(
@@ -1339,26 +1997,26 @@ public final class CollectorEngine {
             nextSeq: nextSeq,
             target: target,
             stamp: currentStamp,
-            focusAbsent: result.focusAbsent == true,
+            focusAbsent: focusAbsent,
             fixture: fixture,
             surface: surface,
-            captureStartMs: result.captureStartMs,
-            captureEndMs: result.captureEndMs,
+            captureStartMs: captureStartMs,
+            captureEndMs: captureEndMs,
             monotonicMs: monotonicNow,
             gate: gate,
             buildExactMessage: {
                 let payload = WireEnvelopeBuilder.surfaceSnapshotPayload(
                     surface: surface,
                     fixture: self.fixture,
-                    captureStartMs: result.captureStartMs,
-                    captureEndMs: result.captureEndMs,
+                    captureStartMs: captureStartMs,
+                    captureEndMs: captureEndMs,
                     gate: gate,
                     rebaseDiffToFull: false
                 )
                 return WireEnvelopeBuilder.observationMessage(
                     instanceId: self.instanceId,
                     seq: nextSeq,
-                    eventTimeMs: result.captureEndMs,
+                    eventTimeMs: captureEndMs,
                     monotonicMs: monotonicNow,
                     target: self.target.json,
                     stamp: self.currentStamp.json,
@@ -1367,28 +2025,45 @@ public final class CollectorEngine {
             }
         ) {
         case .skip:
-            break
+            return false
         case .emit(let rebaseDiffToFull):
             let payload = WireEnvelopeBuilder.surfaceSnapshotPayload(
                 surface: surface,
                 fixture: fixture,
-                captureStartMs: result.captureStartMs,
-                captureEndMs: result.captureEndMs,
+                captureStartMs: captureStartMs,
+                captureEndMs: captureEndMs,
                 gate: gate,
                 rebaseDiffToFull: rebaseDiffToFull
             )
-            observation(payload, eventTime: result.captureEndMs)
+            observation(payload, eventTime: captureEndMs)
+            return true
+        }
+    }
+
+    private func emitSurfaceChannel(result: ReadResult, ticket: ReadTicket, isFastOnly: Bool, gate: ContentGate) -> Bool {
+        guard let surface = result.surface, result.validSurface(policy: ticket.policy) else {
+            if !isFastOnly { return deduplicator.clearSurfaceChannel() }
+            return false
+        }
+        if emitSurfaceSnapshot(
+            surface: surface,
+            focusAbsent: result.focusAbsent == true,
+            captureStartMs: result.captureStartMs,
+            captureEndMs: result.captureEndMs,
+            gate: gate
+        ) {
+            lastEmittedEvidenceEndMs = max(lastEmittedEvidenceEndMs, result.captureEndMs)
         }
         return false
     }
 
-    private func emitSelectionChannel(result: ReadResult, ticket: ReadTicket, isFastOnly: Bool, gate: ContentGate) -> Bool {
+    private func emitSelectionChannel(result: ReadResult, ticket: ReadTicket, isFastOnly: Bool, gate: ContentGate) -> (cleared: Bool, emitted: Bool) {
         guard let selection = result.selection, let identity = result.sessionIdentity,
               ticket.policy.selectionCapture == true,
               selection.text.utf16.count <= ticket.policy.maxTextCodeUnits,
               selection.rangeStart >= 0 else {
-            if !isFastOnly { return deduplicator.clearSelectionChannel() }
-            return false
+            if !isFastOnly { return (deduplicator.clearSelectionChannel(), false) }
+            return (false, false)
         }
         let monotonicNow = clock.monotonicMs
         let nextSeq = seq + 1
@@ -1434,8 +2109,11 @@ public final class CollectorEngine {
                 gate: gate
             )
             observation(payload, eventTime: result.captureEndMs)
+            lastEmittedEvidenceEndMs = max(lastEmittedEvidenceEndMs, result.captureEndMs)
+            invalidateOutstandingSurface()
+            return (false, true)
         }
-        return false
+        return (false, false)
     }
 
     // MARK: - Unavailable & Observation Helpers

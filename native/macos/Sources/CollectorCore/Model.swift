@@ -97,6 +97,11 @@ public struct CapturePolicy: Codable, Equatable {
     public var usesSessionWorker: Bool {
         axCompatibility == true || textMarkers == true || inputText == true || selectionCapture == true || menuActions == true || (captureScope != nil && captureScopeMode != .focused)
     }
+    /// True when surface tree traversal can be delegated to the isolated
+    /// `SurfaceReadWorker` process (`region` or `window` capture scopes).
+    public var usesDualSurfaceWorker: Bool {
+        captureScope == "region" || captureScope == "window"
+    }
 }
 
 
@@ -139,6 +144,9 @@ public struct ReadTicket: Codable, Equatable {
     public var readOnlyAXEnablement: Bool? = nil
     /// When true, read focused field + pending input only, skipping selection and surface tree.
     public var focusedFastOnly: Bool? = nil
+    /// When true, `InputSessionWorker` skips inline `readSurface` traversal and
+    /// instead emits a non-PII `SurfaceReadAnchor` for `SurfaceReadWorker`.
+    public var skipSurface: Bool? = nil
 }
 
 public struct TextRead: Codable, Equatable {
@@ -272,6 +280,9 @@ public struct ReadResult: Codable {
     /// allowing private-window input.activity suppression to clear even when no
     /// text/surface channel was emitted. Never forwarded on the external wire.
     public var nonPrivateWindowVerified: Bool? = nil
+    /// Non-PII cross-process anchor emitted when `ReadTicket.skipSurface == true`
+    /// so the parent daemon can dispatch surface traversal to `SurfaceReadWorker`.
+    public var surfaceAnchor: SurfaceReadAnchor? = nil
     /// One eligibility predicate is shared by no-focus admission and actual
     /// surface emission, so an identity-only reply cannot masquerade as a surface.
     public func validSurface(policy: CapturePolicy) -> Bool {
@@ -286,12 +297,20 @@ public struct ReadResult: Codable {
         }
         return true
     }
-    public func validWindowOnlyChannels(policy: CapturePolicy) -> Bool {
+    public func validWindowOnlyChannels(policy: CapturePolicy, delegatedSurface: Bool = false) -> Bool {
         guard focusAbsent == true else { return true }
         guard policy.captureScope == "window", reason == nil, surfaceFailure == nil,
               diagnostic?.code == .focusedFieldUnavailable,
-              text == nil, selection == nil, (inputRecords ?? []).isEmpty,
-              validSurface(policy: policy), let surface, surface.scope == "window",
+              text == nil, selection == nil, (inputRecords ?? []).isEmpty else { return false }
+        if delegatedSurface {
+            guard surface == nil,
+                  let anchor = surfaceAnchor,
+                  anchor.focusAbsent == true,
+                  let app = application, anchor.application == app,
+                  let identity = sessionIdentity, anchor.sessionIdentity == identity else { return false }
+            return true
+        }
+        guard validSurface(policy: policy), let surface, surface.scope == "window",
               !surface.nodes.isEmpty, surface.nodes.allSatisfy({ $0.focused != true }) else { return false }
         return true
     }
@@ -354,6 +373,23 @@ public protocol CollectorEnvironment: AnyObject {
     /// run loop to deliver `.tapDisabledByTimeout` vs `.tapDisabledByUserInput`.
     func inputActivityDisabledGraceDeadlineMs() -> Int64?
     func readyForRead() -> Bool
+    /// True when the environment hosts a dedicated `SurfaceReadWorker` process
+    /// (native non-fixture runtime and dual-worker unit tests).
+    var supportsDualSurfaceWorker: Bool { get }
+    /// Independent readiness of `SurfaceReadWorker` so asynchronous surface child
+    /// reaping never blocks `resume` or fast input reads.
+    func readyForSurfaceRead() -> Bool
+    @discardableResult
+    func launchSurface(_ ticket: SurfaceReadTicket) -> SurfaceLaunchOutcome
+    /// Asynchronously kills and reaps any in-flight or boundary-invalidated
+    /// `SurfaceReadWorker` without blocking the control loop or touching input capture.
+    func cancelSurfaceRead()
+    /// Resets an idle `SurfaceReadWorker` in-place on intra-app focus switches
+    /// (avoiding `posix_spawn` churn), falling back to async cancel if busy.
+    func resetSurfaceWorker(for application: ApplicationIdentity, policy: CapturePolicy, policyRevision: Int64, captureEpoch: Int64)
+    /// Synchronously drains higher-priority Pipe A (`InputSessionWorker` + coarse
+    /// `InputActivityMonitor`) immediately before admitting any Pipe B surface reply.
+    func drainInputWorkerBeforeSurfaceAccept()
 }
 
 public extension CollectorEnvironment {
@@ -366,6 +402,15 @@ public extension CollectorEnvironment {
     var inputActivityHealthy: Bool { false }
     func inputActivityDisabledGraceDeadlineMs() -> Int64? { nil }
     func readyForRead() -> Bool { true }
+    var supportsDualSurfaceWorker: Bool { false }
+    func readyForSurfaceRead() -> Bool { true }
+    @discardableResult
+    func launchSurface(_ ticket: SurfaceReadTicket) -> SurfaceLaunchOutcome { .failed }
+    func cancelSurfaceRead() {}
+    func resetSurfaceWorker(for application: ApplicationIdentity, policy: CapturePolicy, policyRevision: Int64, captureEpoch: Int64) {
+        cancelSurfaceRead()
+    }
+    func drainInputWorkerBeforeSurfaceAccept() {}
     var inputActivityReason: String { "input-monitoring-unavailable" }
     func inputMonitoringGranted() -> Bool { false }
     func beginInputActivity(policy: CapturePolicy) -> Bool { false }

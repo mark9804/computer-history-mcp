@@ -19,6 +19,7 @@ final class NativeEnvironment: CollectorEnvironment {
     private let fixture: Bool
     private let scenario: String
     private let worker: WorkerManager
+    private let surfaceWorker: SurfaceWorkerManager?
     private let clock: CollectorClock
     private let desktopProbeQueue = DispatchQueue(label: "computer-history.desktop-patrol", qos: .utility)
     private let desktopProbeRunner: @Sendable (Bool) -> DesktopValidationSnapshot
@@ -50,6 +51,9 @@ final class NativeEnvironment: CollectorEnvironment {
     var desktopEvent: (DesktopStatus, Bool) -> Void = { _, _ in }
     var secureInputEvent: () -> Void = {}
     var applicationEvent: (SourceHint) -> Void = { _ in }
+    /// Reports whether the owning engine is actively running so Pipe B (`SurfaceReadWorker`)
+    /// is never drained while paused or stopped.
+    var isEngineRunning: () -> Bool = { true }
     /// Signals the owning event-driven daemon to re-run `step()` / re-arm timers
     /// after an async notification or event-tap callback mutates engine state.
     var onWakeup: () -> Void = {}
@@ -58,6 +62,7 @@ final class NativeEnvironment: CollectorEnvironment {
         fixture: Bool,
         scenario: String,
         worker: WorkerManager,
+        surfaceWorker: SurfaceWorkerManager? = nil,
         clock: CollectorClock = SystemCollectorClock(),
         desktopProbeRunner: @escaping @Sendable (Bool) -> DesktopValidationSnapshot = NativeEnvironment.probeDesktop,
         secureInputProvider: @escaping () -> Bool = { IsSecureEventInputEnabled() }
@@ -65,6 +70,7 @@ final class NativeEnvironment: CollectorEnvironment {
         self.fixture = fixture
         self.scenario = scenario
         self.worker = worker
+        self.surfaceWorker = surfaceWorker
         self.clock = clock
         self.desktopProbeRunner = desktopProbeRunner
         self.secureInputProvider = secureInputProvider
@@ -87,6 +93,9 @@ final class NativeEnvironment: CollectorEnvironment {
         }
         if let disabledDeadline = inputMonitor?.pendingDisabledDeadlineMs {
             consider(disabledDeadline)
+        }
+        if let surfaceDeadline = surfaceWorker?.nextWakeDeadlineMs {
+            consider(surfaceDeadline)
         }
         if fixtureInput && active {
             let remainingUnixMs = max(1, nextFixtureInput - clock.unixMs)
@@ -194,6 +203,14 @@ final class NativeEnvironment: CollectorEnvironment {
         inputMonitor?.poll()
         if CollectorDebugTrace.enabled {
             let end = clock.monotonicMs; activityMs = end - phaseAt; phaseAt = end
+        }
+        // P0-2 strict dual-pipe priority: drain Pipe B (`SurfaceReadWorker`) ONLY
+        // after Pipe A (`worker`) and `inputMonitor` have drained and only while
+        // the engine remains running without a latched desktop boundary.
+        if active && !boundary.isLatched && isEngineRunning() {
+            surfaceWorker?.poll()
+        } else {
+            surfaceWorker?.pollReapOnly()
         }
         if fixtureInput, active {
             let now = clock.unixMs
@@ -441,6 +458,7 @@ final class NativeEnvironment: CollectorEnvironment {
 
     func endMonitoring() {
         endInputActivity()
+        surfaceWorker?.cancel()
         active = false; secureInputBlocked = false
         monitoringGeneration &+= 1
         negativeBoundaryEpoch &+= 1
@@ -466,4 +484,18 @@ final class NativeEnvironment: CollectorEnvironment {
     }
     func retireRead() { worker.retire() }
     func readyForRead() -> Bool { worker.readyForRead }
+    var supportsDualSurfaceWorker: Bool { !fixture && surfaceWorker != nil }
+    func readyForSurfaceRead() -> Bool { surfaceWorker?.readyForRead ?? true }
+    @discardableResult
+    func launchSurface(_ ticket: SurfaceReadTicket) -> SurfaceLaunchOutcome {
+        surfaceWorker?.launch(ticket) ?? .failed
+    }
+    func cancelSurfaceRead() { surfaceWorker?.cancel() }
+    func resetSurfaceWorker(for application: ApplicationIdentity, policy: CapturePolicy, policyRevision: Int64, captureEpoch: Int64) {
+        surfaceWorker?.resetIfIdle(for: application, policy: policy, policyRevision: policyRevision, captureEpoch: captureEpoch)
+    }
+    func drainInputWorkerBeforeSurfaceAccept() {
+        worker.poll()
+        inputMonitor?.poll()
+    }
 }

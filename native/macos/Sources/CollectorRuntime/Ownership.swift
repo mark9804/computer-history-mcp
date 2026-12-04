@@ -63,6 +63,7 @@ struct CLIOptions {
     let fixture: Bool
     let worker: Bool
     var sessionWorker: Bool = false
+    var surfaceWorker: Bool = false
     var parentPid: pid_t? = nil
     let owner: String
     let instance: String
@@ -76,20 +77,28 @@ struct CLIOptions {
         var index = 1
         while index < args.count {
             let key = args[index]
-            guard ["--owner-id", "--instance-id", "--device-id", "--fixture-scenario", "--fixture-lock-id", "--parent-pid", "--worker-token", "--synthetic", "--session-worker"].contains(key),
+            guard ["--owner-id", "--instance-id", "--device-id", "--fixture-scenario", "--fixture-lock-id", "--parent-pid", "--worker-token", "--synthetic", "--session-worker", "--surface-worker"].contains(key),
                   index + 1 < args.count, values[key] == nil else { return nil }
             values[key] = args[index + 1]; index += 2
         }
         if worker {
+            let validFlag: (String?) -> Bool = { $0 == nil || $0 == "yes" || $0 == "no" }
+            guard validFlag(values["--session-worker"]),
+                  validFlag(values["--surface-worker"]),
+                  validFlag(values["--synthetic"]) else { return nil }
+            let sessionWorker = values["--session-worker"] == "yes"
+            let surfaceWorker = values["--surface-worker"] == "yes"
+            let synthetic = values["--synthetic"] == "yes"
+            guard !(sessionWorker && surfaceWorker), !(surfaceWorker && synthetic) else { return nil }
             guard let parent = values["--parent-pid"].flatMap(Int32.init), parent == getppid(), parent > 1,
                   let token = values["--worker-token"], token.count == 36,
                   isatty(STDIN_FILENO) == 0, isatty(STDOUT_FILENO) == 0,
                   ProcessInfo.processInfo.environment["COMPUTER_HISTORY_WORKER_TOKEN"] == token else { return nil }
-            return CLIOptions(fixture: values["--synthetic"] == "yes", worker: true, sessionWorker: values["--session-worker"] == "yes", parentPid: parent, owner: "", instance: "", device: "", scenario: values["--fixture-scenario"] ?? "allowed", fixtureLock: nil)
+            return CLIOptions(fixture: synthetic, worker: true, sessionWorker: sessionWorker, surfaceWorker: surfaceWorker, parentPid: parent, owner: "", instance: "", device: "", scenario: values["--fixture-scenario"] ?? "allowed", fixtureLock: nil)
         }
         guard let owner = values["--owner-id"], let instance = values["--instance-id"], let device = values["--device-id"],
               validId(owner), validId(instance), validId(device),
-              values["--parent-pid"] == nil, values["--worker-token"] == nil, values["--synthetic"] == nil, values["--session-worker"] == nil else { return nil }
+              values["--parent-pid"] == nil, values["--worker-token"] == nil, values["--synthetic"] == nil, values["--session-worker"] == nil, values["--surface-worker"] == nil else { return nil }
         let fixture = mode == "--fixture"
         let scenario = values["--fixture-scenario"] ?? "allowed"
         guard ["allowed", "activity", "locked", "unknown", "workerhang", "empty", "partial", "value", "focus-loss", "sensitive", "browser", "readerror"].contains(scenario),

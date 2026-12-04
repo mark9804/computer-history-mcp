@@ -119,6 +119,7 @@ final class WorkerManager {
     private let executable: String
     private let fixture: Bool
     private let scenario: String
+    private let anchorKeyHex: String
     private let clock: CollectorClock
     private let retirementNow: () -> Int64
     var completed: (ReadResult) -> Void = { _ in }
@@ -127,6 +128,7 @@ final class WorkerManager {
         executable: String,
         fixture: Bool,
         scenario: String,
+        anchorKeyHex: String = "",
         eventQueue: DispatchQueue? = nil,
         clock: CollectorClock = SystemCollectorClock(),
         retirementNow: (() -> Int64)? = nil
@@ -134,6 +136,7 @@ final class WorkerManager {
         self.executable = executable
         self.fixture = fixture
         self.scenario = scenario
+        self.anchorKeyHex = anchorKeyHex
         self.eventQueue = eventQueue
         self.clock = clock
         self.retirementNow = retirementNow ?? { clock.monotonicMs }
@@ -324,6 +327,7 @@ final class WorkerManager {
         // No inherited environment secrets. Launch identity is a one-shot token;
         // OS process parent and anonymous pipes establish this local relationship.
         let env = ["COMPUTER_HISTORY_WORKER_TOKEN=\(ticket.token)", "PATH=/usr/bin:/bin"] +
+            (session && !anchorKeyHex.isEmpty ? ["COMPUTER_HISTORY_ANCHOR_KEY=\(anchorKeyHex)"] : []) +
             (CollectorDebugTrace.enabled ? ["COMPUTER_HISTORY_DEBUG=1"] : []) +
             (childProgress == nil ? [] : ["COMPUTER_HISTORY_PROGRESS_FD=\(WorkerProgressPage.inheritedFD)"])
         var cargs = argv.map { strdup($0) } + [nil]

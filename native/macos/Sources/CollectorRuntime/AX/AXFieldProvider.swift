@@ -64,6 +64,9 @@ final class AXFieldProvider: TextFieldProvider {
     private(set) var focusObservation: FocusElementRead<AXUIElement> = .failure
     private(set) var privateWindowBlocked = false
     private(set) var sensitiveWindowBlocked = false
+    /// Window metadata snapshot captured during resolution (for browsers and
+    /// unfocused windows), allowing `SurfaceReadAnchor` creation with zero extra IPC.
+    private(set) var lastWindowMetadata: AXMetadataBatch.Snapshot?
     private var windowBoundaryFailed = false
     private var ownershipBoundaryFailed = false
     private var surfaceFailures = SurfaceReadDiagnostics()
@@ -661,6 +664,7 @@ final class AXFieldProvider: TextFieldProvider {
         anchor = .unresolved
         verifiedNormalBrowserWindows = preverifiedNormalBrowserWindow.map { [$0] } ?? []
         privateWindowBlocked = false
+        lastWindowMetadata = nil
         windowBoundaryFailed = false
         focusObservation = .failure
         ownershipBoundaryFailed = false
@@ -679,6 +683,7 @@ final class AXFieldProvider: TextFieldProvider {
         guard case let .element(focused) = focusObservation else { return false }
         let allowTopLevel = policy.captureScope == "window" && adapter.spec.windowAnchor.allowsTopLevelFallback
         guard let focusedWindow = focusWindowWithFallback(application, allowMainFallback: allowTopLevel, onFailure: failed(.focusedWindow)) else { return false }
+        var resolvedWindowFacts: AXMetadataBatch.Snapshot?
         if shouldBlockPrivateWindows {
             let windowFacts = metadata(focusedWindow)
             if windowFacts.hasSensitiveEvidence {
@@ -689,6 +694,7 @@ final class AXFieldProvider: TextFieldProvider {
             if mainBrowserWindowBlocked(application: application, excluding: focusedWindow) {
                 return false
             }
+            resolvedWindowFacts = windowFacts
         }
         guard let route = matchesWindow(focused, focusedWindow, allowTopLevel: allowTopLevel, onFailure: failed(.elementWindow)) else { return false }
         var fieldPID: pid_t = 0
@@ -699,6 +705,7 @@ final class AXFieldProvider: TextFieldProvider {
             failure = (.fieldPID, fieldPID > 1 ? .mismatch : .malformed, pidStatus)
             return false
         }
+        lastWindowMetadata = resolvedWindowFacts
         anchor = .focused(field: focused, window: focusedWindow, topLevelOwnership: route == .topLevel || route == .parentChain)
         resolved = true
         return true
@@ -783,6 +790,7 @@ final class AXFieldProvider: TextFieldProvider {
     }
 
     func resolveUnfocusedWindow() -> Bool {
+        lastWindowMetadata = nil
         guard policy.captureScope == "window",
               adapter.spec.windowAnchor.allowsUnfocusedWindow,
               canFallbackToUnfocusedWindow,
@@ -852,6 +860,7 @@ final class AXFieldProvider: TextFieldProvider {
         guard let resolved = candidate else {
             if let failure = evidence.failure { noteSurfaceFailure(failure) }
             activeBudget = nil
+            lastWindowMetadata = nil
             anchor = .unresolved
             return false
         }
@@ -900,6 +909,7 @@ final class AXFieldProvider: TextFieldProvider {
                   TextSecurityGate.mayTraverse(subrole: facts.subroleRead, protectedContent: facts.protectedRead) else {
                 return false
             }
+            lastWindowMetadata = facts
             safeRect = facts.safeRect
             return true
         }

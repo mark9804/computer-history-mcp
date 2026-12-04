@@ -9,6 +9,7 @@ import CollectorCore
 final class AXWorkerSession {
     private let clock = SystemCollectorClock()
     private let id = UUID().uuidString
+    private let anchorKeyHex: String
     private var boundApplication: ApplicationIdentity?
     private var previousField: AXUIElement?
     private var previousWindow: AXUIElement?
@@ -41,7 +42,8 @@ final class AXWorkerSession {
     var debugProgress: ((Int64, WorkerOperation, Int64) -> Void)?
     private var inputContextEstablishedNanoseconds: UInt64?
 
-    init() {
+    init(anchorKeyHex: String = ProcessInfo.processInfo.environment["COMPUTER_HISTORY_ANCHOR_KEY"] ?? "") {
+        self.anchorKeyHex = anchorKeyHex
         menuPipeline = MenuActionPipeline(context: .init(
             currentTicket: { [weak self] in self?.currentTicket },
             boundApplication: { [weak self] in self?.boundApplication },
@@ -192,6 +194,65 @@ final class AXWorkerSession {
         nodeMap = prepared.map
         return baseline.snapshot(surfaceId: surfaceId, scope: scope, nodes: prepared.nodes, complete: capture.complete,
             matchingKnown: true, truncated: capture.truncated, missingReasons: capture.reasons, geometry: capture.geometry)
+    }
+
+    private func buildSurfaceAnchor(
+        application: ApplicationIdentity,
+        identity: WorkerSurfaceIdentity,
+        privateState: String,
+        focusAbsent: Bool,
+        focusRole: String?,
+        fieldFacts: AXMetadataBatch.Snapshot?,
+        windowFacts: AXMetadataBatch.Snapshot?
+    ) -> SurfaceReadAnchor? {
+        guard AnchorTitleHMAC.isValidHexKey(anchorKeyHex),
+              let windowFacts,
+              windowFacts.status == .success,
+              !windowFacts.hasSensitiveEvidence,
+              TextSecurityGate.mayTraverse(subrole: windowFacts.subroleRead, protectedContent: windowFacts.protectedRead) else {
+            return nil
+        }
+        let windowBounds = windowFacts.safeRect.map(QuantizedBounds.init)
+        let titleHmac = windowFacts.safeTitle.flatMap { AnchorTitleHMAC.digest(title: $0, hexKey: anchorKeyHex) }
+        // Require at least one verifiable window anchor proof (bounds or HMAC title).
+        guard windowBounds != nil || titleHmac != nil else { return nil }
+        let subrole: String?
+        let focusedBounds: QuantizedBounds?
+        let resolvedRole: String?
+        if focusAbsent {
+            subrole = nil
+            focusedBounds = nil
+            resolvedRole = nil
+        } else {
+            guard let fieldFacts,
+                  fieldFacts.status == .success,
+                  !fieldFacts.hasSensitiveEvidence,
+                  TextSecurityGate.mayTraverse(subrole: fieldFacts.subroleRead, protectedContent: fieldFacts.protectedRead),
+                  let role = fieldFacts.role, !role.isEmpty,
+                  let expectedRole = focusRole, !expectedRole.isEmpty,
+                  role == expectedRole else {
+                return nil
+            }
+            if case .value(let raw) = fieldFacts.subroleStatus, !raw.isEmpty {
+                subrole = raw
+            } else {
+                subrole = nil
+            }
+            focusedBounds = fieldFacts.safeRect.map(QuantizedBounds.init)
+            resolvedRole = role
+        }
+        return SurfaceReadAnchor(
+            application: application,
+            sessionIdentity: identity,
+            privateState: privateState,
+            focusAbsent: focusAbsent,
+            focusRole: resolvedRole,
+            focusSubrole: subrole,
+            windowBounds: windowBounds,
+            focusedBounds: focusedBounds,
+            windowTitleHmac: titleHmac,
+            stamp: nil
+        )
     }
 
     private func installObserver(for provider: AXFieldProvider, ticket: ReadTicket) {
@@ -409,10 +470,69 @@ final class AXWorkerSession {
         }
         installObserver(for: provider, ticket: ticket)
         if ticket.policy.menuActions == true { menuPipeline.ensureMenuMonitor(ticket) }
+        guard let identity else {
+            provider.noteSurfaceFailure(.anchorUnavailable)
+            return failure("read-error", .surfaceAnchorUnavailable)
+        }
+        if ticket.skipSurface == true {
+            // Dual-Worker fast path: skip full tree walk in `InputSessionWorker`,
+            // revalidate the unfocused window boundary, and emit a non-PII anchor
+            // for `SurfaceReadWorker`.
+            provider.beginFinalWindowValidation(hardDeadlineMs: ticket.deadlineMonotonicMs)
+            guard clock.monotonicMs < ticket.deadlineMonotonicMs else {
+                provider.noteSurfaceFailure(.boundaryIncomplete); return failure("stale", .readDeadline)
+            }
+            mark(.finalField)
+            guard provider.remainsSameFocusAndWindow(onBoundaryFailure: { provider.noteSurfaceFailure($0) }) else {
+                if secureInputDetected {
+                    return failure("secure-input-active", .secureField)
+                }
+                if provider.privateWindowBlocked || provider.surfaceFailure == .securityExcluded {
+                    menuPipeline.clearState(emitStopTracking: true)
+                    provider.noteSurfaceFailure(.securityExcluded)
+                    return failure("policy-boundary", provider.privateWindowBlocked ? .browserExcluded : .secureField)
+                }
+                provider.noteSurfaceFailure(.boundaryUnverified); return failure("stale", .focusChanged)
+            }
+            guard focusInvalidationSerial == anchorEpoch else {
+                provider.noteSurfaceFailure(.boundaryUnverified); return failure("stale", .focusChanged)
+            }
+            if let finalFailure = verifyFinalDesktopAuthority(ticket: ticket) {
+                return failure(finalFailure.reason, finalFailure.code)
+            }
+            guard inputFailure == nil else { return failure(inputFailure!, .inputTextReadUnavailable) }
+            guard focusInvalidationSerial == anchorEpoch else { return failure("stale", .focusChanged) }
+            guard !secureInputDetected else { return failure("secure-input-active", .secureField) }
+            guard clock.monotonicMs < ticket.deadlineMonotonicMs else { return failure("stale", .readDeadline) }
+            guard let anchor = buildSurfaceAnchor(
+                application: app,
+                identity: identity,
+                privateState: provider.privateState,
+                focusAbsent: true,
+                focusRole: nil,
+                fieldFacts: nil,
+                windowFacts: provider.lastWindowMetadata
+            ) else {
+                provider.noteSurfaceFailure(.anchorUnavailable)
+                var unavailable = failure("focus-unavailable", .focusedFieldUnavailable)
+                unavailable.nonPrivateWindowVerified = true
+                return unavailable
+            }
+            var result = ReadResult(token: ticket.token, application: app, diagnostic: .init(code: .focusedFieldUnavailable),
+                captureStartMs: started, captureEndMs: max(started, clock.unixMs))
+            result.diagnosticApplication = app
+            result.focusAbsent = true; result.enablement = enablement; result.sessionIdentity = identity
+            result.privateState = provider.privateState
+            result.surfaceAnchor = anchor
+            previousField = nil; previousWindow = window; invalidatedFocus = false
+            result.observerStatus = sessionObserver.state
+            result.nonPrivateWindowVerified = true
+            accepted = true
+            return result
+        }
         surfaceAttempted = true
         mark(.surface)
-        guard let identity,
-              let tree = provider.readSurface(scope: "window", maxNodes: ticket.policy.maxTreeNodes ?? 64,
+        guard let tree = provider.readSurface(scope: "window", maxNodes: ticket.policy.maxTreeNodes ?? 64,
                   maxText: min(8192, ticket.policy.maxTextCodeUnits)) else {
             if provider.privateWindowBlocked || provider.surfaceFailure == .securityExcluded {
                 menuPipeline.clearState(emitStopTracking: true)
@@ -448,6 +568,11 @@ final class AXWorkerSession {
         }
         mark(.finalField)
         guard provider.remainsSameFocusAndWindow(onBoundaryFailure: { provider.noteSurfaceFailure($0) }) else {
+            if provider.privateWindowBlocked || provider.surfaceFailure == .securityExcluded {
+                menuPipeline.clearState(emitStopTracking: true)
+                provider.noteSurfaceFailure(.securityExcluded)
+                return failure("policy-boundary", provider.privateWindowBlocked ? .browserExcluded : .secureField)
+            }
             provider.noteSurfaceFailure(.boundaryUnverified); return failure("stale", .focusChanged)
         }
         // A notification invalidates the old anchor, but need not mean AX
@@ -491,11 +616,12 @@ final class AXWorkerSession {
         var activeProvider: AXFieldProvider?
         var surfaceAttempted = false
         let fastOnly = ticket.focusedFastOnly == true
+        let skipSurface = ticket.skipSurface == true
         var diagnosticApplication: ApplicationIdentity?
         func failure(_ reason: String, _ code: ReadDiagnostic.Code? = nil) -> ReadResult {
             invalidateReadFailure(code, reason: reason)
             var result = ReadResult(token: ticket.token, reason: reason, diagnostic: code.map { ReadDiagnostic(code: $0) }, captureStartMs: started, captureEndMs: max(started, clock.unixMs))
-            if !fastOnly, ticket.policy.captureScope == "region" || ticket.policy.captureScope == "window" {
+            if !fastOnly, !skipSurface, ticket.policy.captureScope == "region" || ticket.policy.captureScope == "window" {
                 Self.recordSurfaceFailureForReadError(provider: activeProvider, code: code, surfaceAttempted: surfaceAttempted)
                 result.surfaceFailure = activeProvider?.surfaceFailure
             }
@@ -638,7 +764,7 @@ final class AXWorkerSession {
                 installObserver(for: provider, ticket: ticket)
                 menuPipeline.ensureMenuMonitor(ticket)
             }
-            if !fastOnly, ticket.policy.captureScope == "region" || ticket.policy.captureScope == "window" { result.surfaceFailure = provider.surfaceFailure ?? .anchorUnavailable }
+            if !fastOnly, !skipSurface, ticket.policy.captureScope == "region" || ticket.policy.captureScope == "window" { result.surfaceFailure = provider.surfaceFailure ?? .anchorUnavailable }
             return result
         }
         guard clock.monotonicMs < ticket.deadlineMonotonicMs else { return failure("stale", .readDeadline) }
@@ -669,8 +795,12 @@ final class AXWorkerSession {
         if ticket.policy.menuActions == true { menuPipeline.ensureMenuMonitor(ticket) }
         result.observerStatus = sessionObserver.state
         var remaining = max(0, 8192 - provider.actualTextReadUnits - (ticket.policy.inputText == true ? 2048 : 0))
-        let surfaceRequested = !fastOnly && (ticket.policy.captureScope == "region" || ticket.policy.captureScope == "window")
+        let scopeNeedsSurface = ticket.policy.captureScope == "region" || ticket.policy.captureScope == "window"
+        let surfaceRequested = !fastOnly && !skipSurface && scopeNeedsSurface
+        let wantsSurfaceAnchor = !fastOnly && skipSurface && scopeNeedsSurface
         var pendingSurface: AXSurfaceCapture?
+        var anchorWindowFacts: AXMetadataBatch.Snapshot?
+        var anchorFieldFacts: AXMetadataBatch.Snapshot?
         // A soft timeout drops optional channels, not already-read focused text.
         // Fast submit reads skip selection and surface traversal to finish in 2-3 AX IPCs.
         if !fastOnly {
@@ -682,6 +812,51 @@ final class AXWorkerSession {
                     result.selection = selected
                 }
                 remaining = max(0, 8192 - provider.actualTextReadUnits - (ticket.policy.inputText == true ? 2048 : 0))
+                if wantsSurfaceAnchor, clock.monotonicMs < optionalDeadline {
+                    // Read fresh window metadata here (not stale pre-text `lastWindowMetadata`)
+                    // so browser tab-title updates or window moves match `SurfaceReadWorker`.
+                    let windowFacts = provider.metadata(window)
+                    if windowFacts.hasSensitiveEvidence {
+                        menuPipeline.clearState(emitStopTracking: true)
+                        provider.noteSurfaceFailure(.securityExcluded)
+                        var blocked = failure("policy-boundary", .secureField)
+                        blocked.surfaceFailure = .securityExcluded
+                        blocked.diagnosticApplication = nil
+                        return blocked
+                    }
+                    if windowFacts.status != .success {
+                        let timedOut = windowFacts.status == .notPermitted || clock.monotonicMs >= optionalDeadline
+                        provider.noteSurfaceFailure(timedOut ? .timeBudget : .boundaryUnverified)
+                    } else if provider.rejectIfPrivateWindow(window, facts: windowFacts) {
+                        menuPipeline.clearState(emitStopTracking: true)
+                        provider.noteSurfaceFailure(.securityExcluded)
+                        var blocked = failure("policy-boundary", .browserExcluded)
+                        blocked.surfaceFailure = .securityExcluded
+                        blocked.diagnosticApplication = nil
+                        return blocked
+                    } else if !TextSecurityGate.mayTraverse(subrole: windowFacts.subroleRead, protectedContent: windowFacts.protectedRead) {
+                        provider.noteSurfaceFailure(.boundaryUnverified)
+                    } else {
+                        let fieldFacts = provider.metadata(field)
+                        if fieldFacts.hasSensitiveEvidence {
+                            menuPipeline.clearState(emitStopTracking: true)
+                            provider.noteSurfaceFailure(.securityExcluded)
+                            var blocked = failure("policy-boundary", .secureField)
+                            blocked.surfaceFailure = .securityExcluded
+                            blocked.diagnosticApplication = nil
+                            return blocked
+                        }
+                        if fieldFacts.status == .success,
+                           TextSecurityGate.mayTraverse(subrole: fieldFacts.subroleRead, protectedContent: fieldFacts.protectedRead) {
+                            anchorWindowFacts = windowFacts
+                            anchorFieldFacts = fieldFacts
+                        } else if fieldFacts.status == .notPermitted || clock.monotonicMs >= optionalDeadline {
+                            provider.noteSurfaceFailure(.timeBudget)
+                        } else {
+                            provider.noteSurfaceFailure(.boundaryUnverified)
+                        }
+                    }
+                }
                 if surfaceRequested, let scope = ticket.policy.captureScope {
                     if clock.monotonicMs < optionalDeadline {
                         surfaceAttempted = true
@@ -809,6 +984,20 @@ final class AXWorkerSession {
             guard clock.monotonicMs < ticket.deadlineMonotonicMs else { return failure("stale", .readDeadline) }
             result.surface = commitSurface(pendingSurface, prepared: prepared, surfaceId: frozen.surfaceId,
                 scope: ticket.policy.captureScope!)
+        } else if wantsSurfaceAnchor {
+            if let anchor = buildSurfaceAnchor(
+                application: app,
+                identity: frozen,
+                privateState: provider.privateState,
+                focusAbsent: false,
+                focusRole: focusRole,
+                fieldFacts: anchorFieldFacts,
+                windowFacts: anchorWindowFacts
+            ) {
+                result.surfaceAnchor = anchor
+            } else {
+                result.surfaceFailure = provider.surfaceFailure ?? (anchorWindowFacts != nil ? .anchorUnavailable : .notStartedBudget)
+            }
         }
         previousField = field; previousWindow = window; invalidatedFocus = false
         result.nonPrivateWindowVerified = true

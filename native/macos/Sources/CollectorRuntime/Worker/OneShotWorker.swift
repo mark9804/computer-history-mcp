@@ -11,6 +11,7 @@ import HistoryContract
 /// instead of a 20ms polling loop.
 func runWorker(_ options: CLIOptions) -> Int32 {
     if options.sessionWorker { return runSessionWorker(options) }
+    if options.surfaceWorker { return runSurfaceWorker(options) }
     guard let parent = options.parentPid, parent > 1, getppid() == parent else { _exit(70) }
     let clock = SystemCollectorClock()
     let watchdogQueue = DispatchQueue(label: "computer-history.oneshot-watchdog", qos: .userInitiated)
