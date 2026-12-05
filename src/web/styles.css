@@ -1188,3 +1188,73 @@ code, pre, .chmcp-mono {
 .chmcp-layout-unpositioned {
   margin-top: 14px;
 }
+
+.chmcp-init-progress {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--chmcp-border);
+  background: var(--chmcp-surface-2);
+}
+
+.chmcp-init-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  margin-bottom: 6px;
+}
+
+.chmcp-init-progress-pct {
+  color: var(--chmcp-brand);
+  font-variant-numeric: tabular-nums;
+}
+
+.chmcp-progress-track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--chmcp-border-strong) 45%, var(--chmcp-surface));
+}
+
+.chmcp-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--chmcp-brand);
+  transition: width 0.16s ease-out;
+}
+
+.chmcp-progress-fill--indeterminate {
+  width: 38%;
+  will-change: transform;
+  animation: chmcp-progress-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes chmcp-progress-indeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chmcp-progress-fill {
+    transition: none;
+  }
+
+  .chmcp-progress-fill--indeterminate {
+    animation: none;
+    width: 100%;
+    opacity: 0.45;
+  }
+}
+
+.chmcp-init-progress-meta {
+  margin-top: 6px;
+  font-variant-numeric: tabular-nums;
+}

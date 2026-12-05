@@ -11,6 +11,7 @@ import { constants } from 'node:fs';
 import { chmod, lstat, open, readdir, readFile, rename, truncate, unlink } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { HISTORY_QUERY_KINDS } from '../shared/api-types.ts';
 import type {
   HistoryForgetRequest,
@@ -91,6 +92,10 @@ const CURSOR_PLACEHOLDER = '0'.repeat(43);
 const MAX_PENDING = 64;
 const MAX_PENDING_BYTES = 4 * 1024 * 1024;
 const MAX_QUERY_BYTES = 256 * 1024;
+const OPEN_YIELD_INTERVAL_MS = 40;
+const MAX_LOAD_TEXT_SNAPSHOT_IDS = 200_000;
+
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 const VALID_QUERY_KINDS = new Set<HistoryQueryKind>(HISTORY_QUERY_KINDS);
 
@@ -203,6 +208,16 @@ interface LayoutCursor {
   readonly expiresAtMs: number;
 }
 
+export type SegmentOpenPhase = 'scanning' | 'loading' | 'evicting';
+
+export interface SegmentOpenProgress {
+  phase: SegmentOpenPhase;
+  segmentsLoaded: number;
+  segmentsTotal: number;
+  bytesLoaded: number;
+  bytesTotal: number;
+}
+
 export interface SegmentStoreOptions {
   root: string;
   keyProvider: KeyProvider;
@@ -214,6 +229,7 @@ export interface SegmentStoreOptions {
   clock?: () => number;
   platform?: NodeJS.Platform;
   nativeLock?: NativeStorageLock;
+  onProgress?: (progress: SegmentOpenProgress) => void;
 }
 
 export interface SegmentAppendOptions {
@@ -237,6 +253,28 @@ function canonicalJson(value: unknown): string {
 
 function sha256Hex(input: Uint8Array | string): string {
   return createHash('sha256').update(input).digest('hex');
+}
+
+function reportOpenProgress(
+  onProgress: ((progress: SegmentOpenProgress) => void) | undefined,
+  progress: SegmentOpenProgress,
+): void {
+  if (!onProgress) return;
+  try {
+    onProgress(progress);
+  } catch {
+    // Observer failures must never abort store opening or corrupt recovery state.
+  }
+}
+
+// Nested setImmediate guarantees at least one full libuv poll phase runs so
+// concurrent HTTP /api/status progress polls are serviced during large opens.
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    setImmediate(() => {
+      setImmediate(resolve);
+    });
+  });
 }
 
 function isSafeInt(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): value is number {
@@ -340,7 +378,7 @@ function decryptMeta(bytes: Buffer, key: Buffer): StoreMeta {
   }
 
   try {
-    const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plain));
+    const parsed: unknown = JSON.parse(UTF8_FATAL_DECODER.decode(plain));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       rejectStorage('invalid-store');
     }
@@ -719,9 +757,13 @@ function addEntryToCachedSegment(cached: CachedSegment, entry: MemoryEntry): voi
   }
 }
 
-function validateObservationInput(input: unknown, skipCanonicalSizeCheck = false): Observation {
+function validateObservationInput(
+  input: unknown,
+  skipCanonicalSizeCheck = false,
+  trustedJson = false,
+): Observation {
   try {
-    const validated = validateMessage(input);
+    const validated = validateMessage(input, trustedJson ? { trustedJson: true } : undefined);
     if (validated.type !== 'observation') rejectStorage('invalid-input');
     if (validated.eventId !== `${validated.instanceId}:${validated.seq}`) rejectStorage('invalid-input');
     if (!skipCanonicalSizeCheck && Buffer.byteLength(canonicalJson(validated), 'utf8') + 1 > LIMITS.maxFrameBytes) {
@@ -846,7 +888,8 @@ export class SegmentStore {
       !isSafeInt(maxSegmentBytes, 512, HISTORY_MAX_BYTES * 8) ||
       !isSafeInt(hotCacheMaxBytes, 1024, HISTORY_MAX_BYTES) ||
       !isSafeInt(hotCacheMaxSegments, 1, 1024) ||
-      typeof clock !== 'function'
+      typeof clock !== 'function' ||
+      (options.onProgress !== undefined && typeof options.onProgress !== 'function')
     ) {
       rejectStorage('invalid-input');
     }
@@ -882,7 +925,14 @@ export class SegmentStore {
         clock,
         platform,
       });
-      await store.#load();
+      const loaded = await store.#load(options.onProgress);
+      reportOpenProgress(options.onProgress, {
+        phase: 'evicting',
+        segmentsLoaded: loaded.segmentsTotal,
+        segmentsTotal: loaded.segmentsTotal,
+        bytesLoaded: loaded.bytesTotal,
+        bytesTotal: loaded.bytesTotal,
+      });
       await store.#evictExpired(store.#now());
       await store.#evictOverBudget(0);
       return store;
@@ -1887,7 +1937,7 @@ export class SegmentStore {
       }
 
       try {
-        const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plain));
+        const parsed: unknown = JSON.parse(UTF8_FATAL_DECODER.decode(plain));
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           rejectStorage('invalid-store');
         }
@@ -1908,7 +1958,7 @@ export class SegmentStore {
 
         if (obj.version === 1) {
           // For v1 frames, canonicalJson(record) is strictly smaller than plain.length.
-          record = validateObservationInput(obj.record, plain.length <= LIMITS.maxFrameBytes);
+          record = validateObservationInput(obj.record, plain.length <= LIMITS.maxFrameBytes, true);
           if (record.payload.kind === 'text.changed') {
             rejectStorage('invalid-store');
           }
@@ -1949,13 +1999,17 @@ export class SegmentStore {
           if (materializedText === null) {
             rejectStorage('invalid-store');
           }
-          record = validateObservationInput({
-            ...rawRecord,
-            payload: {
-              ...rawPayload,
-              text: materializedText,
+          record = validateObservationInput(
+            {
+              ...rawRecord,
+              payload: {
+                ...rawPayload,
+                text: materializedText,
+              },
             },
-          });
+            false,
+            true,
+          );
           if (record.payload.kind !== 'text.snapshot' || record.payload.valueState !== 'read') {
             rejectStorage('invalid-store');
           }
@@ -2174,7 +2228,9 @@ export class SegmentStore {
     }
   }
 
-  async #load(): Promise<void> {
+  async #load(
+    onProgress?: (progress: SegmentOpenProgress) => void,
+  ): Promise<{ segmentsTotal: number; bytesTotal: number }> {
     const names = await readdir(this.#root);
     const hasMeta = names.includes(META_FILENAME);
 
@@ -2182,7 +2238,7 @@ export class SegmentStore {
       await unlink(join(this.#root, `${META_FILENAME}.tmp`)).catch(() => {});
     }
 
-    const segmentCandidates: Array<{ seq: number; filename: string; filePath: string }> = [];
+    const segmentCandidates: Array<{ seq: number; filename: string; filePath: string; bytes: number }> = [];
     const seenSeqs = new Set<number>();
 
     for (const name of names) {
@@ -2201,6 +2257,7 @@ export class SegmentStore {
           seq,
           filename: name,
           filePath: join(this.#root, name),
+          bytes: 0,
         });
       }
     }
@@ -2209,6 +2266,13 @@ export class SegmentStore {
       if (segmentCandidates.length > 0) {
         rejectStorage('invalid-store');
       }
+      reportOpenProgress(onProgress, {
+        phase: 'scanning',
+        segmentsLoaded: 0,
+        segmentsTotal: 0,
+        bytesLoaded: 0,
+        bytesTotal: 0,
+      });
       const now = this.#now();
       this.#meta = {
         version: 1,
@@ -2219,7 +2283,7 @@ export class SegmentStore {
       };
       this.#generation = 0;
       await this.#writeMetaAtomically(this.#meta);
-      return;
+      return { segmentsTotal: 0, bytesTotal: 0 };
     }
 
     const metaPath = join(this.#root, META_FILENAME);
@@ -2233,83 +2297,182 @@ export class SegmentStore {
     this.#generation = this.#meta.generation;
 
     segmentCandidates.sort((a, b) => a.seq - b.seq);
+    const segmentsTotal = segmentCandidates.length;
     this.#nextSegmentSeq =
-      segmentCandidates.length > 0 ? segmentCandidates[segmentCandidates.length - 1]!.seq + 1 : 1;
+      segmentsTotal > 0 ? segmentCandidates[segmentsTotal - 1]!.seq + 1 : 1;
     this.#activeSegmentBaselineSeq = 0;
     this.#activeSegmentBaselines.clear();
 
-    for (let idx = 0; idx < segmentCandidates.length; idx++) {
-      const candidate = segmentCandidates[idx]!;
-      const isLast = idx === segmentCandidates.length - 1;
+    reportOpenProgress(onProgress, {
+      phase: 'scanning',
+      segmentsLoaded: 0,
+      segmentsTotal,
+      bytesLoaded: 0,
+      bytesTotal: 0,
+    });
+
+    let bytesTotal = 0;
+    let lastYieldMs = performance.now();
+    for (const candidate of segmentCandidates) {
       const stat = await lstat(candidate.filePath);
       assertSafeFileStat(stat, this.#platform);
-
-      const bytes = await readFile(candidate.filePath);
-      if (bytes.length < SEGMENT_HEADER_BYTES) {
-        if (isLast) {
-          await unlink(candidate.filePath);
-          this.#nextSegmentSeq = candidate.seq;
-          continue;
-        }
-        rejectStorage('invalid-store');
-      }
-
-      const baseOrder = this.#nextOrder;
-      const decoded = this.#decodeSegmentBuffer(bytes, candidate.seq, baseOrder, {
-        allowTailHeal: isLast,
-        collectTailBaselines: isLast,
-      });
-
-      // Verify cross-segment eventId and textSnapshot.snapshotId uniqueness without retaining an O(N) set.
-      for (const entry of decoded.cached.entries) {
-        const rec = entry.record;
-        const prevMax = this.#lastSeq.get(rec.instanceId);
-        if (prevMax !== undefined && rec.seq <= prevMax) {
-          if ((await this.#findEntryByEventId(rec.eventId)) !== null) {
-            rejectStorage('invalid-store');
-          }
-        }
-        const textSnap = extractTextSnapshot(rec);
-        if (textSnap && (await this.#findEntryByTextSnapshotId(textSnap.snapshotId)) !== null) {
-          rejectStorage('invalid-store');
-        }
-      }
-
-      for (const [instanceId, maxSeq] of decoded.allFrameMaxSeq) {
-        this.#lastSeq.set(instanceId, Math.max(this.#lastSeq.get(instanceId) ?? -1, maxSeq));
-      }
-
-      let finalBytes = bytes.length;
-      if (decoded.truncatedAt !== undefined) {
-        await truncate(candidate.filePath, decoded.truncatedAt);
-        finalBytes = decoded.truncatedAt;
-        decoded.cached.diskBytes = finalBytes;
-      }
-
-      this.#nextOrder = baseOrder + decoded.frameCount;
-
-      const segInfo = createEmptySegmentInfo({
-        seq: candidate.seq,
-        filename: candidate.filename,
-        filePath: candidate.filePath,
-        createdAtMs: decoded.createdAtMs,
-        baseOrder,
-        bytes: finalBytes,
-        frameCount: decoded.frameCount,
-        handle: null,
-      });
-      for (const entry of decoded.cached.entries) {
-        addEntryToSegmentSummary(segInfo, entry);
-      }
-
-      this.#segments.push(segInfo);
-      this.#putCachedSegment(decoded.cached);
-
-      if (isLast && decoded.tailBaselines && finalBytes < this.#maxSegmentBytes) {
-        this.#activeSegmentBaselineSeq = candidate.seq;
-        this.#activeSegmentBaselines = decoded.tailBaselines;
+      candidate.bytes = stat.size;
+      bytesTotal += stat.size;
+      if (performance.now() - lastYieldMs >= OPEN_YIELD_INTERVAL_MS) {
+        await yieldToEventLoop();
+        lastYieldMs = performance.now();
       }
     }
+
+    if (segmentsTotal === 0) {
+      return { segmentsTotal: 0, bytesTotal: 0 };
+    }
+
+    reportOpenProgress(onProgress, {
+      phase: 'loading',
+      segmentsLoaded: 0,
+      segmentsTotal,
+      bytesLoaded: 0,
+      bytesTotal,
+    });
+
+    type PrefetchResult = { ok: true; bytes: Buffer } | { ok: false; error: unknown };
+    const startRead = (filePath: string): Promise<PrefetchResult> =>
+      readFile(filePath).then(
+        (bytes): PrefetchResult => ({ ok: true, bytes }),
+        (error: unknown): PrefetchResult => ({ ok: false, error }),
+      );
+
+    // Bounded temporary set avoids O(N^2) cold-segment reloads from Bloom false positives during load.
+    const seenTextSnapshotIds = new Set<string>();
+    let textSnapshotSetOverflowed = false;
+    let bytesLoaded = 0;
+    let currentRead: Promise<PrefetchResult> | undefined = startRead(segmentCandidates[0]!.filePath);
+
+    try {
+      for (let idx = 0; idx < segmentsTotal; idx++) {
+        const candidate = segmentCandidates[idx]!;
+        const isLast = idx === segmentsTotal - 1;
+        const nextRead = !isLast ? startRead(segmentCandidates[idx + 1]!.filePath) : undefined;
+
+        const readResult = await currentRead!;
+        currentRead = nextRead;
+        if (!readResult.ok) {
+          throw readResult.error;
+        }
+        const bytes = readResult.bytes;
+
+        if (bytes.length < SEGMENT_HEADER_BYTES) {
+          if (isLast) {
+            await unlink(candidate.filePath);
+            this.#nextSegmentSeq = candidate.seq;
+            bytesLoaded += candidate.bytes;
+            reportOpenProgress(onProgress, {
+              phase: 'loading',
+              segmentsLoaded: idx + 1,
+              segmentsTotal,
+              bytesLoaded,
+              bytesTotal,
+            });
+            continue;
+          }
+          rejectStorage('invalid-store');
+        }
+
+        const baseOrder = this.#nextOrder;
+        const decoded = this.#decodeSegmentBuffer(bytes, candidate.seq, baseOrder, {
+          allowTailHeal: isLast,
+          collectTailBaselines: isLast,
+        });
+
+        // Verify cross-segment eventId and textSnapshot.snapshotId uniqueness without retaining an O(N) set post-open.
+        for (const entry of decoded.cached.entries) {
+          const rec = entry.record;
+          const prevMax = this.#lastSeq.get(rec.instanceId);
+          if (prevMax !== undefined && rec.seq <= prevMax) {
+            if ((await this.#findEntryByEventId(rec.eventId)) !== null) {
+              rejectStorage('invalid-store');
+            }
+          }
+          const textSnap = extractTextSnapshot(rec);
+          if (textSnap) {
+            if (seenTextSnapshotIds.has(textSnap.snapshotId)) {
+              rejectStorage('invalid-store');
+            }
+            if (
+              textSnapshotSetOverflowed &&
+              (await this.#findEntryByTextSnapshotId(textSnap.snapshotId)) !== null
+            ) {
+              rejectStorage('invalid-store');
+            }
+            if (!textSnapshotSetOverflowed) {
+              if (seenTextSnapshotIds.size < MAX_LOAD_TEXT_SNAPSHOT_IDS) {
+                seenTextSnapshotIds.add(textSnap.snapshotId);
+              } else {
+                textSnapshotSetOverflowed = true;
+              }
+            }
+          }
+        }
+
+        for (const [instanceId, maxSeq] of decoded.allFrameMaxSeq) {
+          this.#lastSeq.set(instanceId, Math.max(this.#lastSeq.get(instanceId) ?? -1, maxSeq));
+        }
+
+        let finalBytes = bytes.length;
+        if (decoded.truncatedAt !== undefined) {
+          await truncate(candidate.filePath, decoded.truncatedAt);
+          finalBytes = decoded.truncatedAt;
+          decoded.cached.diskBytes = finalBytes;
+        }
+
+        this.#nextOrder = baseOrder + decoded.frameCount;
+
+        const segInfo = createEmptySegmentInfo({
+          seq: candidate.seq,
+          filename: candidate.filename,
+          filePath: candidate.filePath,
+          createdAtMs: decoded.createdAtMs,
+          baseOrder,
+          bytes: finalBytes,
+          frameCount: decoded.frameCount,
+          handle: null,
+        });
+        for (const entry of decoded.cached.entries) {
+          addEntryToSegmentSummary(segInfo, entry);
+        }
+
+        this.#segments.push(segInfo);
+        this.#putCachedSegment(decoded.cached);
+
+        if (isLast && decoded.tailBaselines && finalBytes < this.#maxSegmentBytes) {
+          this.#activeSegmentBaselineSeq = candidate.seq;
+          this.#activeSegmentBaselines = decoded.tailBaselines;
+        }
+
+        bytesLoaded += candidate.bytes;
+        reportOpenProgress(onProgress, {
+          phase: 'loading',
+          segmentsLoaded: idx + 1,
+          segmentsTotal,
+          bytesLoaded,
+          bytesTotal,
+        });
+
+        if (!isLast && performance.now() - lastYieldMs >= OPEN_YIELD_INTERVAL_MS) {
+          await yieldToEventLoop();
+          lastYieldMs = performance.now();
+        }
+      }
+    } finally {
+      seenTextSnapshotIds.clear();
+      // Drain any prefetched read so no file descriptor outlives open() on error.
+      if (currentRead) {
+        await currentRead;
+      }
+    }
+
+    return { segmentsTotal, bytesTotal };
   }
 
   async #ensureActiveSegment(now: number): Promise<SegmentInfo> {

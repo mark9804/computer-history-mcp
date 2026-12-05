@@ -47,7 +47,12 @@ export {
   SEGMENT_MAX_BYTES,
   SegmentStore,
 } from './segment-store.ts';
-export type { SegmentAppendOptions, SegmentStoreOptions } from './segment-store.ts';
+export type {
+  SegmentAppendOptions,
+  SegmentOpenPhase,
+  SegmentOpenProgress,
+  SegmentStoreOptions,
+} from './segment-store.ts';
 export {
   applySingleSpanPatch,
   computeSingleSpanPatch,
