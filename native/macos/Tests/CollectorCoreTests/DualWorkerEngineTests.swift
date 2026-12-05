@@ -84,6 +84,7 @@ private final class DualWorkerHarness {
         inputText: Bool = true,
         inputActivity: Bool = false,
         selectionCapture: Bool = false,
+        menuActions: Bool = false,
         sampleIntervalMs: Int = 1_000,
         applicationScope: String? = nil,
         allowedApplicationIds: [String] = ["test.allowed", "test.second"],
@@ -104,7 +105,8 @@ private final class DualWorkerHarness {
             captureScope: scope,
             maxTreeNodes: 64,
             inputText: inputText,
-            selectionCapture: selectionCapture
+            selectionCapture: selectionCapture,
+            menuActions: menuActions
         )
         engine.receive(.object([
             "protocolVersion": j(1),
@@ -1316,5 +1318,504 @@ final class DualWorkerEngineTests: XCTestCase {
         XCTAssertEqual(h.env.retireCalls, inputRetiresBefore)
         XCTAssertEqual(h.gapFrames.last?["payload"]?["diagnostic"]?["code"], .string("surface-time-budget"))
         XCTAssertEqual(h.gapFrames.last?["payload"]?["providerApplicationId"], .string("test.allowed"))
+    }
+
+    func testMotionDebounceDiscreteReleaseSettleUnfocusedScrollAndUnattendedDualWorkerBackoff() throws {
+        // Subcase 1: Continuous scrollSample defers Pipe B by 280ms trailing quiet window,
+        // capped at 1_000ms for continuous gestures; works for already-promoted unfocused windows too,
+        // while brand-new focus/window capture never defers.
+        do {
+            let h = DualWorkerHarness()
+            h.start(scope: "window", inputText: true, inputActivity: true, sampleIntervalMs: 1_000)
+            let app = h.app()
+            let id1 = h.identity(1)
+
+            // First focus captures immediately (never deferred even if scroll arrived before first read).
+            h.engine.inputActivity(InputActivitySample(application: app, category: .scrollSample, callbackTimeMs: h.clock.unixMs))
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "doc"))
+            XCTAssertEqual(h.env.launchedSurfaces.count, 1, "Initial focus surface must never be deferred by prior scroll")
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "doc-v1"))
+
+            // Next reconciliation during active scroll defers Pipe B by 280ms.
+            h.clock.advance(1_000)
+            h.engine.tick()
+            let tScrollStart = h.clock.monotonicMs
+            h.engine.inputActivity(InputActivitySample(application: app, category: .scrollSample, callbackTimeMs: h.clock.unixMs))
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "doc"))
+            XCTAssertEqual(h.env.launchedSurfaces.count, 1, "Active scroll must defer same-focus Pipe B launch")
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, tScrollStart + 280)
+
+            // Continuous scrolling extends quiet window up to bounded 1_000ms cap.
+            for _ in 1...5 {
+                h.clock.advance(180)
+                h.engine.inputActivity(InputActivitySample(application: app, category: .scrollSample, callbackTimeMs: h.clock.unixMs))
+                h.engine.tick()
+                XCTAssertEqual(h.env.launchedSurfaces.count, 1)
+            }
+            let remainingToCap = (tScrollStart + 1_000) - h.clock.monotonicMs
+            XCTAssertGreaterThan(remainingToCap, 0)
+            h.clock.advance(remainingToCap)
+            h.engine.tick()
+            XCTAssertEqual(h.env.launchedSurfaces.count, 2, "Continuous scroll must checkpoint at 1_000ms cap")
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "doc-v2"))
+            // Drain the Pipe A reconciliation read launched at tScrollStart + 1_000ms.
+            if let pendingFast = h.engine.outstanding {
+                h.engine.complete(h.focusedFastResult(ticket: pendingFast, identity: id1, text: "doc"))
+                if let trailingSurf = h.engine.outstandingSurfaceTicket {
+                    h.engine.completeSurface(h.surfaceResponse(ticket: trailingSurf, text: "doc-v2"))
+                }
+            }
+
+            // Already-promoted unfocused window (e.g. CAD canvas / chat list without text focus) also defers on scroll,
+            // while its initial unpromoted capture launches immediately.
+            h.clock.advance(1_000); h.engine.tick()
+            let idUnfocused = h.identity(10)
+            h.engine.inputActivity(InputActivitySample(application: app, category: .scrollSample, callbackTimeMs: h.clock.unixMs))
+            h.engine.complete(h.unfocusedFastResult(ticket: h.env.launched.last!, identity: idUnfocused))
+            let surfCountAfterNewUnfocused = h.env.launchedSurfaces.count
+            XCTAssertNotNil(h.engine.outstandingSurfaceTicket, "Brand-new unfocused window must launch immediately")
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "canvas-v1", focused: nil))
+
+            h.clock.advance(1_000); h.engine.tick()
+            let tUnfocusedScroll = h.clock.monotonicMs
+            h.engine.inputActivity(InputActivitySample(application: app, category: .scrollSample, callbackTimeMs: h.clock.unixMs))
+            h.engine.complete(h.unfocusedFastResult(ticket: h.env.launched.last!, identity: idUnfocused))
+            XCTAssertEqual(h.env.launchedSurfaces.count, surfCountAfterNewUnfocused, "Already-promoted unfocused window must defer during scroll")
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, tUnfocusedScroll + 280)
+            h.clock.advance(280); h.engine.tick()
+            XCTAssertEqual(h.env.launchedSurfaces.count, surfCountAfterNewUnfocused + 1, "Unfocused scroll launches cleanly once 280ms quiet window elapses")
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "canvas-v2", focused: nil))
+        }
+
+        // Subcase 2: Slider drag (dragSample) -> mouse-up (pointerRelease) / shortcutPress / menuAction
+        // tighten motion deferral to 100ms settle without rewinding active typing deferral or .deferredReaping +25ms cushion,
+        // and focus switch clears stale typingQuietUntilMs.
+        do {
+            let h = DualWorkerHarness()
+            h.start(scope: "window", inputText: true, inputActivity: true, menuActions: true, sampleIntervalMs: 1_000)
+            let app = h.app()
+            let id1 = h.identity(1)
+
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "slider"))
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "Gain: 50.0 | Pressure: 68.0"))
+
+            // Start dragging slider across reconciliation poll -> deferred by 280ms.
+            h.clock.advance(1_000); h.engine.tick()
+            h.engine.inputActivity(InputActivitySample(application: app, category: .dragSample, callbackTimeMs: h.clock.unixMs))
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "slider"))
+            XCTAssertEqual(h.env.launchedSurfaces.count, 1)
+
+            // 20ms later, user releases mouse on slider -> tightens surface due from +260ms to +100ms!
+            h.clock.advance(20)
+            let tRelease = h.clock.monotonicMs
+            h.engine.inputActivity(InputActivitySample(application: app, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, tRelease + 100, "Mouse-up after drag must tighten deferral to 100ms settle")
+            h.clock.advance(99); h.engine.tick()
+            XCTAssertEqual(h.env.launchedSurfaces.count, 1)
+            h.clock.advance(1); h.engine.tick()
+            XCTAssertEqual(h.env.launchedSurfaces.count, 2)
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "Gain: 72.5 | Pressure: 70.0"))
+            XCTAssertEqual(h.surfaceFrames.count, 2)
+
+            // Active typing deferral (300ms) must NOT be rewound to 100ms by pointerRelease!
+            h.clock.advance(1_000); h.engine.tick()
+            let tTypingAndDrag = h.clock.monotonicMs
+            h.engine.inputActivity(InputActivitySample(application: app, category: .dragSample, callbackTimeMs: h.clock.unixMs))
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "slider-typed"))
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, tTypingAndDrag + 300)
+            h.clock.advance(20)
+            h.engine.inputActivity(InputActivitySample(application: app, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, tTypingAndDrag + 300,
+                           "pointerRelease must not rewind active typing deferral (300ms > 120ms)")
+            h.clock.advance(280); h.engine.tick()
+            XCTAssertEqual(h.env.launchedSurfaces.count, 3)
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "Gain: 72.5 | Pressure: 70.0"))
+
+            // Focus switch clears stale typingQuietUntilMs so drag + shortcutPress on new focus tightens to 100ms
+            // well BEFORE the old focus's 300ms typing quiet window would expire (non-tautological).
+            do {
+                let hf = DualWorkerHarness()
+                hf.start(scope: "window", inputText: true, inputActivity: true, sampleIntervalMs: 1_000)
+                let fApp = hf.app()
+                let f1 = hf.identity(1)
+                hf.engine.complete(hf.focusedFastResult(ticket: hf.env.launched.last!, identity: f1, text: "a"))
+                hf.engine.completeSurface(hf.surfaceResponse(ticket: hf.env.launchedSurfaces.last!, text: "a"))
+
+                // Active typing on f1 sets typingQuietUntilMs = tTyping + 310 (via text mutation + workerDirty).
+                hf.clock.advance(1_000); hf.engine.tick()
+                let tTyping = hf.clock.monotonicMs
+                hf.engine.complete(hf.focusedFastResult(ticket: hf.env.launched.last!, identity: f1, text: "ab"))
+                hf.clock.advance(10)
+                hf.engine.workerDirty() // typingQuietUntilMs = tTyping + 310
+                hf.clock.advance(10); hf.engine.tick()
+
+                // Focus switches to f2 at tTyping + 20 (clears typingQuietUntilMs = 0), then 1-shot anchorDrift
+                // re-aligns Pipe A on f2 at tTyping + 30 WITHOUT touching typingQuietUntilMs.
+                let f2 = hf.identity(2)
+                hf.engine.complete(hf.focusedFastResult(ticket: hf.env.launched.last!, identity: f2, text: "panel-2"))
+                let surfF2 = try XCTUnwrap(hf.engine.outstandingSurfaceTicket)
+                hf.clock.advance(10)
+                hf.engine.completeSurface(SurfaceReadResponse(
+                    token: surfF2.token,
+                    application: surfF2.anchor.application,
+                    sessionIdentity: f2,
+                    anchorDrifted: true,
+                    reason: "stale",
+                    diagnostic: ReadDiagnostic(code: .focusChanged),
+                    captureStartMs: hf.clock.unixMs,
+                    captureEndMs: hf.clock.unixMs
+                ))
+                hf.engine.tick() // Immediate 1-shot re-align on f2 at tTyping + 30
+                hf.engine.inputActivity(InputActivitySample(application: fApp, category: .dragSample, callbackTimeMs: hf.clock.unixMs))
+                hf.engine.complete(hf.focusedFastResult(ticket: hf.env.launched.last!, identity: f2, text: "panel-2"))
+                hf.clock.advance(10)
+                let tShortcut = hf.clock.monotonicMs
+                XCTAssertLessThan(tShortcut + 100, tTyping + 310, "Precondition: shortcut settle must precede old typingQuietUntilMs")
+                hf.engine.inputActivity(InputActivitySample(application: fApp, category: .shortcutPress, callbackTimeMs: hf.clock.unixMs))
+                XCTAssertEqual(hf.engine.nextWakeDeadlineMs, tShortcut + 100,
+                               "shortcutPress on new focus must tighten motion deferral to 100ms without stale typingQuietUntilMs leak")
+                hf.clock.advance(100); hf.engine.tick()
+                hf.engine.completeSurface(hf.surfaceResponse(ticket: hf.env.launchedSurfaces.last!, text: "panel-2-after-shortcut"))
+
+                // New unfocused window switch also clears stale typingQuietUntilMs (non-tautological).
+                hf.clock.advance(1_000); hf.engine.tick()
+                let tTyping2 = hf.clock.monotonicMs
+                hf.engine.complete(hf.focusedFastResult(ticket: hf.env.launched.last!, identity: f2, text: "panel-2-edit"))
+                hf.clock.advance(10)
+                hf.engine.workerDirty() // typingQuietUntilMs = tTyping2 + 310
+                hf.clock.advance(10); hf.engine.tick()
+
+                let fUnfocused = hf.identity(30)
+                hf.engine.complete(hf.unfocusedFastResult(ticket: hf.env.launched.last!, identity: fUnfocused))
+                hf.engine.completeSurface(hf.surfaceResponse(ticket: hf.env.launchedSurfaces.last!, text: "canvas-30", focused: nil))
+                // On promoted unfocused window (`currentFocusAbsent == true`), workerDirty triggers Pipe A in 10ms without setting typingQuietUntilMs.
+                hf.clock.advance(10)
+                hf.engine.workerDirty()
+                hf.clock.advance(10); hf.engine.tick()
+                hf.engine.inputActivity(InputActivitySample(application: fApp, category: .dragSample, callbackTimeMs: hf.clock.unixMs))
+                hf.engine.complete(hf.unfocusedFastResult(ticket: hf.env.launched.last!, identity: fUnfocused))
+                hf.clock.advance(10)
+                let tUnfocusedRelease = hf.clock.monotonicMs
+                XCTAssertLessThan(tUnfocusedRelease + 100, tTyping2 + 310,
+                                  "Precondition: unfocused release settle must precede old typingQuietUntilMs")
+                hf.engine.inputActivity(InputActivitySample(application: fApp, category: .pointerRelease, callbackTimeMs: hf.clock.unixMs))
+                XCTAssertEqual(hf.engine.nextWakeDeadlineMs, tUnfocusedRelease + 100,
+                               "New unfocused window switch must clear stale typingQuietUntilMs")
+            }
+
+            // menuAction during drag also tightens motion deferral to 100ms settle.
+            let id2 = h.identity(2)
+            h.clock.advance(1_000); h.engine.tick()
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id2, text: "panel-2"))
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "panel-2"))
+            h.clock.advance(1_000); h.engine.tick()
+            h.engine.inputActivity(InputActivitySample(application: app, category: .dragSample, callbackTimeMs: h.clock.unixMs))
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id2, text: "panel-2"))
+            h.clock.advance(10)
+            let tMenu = h.clock.monotonicMs
+            let stampNow = h.engine.stamp
+            h.engine.menuAction(MenuActionRecord(
+                application: app,
+                path: ["Edit", "Apply"],
+                truncated: false,
+                observedAtMs: h.clock.unixMs,
+                privateState: "normal",
+                captureEpoch: Int64(stampNow["captureEpoch"]?.numberValue ?? 1),
+                foregroundGeneration: Int64(stampNow["foregroundGeneration"]?.numberValue ?? 1),
+                focusGeneration: Int64(stampNow["focusGeneration"]?.numberValue ?? 1),
+                policyRevision: Int64(stampNow["policyRevision"]?.numberValue ?? 1),
+                fieldSecurity: "strict"
+            ))
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, tMenu + 100,
+                           "menuAction interrupting drag must tighten motion deferral to 100ms settle")
+            h.clock.advance(100); h.engine.tick()
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "panel-2-after-menu"))
+
+            // pointerRelease at the 1_000ms deferral cap must NEVER rewind a .deferredReaping +25ms cushion!
+            h.clock.advance(1_000); h.engine.tick()
+            let tCapDragStart = h.clock.monotonicMs
+            h.engine.inputActivity(InputActivitySample(application: app, category: .dragSample, callbackTimeMs: h.clock.unixMs))
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id2, text: "panel-2"))
+            for _ in 1...5 {
+                h.clock.advance(180)
+                h.engine.inputActivity(InputActivitySample(application: app, category: .dragSample, callbackTimeMs: h.clock.unixMs))
+                h.engine.tick()
+            }
+            h.clock.advance((tCapDragStart + 1_000) - h.clock.monotonicMs)
+            h.env.surfaceLaunchOutcome = .deferredReaping
+            let tReap = h.clock.monotonicMs
+            h.engine.tick()
+            if let fastAtCap = h.engine.outstanding {
+                h.engine.complete(h.focusedFastResult(ticket: fastAtCap, identity: id2, text: "panel-2"))
+            }
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, tReap + 25)
+            h.clock.advance(5)
+            h.engine.inputActivity(InputActivitySample(application: app, category: .dragSample, callbackTimeMs: h.clock.unixMs))
+            h.engine.inputActivity(InputActivitySample(application: app, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, tReap + 25,
+                           "pointerRelease at deferral cap must never rewind .deferredReaping +25ms cushion")
+            h.env.surfaceLaunchOutcome = .launched
+            h.clock.advance(20); h.engine.tick()
+            XCTAssertNotNil(h.engine.outstandingSurfaceTicket)
+            if let launchedSurf = h.engine.outstandingSurfaceTicket {
+                h.engine.completeSurface(h.surfaceResponse(ticket: launchedSurf, text: "panel-2-after-reap"))
+            }
+        }
+
+        // Subcase 3: In-flight SurfaceReadWorker landing mid-scroll drops pure geometry shift
+        // while admitting a semantic text change immediately.
+        do {
+            let h = DualWorkerHarness()
+            h.start(scope: "window", inputText: true, inputActivity: true, sampleIntervalMs: 1_000)
+            let app = h.app()
+            let id1 = h.identity(1)
+
+            func surfaceWithBounds(ticket: SurfaceReadTicket, y: Double, text: String) -> SurfaceReadResponse {
+                let now = h.clock.unixMs
+                let node = SurfaceNodeRead(
+                    id: ticket.anchor.sessionIdentity.nodeId,
+                    role: "text",
+                    text: text,
+                    observedAtMs: now,
+                    bounds: SurfaceBounds(x: 10, y: y, width: 300, height: 24),
+                    boundsObservedAtMs: now,
+                    axRole: "AXStaticText",
+                    focused: true
+                )
+                let snap = SurfaceBaseline().snapshot(
+                    surfaceId: ticket.anchor.sessionIdentity.surfaceId,
+                    scope: "window",
+                    nodes: [node],
+                    complete: false,
+                    matchingKnown: true,
+                    truncated: true,
+                    missingReasons: ["tree-output-budget"],
+                    geometry: SurfaceGeometry(windowSize: .init(width: 800, height: 600), observedAtMs: now)
+                )
+                return SurfaceReadResponse(
+                    token: ticket.token,
+                    application: ticket.anchor.application,
+                    sessionIdentity: ticket.anchor.sessionIdentity,
+                    surface: snap,
+                    captureStartMs: now,
+                    captureEndMs: now
+                )
+            }
+
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "chat"))
+            h.engine.completeSurface(surfaceWithBounds(ticket: h.env.launchedSurfaces.last!, y: 583, text: "msg-1"))
+            XCTAssertEqual(h.surfaceFrames.count, 1)
+
+            // Launch next Pipe B, then start scrolling while Pipe B is in flight -> pure bounds shift is skipped!
+            h.clock.advance(1_000); h.engine.tick()
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "chat"))
+            let inflight = try XCTUnwrap(h.engine.outstandingSurfaceTicket)
+            h.clock.advance(20)
+            h.engine.inputActivity(InputActivitySample(application: app, category: .scrollSample, callbackTimeMs: h.clock.unixMs))
+            h.engine.completeSurface(surfaceWithBounds(ticket: inflight, y: 297, text: "msg-1"))
+            XCTAssertEqual(h.surfaceFrames.count, 1, "Mid-scroll pure geometry shift must be suppressed")
+
+            // After scroll stops and Pipe B runs again, a settled pure-geometry shift emits once.
+            h.clock.advance(1_000); h.engine.tick()
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "chat"))
+            let settled = try XCTUnwrap(h.engine.outstandingSurfaceTicket)
+            h.engine.completeSurface(surfaceWithBounds(ticket: settled, y: 297, text: "msg-1"))
+            XCTAssertEqual(h.surfaceFrames.count, 2, "Post-scroll settled geometry shift must emit once")
+        }
+
+        // Subcase 4: Dual-worker unattended backoff (Termius overnight pattern):
+        // - continuous Pipe B surface.snapshot emissions preserve 8s backoff;
+        // - in-flight background workerDirty() with inputText=true does not poison backoff;
+        // - idle background workerDirty() probes once, sees empty inputRecords, then ignores floods;
+        // - quiet unattended editor 1-shot workerDirty() with real inputRecords wakes & exits unattended mode;
+        // - Pipe B privateWindowBlocked during 8s backoff clamps nextRead to 1s (reconciliationSpacing);
+        // - reportBackpressure(), menuAction, and pointerRelease wake immediately out of 8s backoff.
+        do {
+            let h = DualWorkerHarness()
+            h.start(scope: "window", inputText: true, inputActivity: true, menuActions: true, sampleIntervalMs: 1_000)
+            let app = h.app()
+            let id1 = h.identity(1)
+
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "term"))
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "out-0"))
+
+            // Advance past 60s unattended while renewing lease via heartbeat.
+            for _ in 0..<3 {
+                h.clock.advance(21_000)
+                h.control("heartbeat", lease: 30_000)
+            }
+            h.engine.tick()
+            // Background workerDirty() arriving while Pipe A is IN FLIGHT must NOT poison 8s backoff.
+            h.engine.workerDirty()
+            let t63 = h.clock.monotonicMs
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "term"))
+            let surf63 = try XCTUnwrap(h.engine.outstandingSurfaceTicket)
+            // Background surface emits new terminal line while unattended -> must NOT pull 8s nextRead back to 1s!
+            h.clock.advance(20)
+            h.engine.completeSurface(h.surfaceResponse(ticket: surf63, text: "out-63s"))
+            XCTAssertEqual(h.surfaceFrames.count, 2)
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, t63 + 8_000,
+                           "Background surface emission + in-flight workerDirty while unattended must preserve 8s backoff")
+
+            // 1st idle workerDirty() runs one probe read (10ms); empty inputRecords returns to 8s backoff,
+            // and subsequent background workerDirty() floods are ignored!
+            h.clock.advance(100)
+            let tProbeTrigger = h.clock.monotonicMs
+            h.engine.workerDirty()
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, tProbeTrigger + 10, "First unattended workerDirty runs 1-shot probe")
+            h.clock.advance(10); h.engine.tick()
+            let tProbeComplete = h.clock.monotonicMs
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "term"))
+            let probeSurf = try XCTUnwrap(h.engine.outstandingSurfaceTicket)
+            h.engine.completeSurface(h.surfaceResponse(ticket: probeSurf, text: "out-probe"))
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, tProbeComplete + 8_000)
+
+            // Repeated background workerDirty() floods after 1-shot probe must NOT defeat 8s backoff!
+            for _ in 0..<5 {
+                h.clock.advance(50)
+                h.engine.workerDirty()
+                h.engine.tick()
+                XCTAssertNil(h.engine.outstanding, "Repeated background workerDirty floods must not break 8s unattended backoff")
+                XCTAssertEqual(h.engine.nextWakeDeadlineMs, tProbeComplete + 8_000)
+            }
+
+            // User clicks during 8s wait -> wakes immediately!
+            let launchesBeforeClick = h.env.launched.count
+            h.clock.advance(1_000)
+            h.engine.inputActivity(InputActivitySample(application: app, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+            h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, launchesBeforeClick + 1, "User click during dual-worker 8s backoff must wake immediately")
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "term"))
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "out-after-click"))
+
+            // Quiet unattended editor: 1-shot workerDirty() returning real inputRecords immediately exits unattended mode!
+            for _ in 0..<3 {
+                h.clock.advance(21_000)
+                h.control("heartbeat", lease: 30_000)
+            }
+            h.engine.tick()
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "term"))
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "out-quiet"))
+            h.clock.advance(100)
+            h.engine.workerDirty()
+            h.clock.advance(10); h.engine.tick()
+            let keystroke = h.inputRecord(identity: id1, text: "hi", timeMs: h.clock.unixMs)
+            let tTyped = h.clock.monotonicMs
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "term hi", inputRecords: [keystroke]))
+            // Real input.text exited unattended mode -> nextRead is 1s, NOT 8s (and surface deferred 300ms for typing).
+            h.clock.advance(300); h.engine.tick()
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "term hi"))
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, tTyped + 1_000,
+                           "Real inputRecords on unattended 1-shot probe must restore 1s cadence")
+
+            // Pipe B privateWindowBlocked during 8s unattended backoff clamps nextRead to 1s (reconciliationSpacing).
+            for _ in 0..<3 {
+                h.clock.advance(21_000)
+                h.control("heartbeat", lease: 30_000)
+            }
+            h.engine.tick()
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "term hi"))
+            let surfPrivate = try XCTUnwrap(h.engine.outstandingSurfaceTicket)
+            h.clock.advance(20)
+            let tPrivate = h.clock.monotonicMs
+            h.engine.completeSurface(SurfaceReadResponse(
+                token: surfPrivate.token,
+                application: surfPrivate.anchor.application,
+                sessionIdentity: id1,
+                privateWindowBlocked: true,
+                reason: "policy-boundary",
+                diagnostic: ReadDiagnostic(code: .browserExcluded),
+                captureStartMs: h.clock.unixMs,
+                captureEndMs: h.clock.unixMs
+            ))
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, tPrivate + 1_000,
+                           "Pipe B privateWindowBlocked during 8s unattended backoff must clamp nextRead to 1s")
+        }
+
+        // Subcase 5: menuAction during 8s unattended backoff wakes even when emit() triggers reportBackpressure(),
+        // and menuAction with synchronous stop() inside emit() cleanly leaves engine stopped.
+        do {
+            let h = DualWorkerHarness()
+            h.start(scope: "window", inputText: true, inputActivity: true, menuActions: true, sampleIntervalMs: 1_000)
+            let app = h.app()
+            let id1 = h.identity(1)
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "m"))
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "m"))
+            for _ in 0..<3 {
+                h.clock.advance(21_000)
+                h.control("heartbeat", lease: 30_000)
+            }
+            h.engine.tick()
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "m"))
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "m2"))
+            let launchesBeforeMenu = h.env.launched.count
+            h.clock.advance(1_500)
+            let origEmit = h.engine.emit
+            var firedBP = false
+            h.engine.emit = { frame in
+                origEmit(frame)
+                if !firedBP, frame["payload"]?["kind"] == .string("menu.action") {
+                    firedBP = true
+                    h.engine.reportBackpressure()
+                }
+            }
+            let st = h.engine.stamp
+            h.engine.menuAction(MenuActionRecord(
+                application: app,
+                path: ["File", "Save"],
+                truncated: false,
+                observedAtMs: h.clock.unixMs,
+                privateState: "normal",
+                captureEpoch: Int64(st["captureEpoch"]?.numberValue ?? 1),
+                foregroundGeneration: Int64(st["foregroundGeneration"]?.numberValue ?? 1),
+                focusGeneration: Int64(st["focusGeneration"]?.numberValue ?? 1),
+                policyRevision: Int64(st["policyRevision"]?.numberValue ?? 1),
+                fieldSecurity: "strict"
+            ))
+            h.engine.emit = origEmit
+            XCTAssertTrue(firedBP)
+            h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, launchesBeforeMenu + 1,
+                           "menuAction with synchronous reportBackpressure() inside emit() must still wake 8s backoff immediately")
+        }
+
+        do {
+            let h = DualWorkerHarness()
+            h.start(scope: "window", inputText: true, inputActivity: true, menuActions: true, sampleIntervalMs: 1_000)
+            let app = h.app()
+            let id1 = h.identity(1)
+            h.engine.complete(h.focusedFastResult(ticket: h.env.launched.last!, identity: id1, text: "m"))
+            h.engine.completeSurface(h.surfaceResponse(ticket: h.env.launchedSurfaces.last!, text: "m"))
+            let origEmit = h.engine.emit
+            var stoppedInEmit = false
+            h.engine.emit = { frame in
+                origEmit(frame)
+                if !stoppedInEmit, frame["payload"]?["kind"] == .string("menu.action") {
+                    stoppedInEmit = true
+                    h.engine.stop("stdout-backpressure")
+                }
+            }
+            let st = h.engine.stamp
+            h.engine.menuAction(MenuActionRecord(
+                application: app,
+                path: ["File", "Quit"],
+                truncated: false,
+                observedAtMs: h.clock.unixMs,
+                privateState: "normal",
+                captureEpoch: Int64(st["captureEpoch"]?.numberValue ?? 1),
+                foregroundGeneration: Int64(st["foregroundGeneration"]?.numberValue ?? 1),
+                focusGeneration: Int64(st["focusGeneration"]?.numberValue ?? 1),
+                policyRevision: Int64(st["policyRevision"]?.numberValue ?? 1),
+                fieldSecurity: "strict"
+            ))
+            h.engine.emit = origEmit
+            XCTAssertTrue(stoppedInEmit)
+            XCTAssertEqual(h.engine.lifecycle, .stopped)
+            XCTAssertTrue(h.engine.shouldExit)
+            XCTAssertNil(h.engine.nextWakeDeadlineMs)
+            let framesAfterStop = h.frames.count
+            h.engine.tick()
+            XCTAssertEqual(h.frames.count, framesAfterStop, "Stopped engine after sync stop() inside menuAction emit() must remain inert")
+        }
     }
 }

@@ -8,6 +8,8 @@ import HistoryContract
 /// transport validator.
 struct SnapshotDeduplicator {
     private static let maxSafeInt: Int64 = 9_007_199_254_740_991
+    static let geometryJitterTolerancePt: Double = 4.0
+    static let geometryOnlyCooldownMs: Int64 = 2_000
 
     private struct TextFingerprint: Equatable {
         let target: WireTarget
@@ -27,32 +29,37 @@ struct SnapshotDeduplicator {
         let gate: ContentGate
     }
 
-    private struct SurfaceNodeFingerprint: Equatable {
+    private struct SurfaceNodeSemanticFingerprint: Equatable {
         let id: ExactUTF16String
         let parentId: ExactUTF16String?
         let role: ExactUTF16String
         let text: ExactUTF16String?
-        let bounds: SurfaceBounds?
+        let hasBounds: Bool
         let hasBoundsObservedAtMs: Bool
         let axRole: ExactUTF16String?
         let focused: Bool?
     }
 
-    private struct SurfaceFingerprint: Equatable {
+    private struct SurfaceSemanticFingerprint: Equatable {
         let target: WireTarget
         let stamp: CaptureStamp
         let focusAbsent: Bool
         let surfaceId: ExactUTF16String
         let source: ExactUTF16String
         let scope: ExactUTF16String
-        let nodes: [SurfaceNodeFingerprint]
+        let nodes: [SurfaceNodeSemanticFingerprint]
         let hasGeometry: Bool
-        let windowSize: SurfaceWindowSize?
         let coordinateSpace: ExactUTF16String?
         let complete: Bool
         let truncated: Bool
         let missingReasons: [ExactUTF16String]
         let gate: ContentGate
+    }
+
+    private struct SurfaceFingerprint: Equatable {
+        let semantic: SurfaceSemanticFingerprint
+        let windowSize: SurfaceWindowSize?
+        let nodeBounds: [SurfaceBounds?]
     }
 
     private struct SelectionFingerprint: Equatable {
@@ -92,6 +99,7 @@ struct SnapshotDeduplicator {
     private var textHadNonblank = false
     private var selectionHadNonblank = false
     private var lastSurfaceRevision: Int64?
+    private var lastGeometryOnlyEmitMs: Int64?
     private var lastUnavailable: UnavailableFingerprint?
 
     mutating func clearSnapshots() {
@@ -99,6 +107,7 @@ struct SnapshotDeduplicator {
         lastSurface = nil
         lastSelection = nil
         lastSurfaceRevision = nil
+        lastGeometryOnlyEmitMs = nil
         textHadNonblank = false
         selectionHadNonblank = false
     }
@@ -116,7 +125,12 @@ struct SnapshotDeduplicator {
         let had = lastSurface != nil
         lastSurface = nil
         lastSurfaceRevision = nil
+        lastGeometryOnlyEmitMs = nil
         return had
+    }
+
+    mutating func resetGeometryCooldown() {
+        lastGeometryOnlyEmitMs = nil
     }
 
     @discardableResult
@@ -294,6 +308,7 @@ struct SnapshotDeduplicator {
         captureEndMs: Int64,
         monotonicMs: Int64,
         gate: ContentGate,
+        motionActive: Bool = false,
         buildExactMessage: (() -> JSONValue)? = nil
     ) -> SurfaceDecision {
         let source = fixture ? "fixture" : "ax.tree"
@@ -312,45 +327,104 @@ struct SnapshotDeduplicator {
             buildExactMessage: buildExactMessage
         ) {
             current = SurfaceFingerprint(
-                target: target,
-                stamp: stamp,
-                focusAbsent: focusAbsent,
-                surfaceId: ExactUTF16String(surface.surfaceId),
-                source: ExactUTF16String(source),
-                scope: ExactUTF16String(surface.scope),
-                nodes: surface.nodes.map { node in
-                    SurfaceNodeFingerprint(
-                        id: ExactUTF16String(node.id),
-                        parentId: node.parentId.map(ExactUTF16String.init),
-                        role: ExactUTF16String(node.role),
-                        text: node.text.map(ExactUTF16String.init),
-                        bounds: node.bounds,
-                        hasBoundsObservedAtMs: node.boundsObservedAtMs != nil,
-                        axRole: node.axRole.map(ExactUTF16String.init),
-                        focused: node.focused
-                    )
-                },
-                hasGeometry: surface.geometry != nil,
+                semantic: SurfaceSemanticFingerprint(
+                    target: target,
+                    stamp: stamp,
+                    focusAbsent: focusAbsent,
+                    surfaceId: ExactUTF16String(surface.surfaceId),
+                    source: ExactUTF16String(source),
+                    scope: ExactUTF16String(surface.scope),
+                    nodes: surface.nodes.map { node in
+                        SurfaceNodeSemanticFingerprint(
+                            id: ExactUTF16String(node.id),
+                            parentId: node.parentId.map(ExactUTF16String.init),
+                            role: ExactUTF16String(node.role),
+                            text: node.text.map(ExactUTF16String.init),
+                            hasBounds: node.bounds != nil,
+                            hasBoundsObservedAtMs: node.boundsObservedAtMs != nil,
+                            axRole: node.axRole.map(ExactUTF16String.init),
+                            focused: node.focused
+                        )
+                    },
+                    hasGeometry: surface.geometry != nil,
+                    coordinateSpace: surface.geometry.map { ExactUTF16String($0.coordinateSpace) },
+                    complete: surface.complete,
+                    truncated: surface.truncated,
+                    missingReasons: surface.missingReasons.map(ExactUTF16String.init),
+                    gate: gate
+                ),
                 windowSize: surface.geometry?.windowSize,
-                coordinateSpace: surface.geometry.map { ExactUTF16String($0.coordinateSpace) },
-                complete: surface.complete,
-                truncated: surface.truncated,
-                missingReasons: surface.missingReasons.map(ExactUTF16String.init),
-                gate: gate
+                nodeBounds: surface.nodes.map(\.bounds)
             )
         } else {
             current = nil
         }
 
-        if let current, current == lastSurface {
-            return .skip
+        if let current, let last = lastSurface {
+            if current == last {
+                return .skip
+            }
+            if !fixture, current.semantic == last.semantic {
+                // Pure geometry-only shift (same nodes, roles, focus, and text):
+                // suppress mid-motion frames, micro-jitter (<= 4pt without advancing
+                // baseline to prevent silent drift), and rapid repeated layout updates.
+                if motionActive {
+                    return .skip
+                }
+                let delta = Self.maxGeometryDelta(from: last, to: current)
+                if delta <= Self.geometryJitterTolerancePt {
+                    return .skip
+                }
+                if let lastGeoMs = lastGeometryOnlyEmitMs,
+                   monotonicMs >= lastGeoMs,
+                   monotonicMs - lastGeoMs < Self.geometryOnlyCooldownMs {
+                    return .skip
+                }
+                let rebase = surface.mode == "diff" && surface.baseRevision != lastSurfaceRevision
+                lastSurface = current
+                lastSurfaceRevision = surface.revision
+                lastGeometryOnlyEmitMs = monotonicMs
+                return .emit(rebaseDiffToFull: rebase)
+            }
         }
         // Only a valid diff may become full; never repair malformed evidence.
         // Skipped worker revisions were never emitted.
         let rebase = current != nil && surface.mode == "diff" && surface.baseRevision != lastSurfaceRevision
         lastSurface = current
         lastSurfaceRevision = current == nil ? nil : surface.revision
+        lastGeometryOnlyEmitMs = nil
         return .emit(rebaseDiffToFull: rebase)
+    }
+
+    private static func maxGeometryDelta(from prior: SurfaceFingerprint, to current: SurfaceFingerprint) -> Double {
+        var maxDelta: Double = 0
+        func absorb(_ a: Double, _ b: Double) -> Bool {
+            let diff = abs(a - b)
+            guard diff.isFinite else { return false }
+            if diff > maxDelta { maxDelta = diff }
+            return true
+        }
+        if let pSize = prior.windowSize, let cSize = current.windowSize {
+            guard absorb(pSize.width, cSize.width), absorb(pSize.height, cSize.height) else {
+                return .infinity
+            }
+        } else if prior.windowSize != current.windowSize {
+            return .infinity
+        }
+        guard prior.nodeBounds.count == current.nodeBounds.count else { return .infinity }
+        for (pBounds, cBounds) in zip(prior.nodeBounds, current.nodeBounds) {
+            switch (pBounds, cBounds) {
+            case (nil, nil):
+                continue
+            case let (p?, c?):
+                guard absorb(p.x, c.x), absorb(p.y, c.y), absorb(p.width, c.width), absorb(p.height, c.height) else {
+                    return .infinity
+                }
+            default:
+                return .infinity
+            }
+        }
+        return maxDelta
     }
 
     // MARK: - Repeated Unavailable State

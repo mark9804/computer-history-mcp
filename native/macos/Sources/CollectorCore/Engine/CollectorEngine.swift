@@ -59,14 +59,28 @@ public final class CollectorEngine {
     }
 
     private static let typingSurfaceDeferralMs: Int64 = 300
+    private static let motionSurfaceDeferralMs: Int64 = 280
+    private static let discreteInteractionSettleMs: Int64 = 100
+    private static let unattendedThresholdMs: Int64 = 20_000
+    private static let unattendedStep2Ms: Int64 = 40_000
+    private static let unattendedStep3Ms: Int64 = 60_000
+    private static let maxUnattendedReconcileSpacingMs: Int64 = 8_000
 
     private var unchangedReconcileStreak = 0
+    private var reconcileBackedOff = false
+    private var lastUserInteractionMs: Int64?
+    private var unattendedDirtyProbeUsed = false
+    private var backpressureDuringComplete = false
     private var inputActivitySinceReadLaunch = false
     private var outstandingSurface: PendingSurfaceRead?
     private var pendingSurfaceAnchor: SurfaceReadAnchor?
+    private var pendingSurfaceAllowDeferral = false
     private var surfaceLaunchDueMs: Int64?
     private var surfaceDeferredSinceMs: Int64?
+    private var surfaceReapBackoffUntilMs: Int64 = 0
     private var typingQuietUntilMs: Int64 = 0
+    private var motionQuietUntilMs: Int64 = 0
+    private var discreteSettleUntilMs: Int64 = 0
     private var pendingUnfocusedAnchor: SurfaceReadAnchor?
     private var inputContentVersion: UInt64 = 0
     private var lastEmittedEvidenceEndMs: Int64 = 0
@@ -219,6 +233,8 @@ public final class CollectorEngine {
             guard parsed.hasValidTextSettings else { failure("invalid-message", requestId: request); return }
             cancelReadRecovery("policy")
             boundary("policy-boundary")
+            lastUserInteractionMs = nil
+            unattendedDirtyProbeUsed = false
             environment.endMonitoring(); desktop = .unknown
             policyRevision = revision; policy = parsed; hasStarted = false
             environment.configurePolicy(parsed)
@@ -278,6 +294,7 @@ public final class CollectorEngine {
                 }
                 inputListenerActive = true
             }
+            noteUserInteraction()
             lifecycle = .running; schedule(); stateMessage(request, "started")
         case "pause":
             cancelReadRecovery("owner")
@@ -314,7 +331,8 @@ public final class CollectorEngine {
         nextRead = nil; pendingHint = nil; outstanding = nil; workerIdentity = nil; dirtySince = nil; captureDiagnostics = nil
         nextReadFastOnly = false; pendingSubmitFastRead = false; menuTrackingUntilMs = nil
         secureInputTimeoutReapStartedMs = nil; pendingSecureInputTimeoutGap = false
-        unchangedReconcileStreak = 0; inputActivitySinceReadLaunch = false
+        unchangedReconcileStreak = 0; reconcileBackedOff = false; inputActivitySinceReadLaunch = false
+        unattendedDirtyProbeUsed = false; backpressureDuringComplete = false
         clearSurfaceState(cancelWorker: true)
         deduplicator.clearSnapshots()
         captureEpoch += 1; focusGeneration += 1
@@ -350,7 +368,7 @@ public final class CollectorEngine {
     public func stop(_ reason: String, requestId: String = "owner") {
         guard !shouldExit else { return }
         cancelReadRecovery(reason == "lease-expired" ? "lease" : "owner")
-        boundary("policy-boundary"); environment.endMonitoring(); desktop = .unknown
+        boundary("policy-boundary"); lastUserInteractionMs = nil; unattendedDirtyProbeUsed = false; environment.endMonitoring(); desktop = .unknown
         lifecycle = .stopped; stateMessage(requestId, reason)
     }
 
@@ -449,6 +467,7 @@ public final class CollectorEngine {
             // buckets, dedup baselines and timestamp fences before the new read.
             boundary("not-observed", endInput: false)
             inputSessionEstablished = false
+            noteUserInteraction()
             lifecycle = .running; schedule()
             stateMessage("secure-input", "secure-input-cleared")
             if emitTimeoutGap {
@@ -456,7 +475,7 @@ public final class CollectorEngine {
             }
             CollectorDebugTrace.record("collector-secure-input", flags: ["blocked": false])
         } else if case .paused(.transientDesktop) = lifecycle, policy?.inputActivity != true && policy?.inputText != true {
-            boundary("not-observed"); lifecycle = .running; schedule()
+            boundary("not-observed"); noteUserInteraction(); lifecycle = .running; schedule()
             stateMessage("desktop", "desktop-unlocked")
         }
     }
@@ -482,12 +501,14 @@ public final class CollectorEngine {
 
     public func excludedApplicationEvent() {
         guard lifecycle.isRunning else { return }
+        noteUserInteraction()
         boundary("policy-boundary", endInput: false, retireInput: inputSessionEstablished && policy?.inputText == true)
         foregroundGeneration += 1; schedule()
     }
 
     public func applicationEvent(_ hint: SourceHint) {
         guard lifecycle.isRunning, desktop == .unlocked else { return }
+        noteUserInteraction()
         boundary("focus-unavailable", endInput: false, retireInput: inputSessionEstablished && policy?.inputText == true)
         foregroundGeneration += 1
         guard let policy, ApplicationPolicy.allows(hint.application.applicationId, policy: policy),
@@ -515,7 +536,15 @@ public final class CollectorEngine {
             clearInputActivity(); return
         }
         deduplicator.clearUnavailable() // An admitted event is not an idle polling repetition.
+        let now = clock.monotonicMs
+        noteUserInteraction(now: now)
         resetIdleReconcileBackoff(accelerateIfDelayed: true)
+        switch sample.category {
+        case .scrollSample, .dragSample:
+            noteMotionActivity(now: now)
+        case .pointerRelease, .shortcutPress:
+            noteDiscreteInteraction(now: now)
+        }
         observedApplication = sample.application
         flushInputActivity()
         guard lifecycle.isRunning, inputListenerActive, !privateWindowActivitySuppressed,
@@ -555,8 +584,41 @@ public final class CollectorEngine {
         return min(4_000, base * Int64(unchangedReconcileStreak))
     }
 
+    private func noteUserInteraction(now: Int64? = nil) {
+        lastUserInteractionMs = now ?? clock.monotonicMs
+        unattendedDirtyProbeUsed = false
+    }
+
+    /// True only when coarse input monitoring is live (`inputListenerActive`) and no real
+    /// user interaction has occurred for at least `unattendedThresholdMs`. Never activates
+    /// without ground-truth pointer/scroll visibility or on slow (>= 4s) configured cadences.
+    private func isUnattended(now: Int64) -> Bool {
+        guard !fixture,
+              inputListenerActive,
+              policy?.usesSessionWorker == true,
+              reconciliationSpacing < 4_000,
+              let lastInteraction = lastUserInteractionMs else { return false }
+        return now - lastInteraction >= Self.unattendedThresholdMs
+    }
+
+    private func unattendedReconciliationSpacing(now: Int64) -> Int64 {
+        let base = reconciliationSpacing
+        guard isUnattended(now: now), let lastInteraction = lastUserInteractionMs else { return base }
+        let elapsed = now - lastInteraction
+        let multiplier: Int64
+        if elapsed >= Self.unattendedStep3Ms {
+            multiplier = 8
+        } else if elapsed >= Self.unattendedStep2Ms {
+            multiplier = 4
+        } else {
+            multiplier = 2
+        }
+        return min(Self.maxUnattendedReconcileSpacingMs, base * multiplier)
+    }
+
     private func resetIdleReconcileBackoff(accelerateIfDelayed: Bool) {
-        let wasBackedOff = unchangedReconcileStreak >= 2
+        let wasBackedOff = reconcileBackedOff || unchangedReconcileStreak >= 2
+        reconcileBackedOff = false
         unchangedReconcileStreak = 0
         inputActivitySinceReadLaunch = true
         guard accelerateIfDelayed, wasBackedOff,
@@ -578,6 +640,7 @@ public final class CollectorEngine {
 
     private func schedule() {
         let now = clock.monotonicMs
+        reconcileBackedOff = false
         let base = max(now + spacing, (lastRead ?? now) + spacing)
         if let until = menuTrackingUntilMs, until > now {
             nextRead = max(base, until)
@@ -651,6 +714,10 @@ public final class CollectorEngine {
               currentPolicy.fieldSecurityMode == record.fieldSecurity else { return }
         if let known = observedApplication, known != record.application { return }
         if observedApplication == nil { observedApplication = record.application }
+        let now = clock.monotonicMs
+        noteUserInteraction(now: now)
+        noteDiscreteInteraction(now: now)
+        resetIdleReconcileBackoff(accelerateIfDelayed: true)
         let appTarget = WireTarget.application(deviceId: deviceId, osSessionId: osSessionId, desktopId: desktopId, application: record.application)
         observation(
             record.payload(fixture: fixture),
@@ -658,7 +725,6 @@ public final class CollectorEngine {
             eventTarget: appTarget.json,
             eventStamp: record.stamp
         )
-        resetIdleReconcileBackoff(accelerateIfDelayed: true)
     }
 
     /// Worker observer notifications contain no content and only advance an
@@ -666,9 +732,13 @@ public final class CollectorEngine {
     private func clearSurfaceState(cancelWorker: Bool) {
         outstandingSurface = nil
         pendingSurfaceAnchor = nil
+        pendingSurfaceAllowDeferral = false
         surfaceLaunchDueMs = nil
         surfaceDeferredSinceMs = nil
+        surfaceReapBackoffUntilMs = 0
         typingQuietUntilMs = 0
+        motionQuietUntilMs = 0
+        discreteSettleUntilMs = 0
         pendingUnfocusedAnchor = nil
         surfaceDriftSessionId = nil
         surfaceDriftRealignCount = 0
@@ -688,8 +758,10 @@ public final class CollectorEngine {
             environment.cancelSurfaceRead()
         }
         pendingSurfaceAnchor = nil
+        pendingSurfaceAllowDeferral = false
         surfaceLaunchDueMs = nil
         surfaceDeferredSinceMs = nil
+        surfaceReapBackoffUntilMs = 0
         if clearPendingUnfocused {
             pendingUnfocusedAnchor = nil
         }
@@ -783,12 +855,52 @@ public final class CollectorEngine {
     /// contention without starving surface updates during continuous typing.
     private func noteTypingActivity(now: Int64) {
         typingQuietUntilMs = max(typingQuietUntilMs, now + Self.typingSurfaceDeferralMs)
-        if pendingSurfaceAnchor != nil {
+        if pendingSurfaceAnchor != nil, pendingSurfaceAllowDeferral {
             let firstDeferred = surfaceDeferredSinceMs ?? now
             surfaceDeferredSinceMs = firstDeferred
             let maxCap = firstDeferred + max(1_000, reconciliationSpacing)
-            let deferredDue = min(typingQuietUntilMs, maxCap)
-            surfaceLaunchDueMs = max(surfaceLaunchDueMs ?? deferredDue, deferredDue)
+            let quietTarget = max(typingQuietUntilMs, max(motionQuietUntilMs, discreteSettleUntilMs))
+            let deferredDue = min(quietTarget, maxCap)
+            surfaceLaunchDueMs = max(surfaceReapBackoffUntilMs, max(surfaceLaunchDueMs ?? deferredDue, deferredDue))
+        }
+    }
+
+    /// Trailing debounce for continuous scroll/drag motion so Pipe B captures the
+    /// settled post-scroll/post-drag state instead of intermediate frames, bounded by
+    /// `max(1s, reconciliationSpacing)` so long continuous gestures still checkpoint.
+    private func noteMotionActivity(now: Int64) {
+        motionQuietUntilMs = max(motionQuietUntilMs, now + Self.motionSurfaceDeferralMs)
+        discreteSettleUntilMs = 0
+        if usesDualSurfaceWorker, pendingSurfaceAnchor != nil, pendingSurfaceAllowDeferral, pendingUnfocusedAnchor == nil {
+            let firstDeferred = surfaceDeferredSinceMs ?? now
+            surfaceDeferredSinceMs = firstDeferred
+            let maxCap = firstDeferred + max(1_000, reconciliationSpacing)
+            let quietTarget = max(typingQuietUntilMs, motionQuietUntilMs)
+            let deferredDue = min(quietTarget, maxCap)
+            surfaceLaunchDueMs = max(surfaceReapBackoffUntilMs, max(surfaceLaunchDueMs ?? deferredDue, deferredDue))
+        }
+    }
+
+    /// Discrete user actions (mouse-up after clicking a button or releasing a slider,
+    /// shortcuts, or menu actions) immediately clear active motion deferral and any
+    /// prior scroll geometry cooldown, tightening pending motion-deferred surface reads
+    /// to a short settle window without rewinding typing deferral or reap cushions.
+    private func noteDiscreteInteraction(now: Int64) {
+        deduplicator.resetGeometryCooldown()
+        let wasInMotion = motionQuietUntilMs > now
+        motionQuietUntilMs = 0
+        guard wasInMotion else { return }
+        discreteSettleUntilMs = max(discreteSettleUntilMs, now + Self.discreteInteractionSettleMs)
+        if usesDualSurfaceWorker, pendingSurfaceAnchor != nil, pendingSurfaceAllowDeferral, pendingUnfocusedAnchor == nil {
+            let firstDeferred = surfaceDeferredSinceMs ?? now
+            surfaceDeferredSinceMs = firstDeferred
+            let maxCap = firstDeferred + max(1_000, reconciliationSpacing)
+            let quietTarget = max(typingQuietUntilMs, discreteSettleUntilMs)
+            let settledDue = min(quietTarget, maxCap)
+            let targetDue = max(surfaceReapBackoffUntilMs, settledDue)
+            if let currentDue = surfaceLaunchDueMs, targetDue < currentDue {
+                surfaceLaunchDueMs = targetDue
+            }
         }
     }
 
@@ -811,16 +923,29 @@ public final class CollectorEngine {
             outstandingSurface = nil
             environment.cancelSurfaceRead()
         }
+        let canDefer = !isNewFocusOrWindow && target.isResolved && workerIdentity == stampedAnchor.sessionIdentity
         pendingSurfaceAnchor = stampedAnchor
-        if deferForTyping && !isNewFocusOrWindow && typingQuietUntilMs > now {
+        pendingSurfaceAllowDeferral = canDefer
+        if isNewFocusOrWindow {
+            surfaceReapBackoffUntilMs = 0
+        }
+        let typingDue = (deferForTyping && typingQuietUntilMs > now) ? typingQuietUntilMs : 0
+        let motionDue = max(
+            motionQuietUntilMs > now ? motionQuietUntilMs : 0,
+            discreteSettleUntilMs > now ? discreteSettleUntilMs : 0
+        )
+        let quietUntil = max(typingDue, motionDue)
+        let computedDue: Int64
+        if canDefer && quietUntil > now {
             let firstDeferred = surfaceDeferredSinceMs ?? now
             surfaceDeferredSinceMs = firstDeferred
             let maxCap = firstDeferred + max(1_000, reconciliationSpacing)
-            surfaceLaunchDueMs = min(typingQuietUntilMs, maxCap)
+            computedDue = min(quietUntil, maxCap)
         } else {
             surfaceDeferredSinceMs = nil
-            surfaceLaunchDueMs = now
+            computedDue = now
         }
+        surfaceLaunchDueMs = max(surfaceReapBackoffUntilMs, computedDue)
         if launchImmediately, let due = surfaceLaunchDueMs, now >= due {
             launchPendingSurfaceIfReady()
         }
@@ -836,8 +961,10 @@ public final class CollectorEngine {
               environment.readyForSurfaceRead() else { return }
         guard anchor.stamp == currentStamp, observedApplication == anchor.application else {
             pendingSurfaceAnchor = nil
+            pendingSurfaceAllowDeferral = false
             surfaceLaunchDueMs = nil
             surfaceDeferredSinceMs = nil
+            surfaceReapBackoffUntilMs = 0
             return
         }
         var ticket = SurfaceReadTicket(
@@ -858,16 +985,22 @@ public final class CollectorEngine {
         case .launched:
             outstandingSurface = PendingSurfaceRead(ticket: ticket, inputContentVersion: inputContentVersion)
             pendingSurfaceAnchor = nil
+            pendingSurfaceAllowDeferral = false
             surfaceLaunchDueMs = nil
             surfaceDeferredSinceMs = nil
+            surfaceReapBackoffUntilMs = 0
         case .deferredReaping:
             // Keep pendingSurfaceAnchor queued with a small retry cushion so an
             // environment reporting deferredReaping never spins at 0ms wakeups.
-            surfaceLaunchDueMs = max(due, clock.monotonicMs + 25)
+            let reapDue = max(due, clock.monotonicMs + 25)
+            surfaceReapBackoffUntilMs = max(surfaceReapBackoffUntilMs, reapDue)
+            surfaceLaunchDueMs = reapDue
         case .failed:
             pendingSurfaceAnchor = nil
+            pendingSurfaceAllowDeferral = false
             surfaceLaunchDueMs = nil
             surfaceDeferredSinceMs = nil
+            surfaceReapBackoffUntilMs = 0
             lastSurfaceChanged = true
             resetIdleReconcileBackoff(accelerateIfDelayed: true)
             closePendingUnfocusedTargetIfStale(for: anchor)
@@ -891,8 +1024,25 @@ public final class CollectorEngine {
     public func workerDirty() {
         guard lifecycle.isRunning, let policy, policy.usesSessionWorker else { return }
         deduplicator.clearUnavailable()
-        resetIdleReconcileBackoff(accelerateIfDelayed: false)
         let now = clock.monotonicMs
+        if policy.inputText == true, isUnattended(now: now) {
+            // While unattended with `inputText` active, `{"dirty":true}` can come
+            // from background AXValueChanged stdout OR from a user starting to type
+            // without touching the mouse. Allow at most one immediate probe while
+            // idle without poisoning backoff flags or triggering typing deferral;
+            // real `inputRecords` will exit unattended mode via `noteUserInteraction()`,
+            // while background stdout stays bounded by 2s -> 4s -> 8s backoff.
+            guard outstanding == nil, !unattendedDirtyProbeUsed else { return }
+            unattendedDirtyProbeUsed = true
+            if dirtySince == nil { dirtySince = now }
+            let due = min(now + Int64(policy.debounceMs), dirtySince! + Int64(policy.maxWaitMs))
+            nextRead = min(nextRead ?? due, due)
+            return
+        }
+        if policy.inputText != true {
+            noteUserInteraction(now: now)
+        }
+        resetIdleReconcileBackoff(accelerateIfDelayed: false)
         if usesDualSurfaceWorker, workerIdentity != nil, !currentFocusAbsent, pendingUnfocusedAnchor == nil {
             noteTypingActivity(now: now)
         }
@@ -907,6 +1057,7 @@ public final class CollectorEngine {
     public func workerSubmitDirty() {
         guard lifecycle.isRunning, let policy, policy.usesSessionWorker else { return }
         deduplicator.clearUnavailable()
+        noteUserInteraction()
         resetIdleReconcileBackoff(accelerateIfDelayed: false)
         invalidateOutstandingSurface()
         if outstanding == nil {
@@ -1097,6 +1248,7 @@ public final class CollectorEngine {
         clearInputActivity()
         nextReadFastOnly = false; pendingSubmitFastRead = false
         readOnlyAXEnablement = true
+        noteUserInteraction()
         lifecycle = .running; nextRead = clock.monotonicMs
         stateMessage("read-recovery", "read-timeout-recovered")
         gap("timeout", diagnostic: ReadDiagnostic(code: .readDeadline))
@@ -1296,6 +1448,7 @@ public final class CollectorEngine {
             dirtySince = nil
             nextReadFastOnly = false
             pendingSubmitFastRead = false
+            reconcileBackedOff = false
             nextRead = nextReadDue
             return
         }
@@ -1375,6 +1528,8 @@ public final class CollectorEngine {
         outstanding = nil
         let priorUnchangedStreak = unchangedReconcileStreak
         unchangedReconcileStreak = 0
+        reconcileBackedOff = false
+        backpressureDuringComplete = false
         defer { inputActivitySinceReadLaunch = false }
         let isFastOnly = ticket.focusedFastOnly == true
         guard isAuthorized(for: ticket) else {
@@ -1580,22 +1735,34 @@ public final class CollectorEngine {
                     environment.cancelSurfaceRead()
                 }
                 pendingUnfocusedAnchor = anchor
+                noteUserInteraction()
+                typingQuietUntilMs = 0
+                motionQuietUntilMs = 0
+                discreteSettleUntilMs = 0
                 queueSurfaceRead(anchor: anchor, isNewFocusOrWindow: true, deferForTyping: false, launchImmediately: false)
             }
             emitInputGaps(result: result, ticket: ticket, providerApplicationId: providerAppId)
-            let canStepUpIdleBackoff = !fixture &&
+            let eligibleForBackoff = !fixture &&
                 ticket.policy.usesSessionWorker &&
                 !isFastOnly &&
                 !pendingSubmitFastRead &&
                 !nextReadFastOnly &&
                 alreadyPromoted &&
-                !lastSurfaceChanged &&
                 !inputActivitySinceReadLaunch &&
+                !backpressureDuringComplete &&
                 (result.inputGaps ?? []).isEmpty &&
                 lifecycle.isRunning
-            if canStepUpIdleBackoff {
+            var scheduledSpacing = reconciliationSpacing
+            if eligibleForBackoff && !lastSurfaceChanged {
                 unchangedReconcileStreak = min(4, priorUnchangedStreak + 1)
-                nextRead = clock.monotonicMs + idleReconciliationSpacing
+                scheduledSpacing = max(scheduledSpacing, idleReconciliationSpacing)
+            }
+            if eligibleForBackoff {
+                scheduledSpacing = max(scheduledSpacing, unattendedReconciliationSpacing(now: clock.monotonicMs))
+            }
+            if scheduledSpacing > reconciliationSpacing {
+                reconcileBackedOff = true
+                nextRead = clock.monotonicMs + scheduledSpacing
             }
             // Launch after complete() finishes all state updates (non-reentrant).
             launchPendingSurfaceIfReady()
@@ -1616,12 +1783,15 @@ public final class CollectorEngine {
             }
             if pendingSurfaceAnchor?.focusAbsent == true {
                 pendingSurfaceAnchor = nil
+                pendingSurfaceAllowDeferral = false
                 surfaceLaunchDueMs = nil
                 surfaceDeferredSinceMs = nil
+                surfaceReapBackoffUntilMs = 0
             }
         }
         if changed {
             deduplicator.clearSnapshots()
+            noteUserInteraction()
             foregroundGeneration += 1
             focusGeneration += 1
             if surfaceDriftSessionId != result.sessionIdentity {
@@ -1631,8 +1801,13 @@ public final class CollectorEngine {
             lastEmittedEvidenceEndMs = 0
             backwardReadRealignUsed = false
             pendingSurfaceAnchor = nil
+            pendingSurfaceAllowDeferral = false
             surfaceLaunchDueMs = nil
             surfaceDeferredSinceMs = nil
+            surfaceReapBackoffUntilMs = 0
+            typingQuietUntilMs = 0
+            motionQuietUntilMs = 0
+            discreteSettleUntilMs = 0
             if delegatedSurface {
                 if outstandingSurface != nil {
                     outstandingSurface = nil
@@ -1666,6 +1841,9 @@ public final class CollectorEngine {
         let gate = ContentGate(secure: ticket.policy.contentGateSecure, privateState: privateState, policyRevision: policyRevision)
 
         let emittedInput = emitInputRecords(result: result, ticket: ticket, app: app, privateState: privateState)
+        if emittedInput {
+            noteUserInteraction()
+        }
         // P1-3 symmetric monotonic fence: if a concurrent Pipe B surface.snapshot
         // landed with a slightly newer captureEndMs while this Pipe A read was in
         // flight on the same focus, do not emit a backward-timestamp text/selection
@@ -1692,6 +1870,9 @@ public final class CollectorEngine {
             textOutcome = emitTextChannel(result: result, nodeId: nodeId, gate: gate)
             clearedSurface = delegatedSurface ? false : emitSurfaceChannel(result: result, ticket: ticket, isFastOnly: isFastOnly, gate: gate)
             selectionOutcome = emitSelectionChannel(result: result, ticket: ticket, isFastOnly: isFastOnly, gate: gate)
+            if ticket.policy.inputText != true && (textOutcome.emitted || selectionOutcome.emitted) {
+                noteUserInteraction()
+            }
         }
         var queuedDelegatedSurface = false
         if delegatedSurface {
@@ -1714,8 +1895,10 @@ public final class CollectorEngine {
                     queuedDelegatedSurface = true
                 } else {
                     pendingSurfaceAnchor = nil
+                    pendingSurfaceAllowDeferral = false
                     surfaceLaunchDueMs = nil
                     surfaceDeferredSinceMs = nil
+                    surfaceReapBackoffUntilMs = 0
                     _ = deduplicator.clearSurfaceChannel()
                     if result.surfaceFailure == .securityExcluded
                         || result.diagnostic?.code == .surfaceSecurityExcluded
@@ -1740,25 +1923,37 @@ public final class CollectorEngine {
         emitInputGaps(result: result, ticket: ticket, providerApplicationId: providerAppId)
         let emittedAnyObservation = seq > seqBefore
         let clearedAnyChannel = textOutcome.cleared || clearedSurface || selectionOutcome.cleared
-        let canStepUpIdleBackoff = !fixture &&
+        let eligibleForBackoff = !fixture &&
             ticket.policy.usesSessionWorker &&
             !isFastOnly &&
             !pendingSubmitFastRead &&
             !nextReadFastOnly &&
             !changed &&
             !backwardSameSurfaceRead &&
-            !emittedAnyObservation &&
-            !clearedAnyChannel &&
             !inputActivitySinceReadLaunch &&
-            (!delegatedSurface || !lastSurfaceChanged) &&
+            !backpressureDuringComplete &&
             result.reason == nil &&
             result.surfaceFailure == nil &&
             (result.inputRecords ?? []).isEmpty &&
             (result.inputGaps ?? []).isEmpty &&
             lifecycle.isRunning
+        let canStepUpIdleBackoff = eligibleForBackoff &&
+            !emittedAnyObservation &&
+            !clearedAnyChannel &&
+            (!delegatedSurface || !lastSurfaceChanged)
+        var scheduledSpacing = reconciliationSpacing
         if canStepUpIdleBackoff {
             unchangedReconcileStreak = min(4, priorUnchangedStreak + 1)
-            nextRead = clock.monotonicMs + idleReconciliationSpacing
+            scheduledSpacing = max(scheduledSpacing, idleReconciliationSpacing)
+        }
+        if eligibleForBackoff,
+           !clearedAnyChannel,
+           (ticket.policy.inputText == true || (!textOutcome.emitted && !selectionOutcome.emitted)) {
+            scheduledSpacing = max(scheduledSpacing, unattendedReconciliationSpacing(now: clock.monotonicMs))
+        }
+        if scheduledSpacing > reconciliationSpacing {
+            reconcileBackedOff = true
+            nextRead = clock.monotonicMs + scheduledSpacing
         }
         if queuedDelegatedSurface {
             // Launch after complete() has finished emitting all Pipe A observations
@@ -1842,7 +2037,8 @@ public final class CollectorEngine {
             return
         }
         if response.privateWindowBlocked == true || response.diagnostic?.code == .browserExcluded {
-            let due = nextRead ?? (clock.monotonicMs + reconciliationSpacing)
+            let baseDue = clock.monotonicMs + reconciliationSpacing
+            let due = min(nextRead ?? baseDue, baseDue)
             handleBrowserExcluded(retireInput: ticket.policy.inputText == true, nextReadDue: due)
             return
         }
@@ -1963,7 +2159,11 @@ public final class CollectorEngine {
         if emitted {
             lastEmittedEvidenceEndMs = max(lastEmittedEvidenceEndMs, response.captureEndMs)
             lastSurfaceChanged = true
-            resetIdleReconcileBackoff(accelerateIfDelayed: true)
+            if isUnattended(now: clock.monotonicMs) {
+                unchangedReconcileStreak = 0
+            } else {
+                resetIdleReconcileBackoff(accelerateIfDelayed: true)
+            }
         } else {
             lastSurfaceChanged = false
         }
@@ -2071,6 +2271,7 @@ public final class CollectorEngine {
             captureEndMs: captureEndMs,
             monotonicMs: monotonicNow,
             gate: gate,
+            motionActive: monotonicNow < motionQuietUntilMs,
             buildExactMessage: {
                 let payload = WireEnvelopeBuilder.surfaceSnapshotPayload(
                     surface: surface,
@@ -2212,7 +2413,8 @@ public final class CollectorEngine {
     }
 
     public func reportBackpressure() {
-        unchangedReconcileStreak = 0
+        backpressureDuringComplete = true
+        resetIdleReconcileBackoff(accelerateIfDelayed: true)
         deduplicator.clearSnapshots()
         gap("backpressure")
     }
