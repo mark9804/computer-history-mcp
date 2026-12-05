@@ -178,8 +178,13 @@ final class SnapshotDeduplicationTests: XCTestCase {
         XCTAssertEqual(frames(h, "text.snapshot").count, 2); XCTAssertEqual(frames(h, "surface.snapshot").count, 2)
         next(h); h.engine.complete(try reply(h, baseline: baseline))
         next(h)
+        var jitter = try reply(h, baseline: baseline)
+        jitter.surface?.nodes[0].bounds?.x = 11
+        h.engine.complete(jitter)
+        XCTAssertEqual(frames(h, "surface.snapshot").count, 3, "Micro-jitter <= 4pt with identical semantics must be suppressed")
+        next(h)
         var moved = try reply(h, baseline: baseline)
-        moved.surface?.nodes[0].bounds?.x = 11
+        moved.surface?.nodes[0].bounds?.x = 20
         h.engine.complete(moved)
         next(h)
         var role = try reply(h, baseline: baseline)
@@ -515,6 +520,369 @@ final class SnapshotDeduplicationTests: XCTestCase {
                 h.clock.advance(1_000); h.engine.tick()
             }
             XCTAssertEqual(h.env.launched.count, 5, "fixture mode must stay at exact base cadence")
+        }
+    }
+
+    func testTwoTierSurfaceDedupFiltersMicroJitterMotionAndCooldownWithoutSilentDrift() throws {
+        let h = try start(), baseline = SurfaceBaseline()
+        let app = ApplicationIdentity(applicationId: "test.allowed", processId: 42, processStartTime: "birth")
+
+        func replyAt(_ y: Double, text: String = "Param: 72.5", focused: Bool = true, includeBounds: Bool = true) throws -> ReadResult {
+            var res = try reply(h, baseline: baseline, text: text)
+            let now = h.clock.unixMs
+            let bounds: SurfaceBounds? = includeBounds ? SurfaceBounds(x: 10, y: y, width: 200, height: 30) : nil
+            let geometry = SurfaceGeometry(windowSize: .init(width: 800, height: 600), observedAtMs: now)
+            res.surface = baseline.snapshot(surfaceId: "surface", scope: "window", nodes: [
+                .init(id: "field", role: "editable", text: text, observedAtMs: now,
+                      bounds: bounds, boundsObservedAtMs: includeBounds ? now : nil, axRole: "AXTextArea", focused: focused),
+            ], complete: true, matchingKnown: true, truncated: false, missingReasons: [], geometry: geometry)
+            return res
+        }
+
+        // 1. Initial semantic emit at y = 100.
+        h.engine.complete(try replyAt(100))
+        XCTAssertEqual(frames(h, "surface.snapshot").count, 1)
+
+        // 2. Micro-jitter <= 4pt is skipped, lets idle backoff step up to 2s after 2 consecutive skips,
+        //    AND does not silently advance the geometry baseline.
+        next(h); h.engine.complete(try replyAt(103)) // +3pt -> skip (streak 1 -> 1s)
+        XCTAssertEqual(frames(h, "surface.snapshot").count, 1)
+        next(h); h.engine.complete(try replyAt(104)) // +4pt vs emitted 100 -> skip (streak 2 -> 2s)
+        XCTAssertEqual(frames(h, "surface.snapshot").count, 1)
+        h.clock.advance(1_999); h.engine.tick()
+        XCTAssertNil(h.engine.outstanding, "Consecutive micro-jitter skips must allow idle backoff to step up to 2s")
+        h.clock.advance(1); h.engine.tick()
+        h.engine.complete(try replyAt(105)) // +5pt vs emitted 100 -> emits!
+        XCTAssertEqual(frames(h, "surface.snapshot").count, 2)
+        XCTAssertEqual(frames(h, "surface.snapshot").last?["payload"]?["mode"], .string("full"),
+                       "Skipped jitter revisions must rebase diff to full")
+
+        // 3. Repeated macro geometry shift within 2000ms cooldown is skipped; after 2000ms emits.
+        next(h); h.engine.complete(try replyAt(300)) // +1001ms < 2000ms -> skip
+        XCTAssertEqual(frames(h, "surface.snapshot").count, 2)
+        next(h); h.engine.complete(try replyAt(450)) // +2002ms >= 2000ms -> emits!
+        XCTAssertEqual(frames(h, "surface.snapshot").count, 3)
+
+        // 4. Active motion (scrollSample) suppresses pure geometry shift even outside cooldown,
+        //    but semantic change (new text / parameter value) STILL emits immediately during motion!
+        h.clock.advance(2_100); h.engine.tick()
+        h.engine.inputActivity(.init(application: app, category: .scrollSample, callbackTimeMs: h.clock.unixMs))
+        h.engine.complete(try replyAt(650)) // motionActive == true, pure geometry -> skip
+        XCTAssertEqual(frames(h, "surface.snapshot").count, 3)
+
+        next(h)
+        h.engine.inputActivity(.init(application: app, category: .scrollSample, callbackTimeMs: h.clock.unixMs))
+        h.engine.complete(try replyAt(650, text: "Param: 74.0")) // semantic change during motion -> emits!
+        XCTAssertEqual(frames(h, "surface.snapshot").count, 4)
+
+        // 5. Discrete pointerRelease clears geometry cooldown so post-release shift emits within 2000ms.
+        h.clock.advance(1_001); h.engine.tick() // motion expired (> 280ms)
+        h.engine.complete(try replyAt(800, text: "Param: 74.0")) // first geo-only after semantic -> emits (sets cooldown)
+        XCTAssertEqual(frames(h, "surface.snapshot").count, 5)
+        h.clock.advance(500)
+        h.engine.inputActivity(.init(application: app, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(501); h.engine.tick() // 1001ms < 2000ms, but pointerRelease reset cooldown!
+        h.engine.complete(try replyAt(920, text: "Param: 74.0"))
+        XCTAssertEqual(frames(h, "surface.snapshot").count, 6, "Discrete interaction must reset geometry cooldown")
+
+        // 6. Bounds disappearing (non-nil -> nil) is a semantic/structural change and emits immediately.
+        next(h)
+        h.engine.complete(try replyAt(920, text: "Param: 74.0", includeBounds: false))
+        XCTAssertEqual(frames(h, "surface.snapshot").count, 7)
+
+        // 7. Fixture mode preserves exact geometry sensitivity while non-fixture filters micro-jitter
+        //    on the EXACT same valid payload (non-tautological contrast).
+        let target = WireTarget.resolved(deviceId: "d", osSessionId: "s", desktopId: "dk",
+                                         application: app, windowId: "w", windowGeneration: 1)
+        let stamp = CaptureStamp(captureEpoch: 1, foregroundGeneration: 1, focusGeneration: 1, policyRevision: 1)
+        let gate = ContentGate(secure: "safe", privateState: "normal", policyRevision: 1)
+        let fixBase = SurfaceBaseline()
+        let s1 = fixBase.snapshot(surfaceId: "s", scope: "window", nodes: [
+            .init(id: "n", role: "text", text: "v", observedAtMs: 1_000,
+                  bounds: .init(x: 10, y: 10, width: 50, height: 20), boundsObservedAtMs: 1_000),
+        ], complete: true, matchingKnown: true, truncated: false, missingReasons: [],
+           geometry: SurfaceGeometry(windowSize: .init(width: 800, height: 600), observedAtMs: 1_000))
+        let s2 = fixBase.snapshot(surfaceId: "s", scope: "window", nodes: [
+            .init(id: "n", role: "text", text: "v", observedAtMs: 1_100,
+                  bounds: .init(x: 11, y: 10, width: 50, height: 20), boundsObservedAtMs: 1_100),
+        ], complete: true, matchingKnown: true, truncated: false, missingReasons: [],
+           geometry: SurfaceGeometry(windowSize: .init(width: 800, height: 600), observedAtMs: 1_100))
+
+        var nonFixtureDedup = SnapshotDeduplicator()
+        XCTAssertEqual(nonFixtureDedup.decideSurface(target: target, stamp: stamp, focusAbsent: false, fixture: false,
+                                                     surface: s1, captureStartMs: 1_000, captureEndMs: 1_000, monotonicMs: 100, gate: gate),
+                       .emit(rebaseDiffToFull: false))
+        XCTAssertEqual(nonFixtureDedup.decideSurface(target: target, stamp: stamp, focusAbsent: false, fixture: false,
+                                                     surface: s2, captureStartMs: 1_100, captureEndMs: 1_100, monotonicMs: 200, gate: gate),
+                       .skip, "Valid non-fixture +1pt geometry shift must be filtered as micro-jitter")
+
+        var fixtureDedup = SnapshotDeduplicator()
+        XCTAssertEqual(fixtureDedup.decideSurface(target: target, stamp: stamp, focusAbsent: false, fixture: true,
+                                                  surface: s1, captureStartMs: 1_000, captureEndMs: 1_000, monotonicMs: 100, gate: gate),
+                       .emit(rebaseDiffToFull: false))
+        XCTAssertEqual(fixtureDedup.decideSurface(target: target, stamp: stamp, focusAbsent: false, fixture: true,
+                                                  surface: s1, captureStartMs: 1_000, captureEndMs: 1_000, monotonicMs: 150, gate: gate),
+                       .skip, "Fixture mode still deduplicates exact identical valid snapshots")
+        XCTAssertEqual(fixtureDedup.decideSurface(target: target, stamp: stamp, focusAbsent: false, fixture: true,
+                                                  surface: s2, captureStartMs: 1_100, captureEndMs: 1_100, monotonicMs: 200, gate: gate),
+                       .emit(rebaseDiffToFull: false), "Fixture mode must not apply non-fixture geometry jitter filtering")
+
+        // 8. WindowSize micro-jitter vs macro resize, backward monotonic clock safety, and malformed NaN passthrough.
+        var geoDedup = SnapshotDeduplicator()
+        let geoBase = SurfaceBaseline()
+        let g1 = geoBase.snapshot(surfaceId: "s", scope: "window", nodes: [
+            .init(id: "n", role: "text", text: "v", observedAtMs: 1_000,
+                  bounds: .init(x: 10, y: 10, width: 50, height: 20), boundsObservedAtMs: 1_000),
+        ], complete: true, matchingKnown: true, truncated: false, missingReasons: [],
+           geometry: SurfaceGeometry(windowSize: .init(width: 800, height: 600), observedAtMs: 1_000))
+        let gWinJitter = geoBase.snapshot(surfaceId: "s", scope: "window", nodes: [
+            .init(id: "n", role: "text", text: "v", observedAtMs: 1_100,
+                  bounds: .init(x: 10, y: 10, width: 50, height: 20), boundsObservedAtMs: 1_100),
+        ], complete: true, matchingKnown: true, truncated: false, missingReasons: [],
+           geometry: SurfaceGeometry(windowSize: .init(width: 803, height: 602), observedAtMs: 1_100))
+        let gWinResize = geoBase.snapshot(surfaceId: "s", scope: "window", nodes: [
+            .init(id: "n", role: "text", text: "v", observedAtMs: 1_200,
+                  bounds: .init(x: 10, y: 10, width: 50, height: 20), boundsObservedAtMs: 1_200),
+        ], complete: true, matchingKnown: true, truncated: false, missingReasons: [],
+           geometry: SurfaceGeometry(windowSize: .init(width: 900, height: 600), observedAtMs: 1_200))
+        let gMacroMove = geoBase.snapshot(surfaceId: "s", scope: "window", nodes: [
+            .init(id: "n", role: "text", text: "v", observedAtMs: 1_300,
+                  bounds: .init(x: 10, y: 200, width: 50, height: 20), boundsObservedAtMs: 1_300),
+        ], complete: true, matchingKnown: true, truncated: false, missingReasons: [],
+           geometry: SurfaceGeometry(windowSize: .init(width: 900, height: 600), observedAtMs: 1_300))
+        let gMalformedNaN = geoBase.snapshot(surfaceId: "s", scope: "window", nodes: [
+            .init(id: "n", role: "text", text: "v", observedAtMs: 1_400,
+                  bounds: .init(x: .nan, y: 10, width: 50, height: 20), boundsObservedAtMs: 1_400),
+        ], complete: true, matchingKnown: true, truncated: false, missingReasons: [],
+           geometry: SurfaceGeometry(windowSize: .init(width: 900, height: 600), observedAtMs: 1_400))
+
+        XCTAssertEqual(geoDedup.decideSurface(target: target, stamp: stamp, focusAbsent: false, fixture: false,
+                                              surface: g1, captureStartMs: 1_000, captureEndMs: 1_000, monotonicMs: 1_000, gate: gate),
+                       .emit(rebaseDiffToFull: false))
+        XCTAssertEqual(geoDedup.decideSurface(target: target, stamp: stamp, focusAbsent: false, fixture: false,
+                                              surface: gWinJitter, captureStartMs: 1_100, captureEndMs: 1_100, monotonicMs: 1_100, gate: gate),
+                       .skip, "windowSize micro-jitter <= 4pt must be skipped")
+        XCTAssertEqual(geoDedup.decideSurface(target: target, stamp: stamp, focusAbsent: false, fixture: false,
+                                              surface: gWinResize, captureStartMs: 1_200, captureEndMs: 1_200, monotonicMs: 1_200, gate: gate),
+                       .emit(rebaseDiffToFull: true), "Macro windowSize resize > 4pt must emit and rebase diff to full")
+        // Backward monotonic clock (< lastGeometryOnlyEmitMs = 1_200) must not trap cooldown permanently.
+        XCTAssertEqual(geoDedup.decideSurface(target: target, stamp: stamp, focusAbsent: false, fixture: false,
+                                              surface: gMacroMove, captureStartMs: 1_300, captureEndMs: 1_300, monotonicMs: 500, gate: gate),
+                       .emit(rebaseDiffToFull: false), "Backward monotonic clock must not permanently suppress macro geometry update")
+        // Malformed NaN bounds must bypass dedup unhidden (current == nil -> .emit(rebaseDiffToFull: false)).
+        XCTAssertEqual(geoDedup.decideSurface(target: target, stamp: stamp, focusAbsent: false, fixture: false,
+                                              surface: gMalformedNaN, captureStartMs: 1_400, captureEndMs: 1_400, monotonicMs: 600, gate: gate),
+                       .emit(rebaseDiffToFull: false), "Malformed NaN bounds must pass through unhidden to transport validator")
+        try validate(h)
+    }
+
+    func testUnattendedBackoffStepsUpDespiteBackgroundChangesAndRespectsInputVisibility() throws {
+        // Subcase 1: With inputActivity + inputText active, unattended screen churn steps 1s -> 2s -> 4s -> 8s,
+        // and real user interaction or backpressure immediately wakes reconciliation back to 1s.
+        do {
+            let h = try start(inputText: true), baseline = SurfaceBaseline()
+            let app = ApplicationIdentity(applicationId: "test.allowed", processId: 42, processStartTime: "birth")
+            var tickNum = 0
+            func backgroundChurnReply() throws -> ReadResult {
+                tickNum += 1
+                return try reply(h, baseline: baseline, text: "log-line-\(tickNum)")
+            }
+
+            // Initial emit at t = 51ms (lastUserInteractionMs = 51ms from start + changed).
+            h.engine.complete(try backgroundChurnReply())
+            XCTAssertEqual(h.env.launched.count, 1)
+
+            // Under 20s unattended: changing output stays at 1s cadence.
+            h.clock.advance(19_000)
+            h.control("heartbeat", lease: 30_000)
+            h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, 2)
+            h.engine.complete(try backgroundChurnReply())
+            h.clock.advance(1_000); h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, 3, "Below 20s threshold stays at 1s base cadence")
+
+            // Past 20s unattended (t = 20_051ms): changing output steps up to 2s!
+            h.engine.complete(try backgroundChurnReply())
+            h.clock.advance(1_999); h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, 3, "At >= 20s unattended, changing output backs off to 2s")
+            h.clock.advance(1); h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, 4)
+
+            // Past 40s & 60s unattended on a fresh harness: steps up to 4s then 8s cap!
+            let h2 = try start(inputText: true), b2 = SurfaceBaseline()
+            var n2 = 0
+            func churn2() throws -> ReadResult { n2 += 1; return try reply(h2, baseline: b2, text: "bg-\(n2)") }
+            h2.engine.complete(try churn2()) // t = 51
+            for _ in 0..<2 {
+                h2.clock.advance(19_500)
+                h2.control("heartbeat", lease: 30_000)
+            }
+            // t = 39_051: launch & complete, then advance past 40s
+            h2.engine.tick()
+            h2.engine.complete(try churn2()) // t = 39_051 (39s unattended -> 2s)
+            h2.clock.advance(2_000); h2.engine.tick() // t = 41_051 (> 40s unattended)
+            let countAt41s = h2.env.launched.count
+            h2.engine.complete(try churn2()) // schedules 4s backoff!
+            h2.clock.advance(3_999); h2.engine.tick()
+            XCTAssertEqual(h2.env.launched.count, countAt41s, "At >= 40s unattended, backs off to 4s")
+            h2.clock.advance(1); h2.engine.tick()
+            XCTAssertEqual(h2.env.launched.count, countAt41s + 1)
+
+            // Advance past 60s unattended: steps up to 8s cap!
+            h2.engine.complete(try churn2()) // t = 45_051 -> next at 49_051
+            h2.clock.advance(16_000)
+            h2.control("heartbeat", lease: 30_000)
+            h2.engine.tick() // t = 61_051 (>= 60s unattended)
+            let countAt61s = h2.env.launched.count
+            h2.engine.complete(try churn2()) // schedules 8s backoff!
+            h2.clock.advance(7_999); h2.engine.tick()
+            XCTAssertEqual(h2.env.launched.count, countAt61s, "At >= 60s unattended, backs off to 8s cap")
+            h2.clock.advance(1); h2.engine.tick()
+            XCTAssertEqual(h2.env.launched.count, countAt61s + 1)
+
+            // reportBackpressure() during 8s unattended wait pulls nextRead out of 8s backoff immediately!
+            h2.engine.complete(try churn2()) // schedules 8s wait
+            let countBeforeBP = h2.env.launched.count
+            h2.clock.advance(1_500)
+            h2.engine.reportBackpressure()
+            h2.engine.tick()
+            XCTAssertEqual(h2.env.launched.count, countBeforeBP + 1,
+                           "reportBackpressure() during 8s unattended wait must pull nextRead back to base spacing")
+
+            // Synchronous reportBackpressure() inside complete()'s emit() must prevent complete() from re-applying 8s backoff.
+            let origEmit = h2.engine.emit
+            var firedSyncBP = false
+            h2.engine.emit = { frame in
+                origEmit(frame)
+                if !firedSyncBP, frame["payload"]?["kind"] == .string("surface.snapshot") {
+                    firedSyncBP = true
+                    h2.engine.reportBackpressure()
+                }
+            }
+            let countBeforeSyncBP = h2.env.launched.count
+            h2.engine.complete(try churn2())
+            h2.engine.emit = origEmit
+            XCTAssertTrue(firedSyncBP)
+            h2.clock.advance(1_000); h2.engine.tick()
+            XCTAssertEqual(h2.env.launched.count, countBeforeSyncBP + 1,
+                           "Sync reportBackpressure() inside complete() must keep 1s re-baseline instead of 8s backoff")
+
+            // User interaction 1.5s into an 8s unattended wait wakes immediately and restores 1s cadence!
+            h2.engine.complete(try churn2()) // schedules 8s wait (still >= 60s unattended)
+            let countBeforeWake = h2.env.launched.count
+            h2.clock.advance(1_500)
+            h2.engine.inputActivity(.init(application: app, category: .pointerRelease, callbackTimeMs: h2.clock.unixMs))
+            h2.engine.tick()
+            XCTAssertEqual(h2.env.launched.count, countBeforeWake + 1, "User click during 8s unattended wait must wake immediately")
+            h2.engine.complete(try churn2())
+            h2.clock.advance(1_000); h2.engine.tick()
+            XCTAssertEqual(h2.env.launched.count, countBeforeWake + 2, "User interaction resets unattended timer back to 1s")
+
+            // pause -> resume resets lastUserInteractionMs BEFORE any resolved `if changed` read (non-tautological):
+            // if resume did not call noteUserInteraction(), the first workerDirty() would latch unattendedDirtyProbeUsed,
+            // focus-unavailable would not clear it, and the second workerDirty() would be dropped instead of waking in 10ms!
+            h2.engine.complete(try churn2())
+            h2.control("heartbeat", lease: 30_000)
+            for _ in 0..<3 {
+                h2.clock.advance(25_000)
+                h2.control("heartbeat", lease: 30_000)
+            }
+            h2.control("pause", lease: 30_000)
+            h2.control("resume", lease: 30_000)
+            let tDirty1 = h2.clock.monotonicMs
+            h2.engine.workerDirty()
+            XCTAssertEqual(h2.engine.nextWakeDeadlineMs, tDirty1 + 10)
+            h2.clock.advance(10); h2.engine.tick()
+            let tNeg = try XCTUnwrap(h2.engine.outstanding)
+            h2.engine.complete(ReadResult(
+                token: tNeg.token,
+                reason: "focus-unavailable",
+                diagnostic: ReadDiagnostic(code: .focusedFieldUnavailable),
+                captureStartMs: h2.clock.unixMs,
+                captureEndMs: h2.clock.unixMs
+            ))
+            let tDirty2 = h2.clock.monotonicMs
+            let launchesBeforeSecondDirty = h2.env.launched.count
+            h2.engine.workerDirty()
+            XCTAssertEqual(h2.engine.nextWakeDeadlineMs, tDirty2 + 10,
+                           "resume must refresh lastUserInteractionMs so second workerDirty() before resolved target wakes in 10ms")
+            h2.clock.advance(10); h2.engine.tick()
+            XCTAssertEqual(h2.env.launched.count, launchesBeforeSecondDirty + 1)
+        }
+
+        // Subcase 2: With inputText == false and inputActivity == true, pure background surface.snapshot
+        // changes back off to 8s, while text.snapshot / workerDirty() refresh lastUserInteractionMs to 1s.
+        do {
+            let h = try start(inputText: false), baseline = SurfaceBaseline()
+            h.engine.complete(try reply(h, baseline: baseline, text: "steady-field"))
+            for _ in 0..<3 {
+                h.clock.advance(21_000)
+                h.control("heartbeat", lease: 30_000)
+            }
+            h.engine.tick()
+            // Pure surface change while focused text/selection stay identical backs off to 8s.
+            var surfaceOnlyChurn = try reply(h, baseline: baseline, text: "steady-field")
+            surfaceOnlyChurn.surface = baseline.snapshot(surfaceId: "surface", scope: "window", nodes: [
+                .init(id: "field", role: "editable", text: "steady-field", observedAtMs: h.clock.unixMs,
+                      bounds: .init(x: 10, y: 20, width: 200, height: 30), boundsObservedAtMs: h.clock.unixMs, axRole: "AXTextArea", focused: true),
+                .init(id: "bg-log", role: "text", text: "log-tick-1", observedAtMs: h.clock.unixMs,
+                      bounds: .init(x: 10, y: 80, width: 400, height: 30), boundsObservedAtMs: h.clock.unixMs, axRole: "AXStaticText"),
+            ], complete: true, matchingKnown: true, truncated: false, missingReasons: [],
+               geometry: SurfaceGeometry(windowSize: .init(width: 800, height: 600), observedAtMs: h.clock.unixMs))
+            let beforeSurfaceOnly = h.env.launched.count
+            h.engine.complete(surfaceOnlyChurn)
+            h.clock.advance(7_999); h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, beforeSurfaceOnly, "inputText=false unattended pure-surface churn must back off to 8s")
+            h.clock.advance(1); h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, beforeSurfaceOnly + 1)
+
+            // Focused text edit with inputText == false refreshes lastUserInteractionMs back to 1s!
+            h.engine.complete(try reply(h, baseline: baseline, text: "user-typed-without-inputText"))
+            h.clock.advance(1_000); h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, beforeSurfaceOnly + 2,
+                           "With inputText == false, focused text emission must refresh lastUserInteractionMs to 1s")
+        }
+
+        // Subcase 3: Without inputActivity (inputListenerActive == false), unattended backoff NEVER activates.
+        do {
+            let h = Harness(fixture: false)
+            let policy = CapturePolicy(inputActivity: false, axCompatibility: true, captureScope: "window", inputText: true)
+            h.engine.receive(.object(["protocolVersion": j(1), "type": .string("configure"), "requestId": .string("config"),
+                "ownerId": .string("owner"), "instanceId": .string("instance"), "policyRevision": j(1),
+                "policy": try JSONValue.parse(JSONEncoder().encode(policy))]))
+            h.control("start", lease: 30_000); h.clock.advance(51); h.engine.tick()
+            let baseline = SurfaceBaseline()
+            h.engine.complete(try reply(h, baseline: baseline, text: "v1"))
+            for _ in 0..<3 {
+                h.clock.advance(25_000)
+                h.control("heartbeat", lease: 30_000)
+            }
+            h.engine.tick()
+            let before = h.env.launched.count
+            h.engine.complete(try reply(h, baseline: baseline, text: "v2"))
+            h.clock.advance(1_000); h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, before + 1, "Without active input listener, unattended backoff must never activate")
+        }
+
+        // Subcase 4: Slow configured sampleIntervalMs (>= 4000ms) is never stretched by unattended backoff.
+        do {
+            let h = Harness(fixture: false); h.env.inputAvailable = true
+            let policy = CapturePolicy(inputActivity: true, sampleIntervalMs: 5_000, axCompatibility: true, captureScope: "window", inputText: true)
+            h.engine.receive(.object(["protocolVersion": j(1), "type": .string("configure"), "requestId": .string("config"),
+                "ownerId": .string("owner"), "instanceId": .string("instance"), "policyRevision": j(1),
+                "policy": try JSONValue.parse(JSONEncoder().encode(policy))]))
+            h.control("start", lease: 30_000); h.clock.advance(51); h.engine.tick()
+            let baseline = SurfaceBaseline()
+            h.engine.complete(try reply(h, baseline: baseline, text: "s1"))
+            for _ in 0..<3 {
+                h.clock.advance(25_000)
+                h.control("heartbeat", lease: 30_000)
+            }
+            h.engine.tick()
+            let before = h.env.launched.count
+            h.engine.complete(try reply(h, baseline: baseline, text: "s2"))
+            h.clock.advance(5_000); h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, before + 1, "Slow sampleIntervalMs >= 4000ms must remain exact")
         }
     }
 }
