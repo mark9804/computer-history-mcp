@@ -41,6 +41,7 @@ public final class CollectorEngine {
     private var inputAccumulator = InputActivityAccumulator()
     private var inputListenerActive = false
     private var privateWindowActivitySuppressed = false
+    private var browserExcludedReportedEpoch: Int64? = nil
     private var observedApplication: ApplicationIdentity?
     private var workerIdentity: WorkerSurfaceIdentity?
     private var dirtySince: Int64?
@@ -303,6 +304,7 @@ public final class CollectorEngine {
         if endInput { inputListenerActive = false; environment.endInputActivity() }
         clearInputActivity()
         if !preservePrivateWindowSuppression { privateWindowActivitySuppressed = false }
+        browserExcludedReportedEpoch = nil
         observedApplication = nil
         if retireInput {
             if retiringTicket == nil { retiringTicket = outstanding }
@@ -1266,9 +1268,53 @@ public final class CollectorEngine {
     }
 
     private func clearPrivateWindowActivitySuppression() {
+        browserExcludedReportedEpoch = nil
         guard privateWindowActivitySuppressed else { return }
         privateWindowActivitySuppressed = false
         clearInputActivity()
+    }
+
+    /// Seals the prior context on transition into an excluded/private browser window
+    /// and coalesces consecutive unchanged `browser-excluded` polls within the same
+    /// sealed epoch (zero repeated epoch bumps, worker churn, dropped context frames,
+    /// or duplicate gaps) while keeping `privateWindowActivitySuppressed` fail-closed.
+    private func handleBrowserExcluded(retireInput: Bool, nextReadDue: Int64) {
+        let alreadyLatched = privateWindowActivitySuppressed
+            && browserExcludedReportedEpoch == captureEpoch
+            && observedApplication == nil
+            && workerIdentity == nil
+            && target.unresolvedReason == "policy-boundary"
+            && outstandingSurface == nil
+            && pendingSurfaceAnchor == nil
+            && pendingUnfocusedAnchor == nil
+        if alreadyLatched {
+            clearInputActivity()
+            deduplicator.clearSnapshots()
+            captureDiagnostics = nil
+            menuTrackingUntilMs = nil
+            pendingHint = nil
+            dirtySince = nil
+            nextReadFastOnly = false
+            pendingSubmitFastRead = false
+            nextRead = nextReadDue
+            return
+        }
+        // Seal the prior application/worker epoch cleanly (retiring any
+        // input-bearing session worker via ACK handshake rather than SIGKILL
+        // on the next epoch mismatch) so a missed NSWorkspace activation into
+        // an Incognito browser cannot let clicks falsely switch off the prior
+        // app and clear suppression.
+        boundary("policy-boundary", endInput: false, retireInput: retireInput)
+        guard lifecycle.isRunning else { return }
+        privateWindowActivitySuppressed = true
+        nextRead = nextReadDue
+        // Establish before emit so any synchronous re-entrancy inside emit()
+        // (e.g. reportBackpressure, pause, or boundary) clears the latch cleanly.
+        let sealedEpoch = captureEpoch
+        browserExcludedReportedEpoch = sealedEpoch
+        observation(WireEnvelopeBuilder.contextChangedPayload(reason: "focus-unavailable"), preservingUnavailableState: true)
+        guard lifecycle.isRunning, captureEpoch == sealedEpoch else { return }
+        gap("policy-boundary", diagnostic: ReadDiagnostic(code: .browserExcluded), providerApplicationId: nil, preservingUnavailableState: true)
     }
 
     private func isVerifiedNonPrivateResult(_ result: ReadResult, policy: CapturePolicy, ticket: ReadTicket) -> Bool {
@@ -1400,7 +1446,10 @@ public final class CollectorEngine {
         scheduleNextAfterCompletion(isFastOnly: isFastOnly)
 
         if result.reason == "session-app-changed" {
-            boundary("focus-unavailable", endInput: false, retireInput: ticket.policy.inputText == true); schedule(); return
+            boundary("focus-unavailable", endInput: false, retireInput: ticket.policy.inputText == true, preservePrivateWindowSuppression: privateWindowActivitySuppressed)
+            guard lifecycle.isRunning else { return }
+            schedule()
+            return
         }
         if result.reason == "application-excluded" {
             // Advance captureEpoch through boundary() so a subsequent allowed app
@@ -1410,7 +1459,7 @@ public final class CollectorEngine {
             nextRead = clock.monotonicMs + reconciliationSpacing
             return // Blacklisted apps produce no context or attributed gap.
         }
-        if let enablement = result.enablement {
+        if result.diagnostic?.code != .browserExcluded, let enablement = result.enablement {
             captureDiagnostics = WireEnvelopeBuilder.captureDiagnostics(enablement: enablement, observerStatus: result.observerStatus)
         }
         if result.reason == "secure-input-active" || result.reason == "secure-input-indicated" {
@@ -1452,17 +1501,10 @@ public final class CollectorEngine {
             deduplicator.clearSnapshots()
             let reason = result.reason ?? "read-error"
             if reason == "policy-boundary" && result.diagnostic?.code == .browserExcluded {
-                // Seal the prior application/worker epoch cleanly (retiring any
-                // input-bearing session worker via ACK handshake rather than SIGKILL
-                // on the next epoch mismatch) so a missed NSWorkspace activation into
-                // an Incognito browser cannot let clicks falsely switch off the prior
-                // app and clear suppression.
-                let due = nextRead
-                boundary("policy-boundary", endInput: false, retireInput: ticket.policy.inputText == true)
-                privateWindowActivitySuppressed = true
-                nextRead = due
-                observation(WireEnvelopeBuilder.contextChangedPayload(reason: "focus-unavailable"))
-                gap("policy-boundary", diagnostic: result.diagnostic, providerApplicationId: providerAppId)
+                handleBrowserExcluded(
+                    retireInput: ticket.policy.inputText == true,
+                    nextReadDue: clock.monotonicMs + reconciliationSpacing
+                )
                 return
             }
             if isVerifiedNonPrivateResult(result, policy: ticket.policy, ticket: ticket) {
@@ -1801,12 +1843,7 @@ public final class CollectorEngine {
         }
         if response.privateWindowBlocked == true || response.diagnostic?.code == .browserExcluded {
             let due = nextRead ?? (clock.monotonicMs + reconciliationSpacing)
-            boundary("policy-boundary", endInput: false, retireInput: ticket.policy.inputText == true)
-            guard lifecycle.isRunning else { return }
-            privateWindowActivitySuppressed = true
-            nextRead = due
-            observation(WireEnvelopeBuilder.contextChangedPayload(reason: "focus-unavailable"))
-            gap("policy-boundary", diagnostic: ReadDiagnostic(code: .browserExcluded), providerApplicationId: nil)
+            handleBrowserExcluded(retireInput: ticket.policy.inputText == true, nextReadDue: due)
             return
         }
         if response.surfaceFailure == .securityExcluded
@@ -2149,6 +2186,7 @@ public final class CollectorEngine {
     // MARK: - Unavailable & Observation Helpers
 
     private func reportUnavailable(_ result: ReadResult, unresolved: String, gapReason: String, providerApplicationId: String?) {
+        browserExcludedReportedEpoch = nil
         // Compare before advancing a real unresolved boundary. Otherwise our own
         // per-poll focusGeneration increment would manufacture a state change.
         if deduplicator.isDuplicateUnavailable(
@@ -2187,7 +2225,10 @@ public final class CollectorEngine {
     }
 
     private func observation(_ payload: JSONValue, eventTime: Int64? = nil, eventTarget: JSONValue? = nil, eventStamp: JSONValue? = nil, preservingUnavailableState: Bool = false) {
-        if !preservingUnavailableState { deduplicator.clearUnavailable() }
+        if !preservingUnavailableState {
+            deduplicator.clearUnavailable()
+            browserExcludedReportedEpoch = nil
+        }
         seq += 1
         let message = WireEnvelopeBuilder.observationMessage(
             instanceId: instanceId,

@@ -935,4 +935,192 @@ final class EngineRefactorTests: XCTestCase {
         ))
         XCTAssertEqual(inputHarness.env.retireCalls, retiresBefore + 1, "Private browser boundary must retire input-bearing session worker cleanly")
     }
+
+    func testRepeatedBrowserExcludedCoalescesWithinEpochPreservesSuppressionAndResetsOnBoundaries() throws {
+        let h = Harness(fixture: false)
+        h.env.inputAvailable = true
+        let policy = CapturePolicy(
+            enabled: true,
+            inputActivity: true,
+            sampleIntervalMs: 1_000,
+            allowedApplicationIds: [],
+            applicationScope: "denylist",
+            allowBrowserContent: true,
+            captureScope: "window",
+            inputText: true,
+            menuActions: true
+        )
+        h.engine.receive(.object([
+            "protocolVersion": j(1), "type": .string("configure"), "requestId": .string("cfg"),
+            "ownerId": .string("owner"), "instanceId": .string("instance"), "policyRevision": j(1),
+            "policy": try JSONValue.parse(JSONEncoder().encode(policy)),
+        ]))
+        h.control("start", lease: 30_000)
+        h.clock.advance(51); h.engine.tick()
+
+        let chrome = ApplicationIdentity(applicationId: "com.google.Chrome", processId: 101, processStartTime: "birth-chrome")
+        let firefox = ApplicationIdentity(applicationId: "org.mozilla.firefox", processId: 202, processStartTime: "birth-firefox")
+        let browserExcludedGaps = {
+            h.frames.filter {
+                $0["payload"]?["kind"] == .string("gap")
+                    && $0["payload"]?["diagnostic"]?["code"] == .string("browser-excluded")
+            }
+        }
+        let contextCount = { h.frames.filter { $0["payload"]?["kind"] == .string("context.changed") }.count }
+        let activityCount = { h.frames.filter { $0["payload"]?["kind"] == .string("input.activity") }.count }
+
+        func makeBrowserExcluded(_ ticket: ReadTicket) -> ReadResult {
+            ReadResult(
+                token: ticket.token,
+                reason: "policy-boundary",
+                diagnostic: ReadDiagnostic(code: .browserExcluded),
+                captureStartMs: h.clock.unixMs,
+                captureEndMs: h.clock.unixMs
+            )
+        }
+
+        // 1. First private browser detection seals epoch, retires worker, and emits 1 context.changed + 1 gap.
+        let epochBefore = h.engine.captureEpoch
+        let retiresBefore = h.env.retireCalls
+        h.engine.complete(makeBrowserExcluded(try XCTUnwrap(h.env.launched.last)))
+        XCTAssertGreaterThan(h.engine.captureEpoch, epochBefore)
+        XCTAssertEqual(h.env.retireCalls, retiresBefore + 1)
+        XCTAssertEqual(browserExcludedGaps().count, 1)
+        XCTAssertEqual(contextCount(), 1)
+        XCTAssertNil(browserExcludedGaps().last?["payload"]?["providerApplicationId"])
+
+        // 2. Subsequent consecutive browser-excluded polls coalesce with zero epoch bump,
+        // zero worker retirement churn, zero duplicate frames, and sustained input.activity suppression.
+        let latchedEpoch = h.engine.captureEpoch
+        let latchedStamp = h.engine.stamp
+        let latchedRetires = h.env.retireCalls
+        let latchedCancels = h.env.cancelCalls
+        let latchedFrames = h.frames
+        let launchedBeforeLoop = h.env.launched.count
+
+        for _ in 0..<3 {
+            h.engine.inputActivity(InputActivitySample(application: chrome, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+            h.clock.advance(1_000); h.engine.tick()
+            h.engine.complete(makeBrowserExcluded(try XCTUnwrap(h.env.launched.last)))
+            XCTAssertEqual(h.engine.nextWakeDeadlineMs, h.clock.monotonicMs + 1_000, "Latched browser-excluded must stay on base reconciliationSpacing")
+        }
+        XCTAssertEqual(h.env.launched.count, launchedBeforeLoop + 3)
+        XCTAssertEqual(h.engine.captureEpoch, latchedEpoch, "Repeated browser-excluded must not bump captureEpoch")
+        XCTAssertEqual(h.engine.stamp, latchedStamp)
+        XCTAssertEqual(h.env.retireCalls, latchedRetires, "Repeated browser-excluded must not churn worker retirements")
+        XCTAssertEqual(h.env.cancelCalls, latchedCancels)
+        XCTAssertEqual(h.frames, latchedFrames, "Repeated browser-excluded must not emit duplicate context.changed or gap frames")
+        XCTAssertEqual(activityCount(), 0, "input.activity must stay suppressed while latched")
+
+        // Even after workerSubmitDirty (fast-only), active menuTracking, and enablement payload,
+        // latched browser-excluded clears menu tracking & diagnostics and stays on 1s reconciliationSpacing.
+        h.engine.workerMenuTracking(true)
+        h.engine.workerSubmitDirty()
+        h.engine.tick()
+        // While menuTracking is active, tick() defers dispatch; simulate an already-in-flight read instead.
+        h.engine.workerMenuTracking(false)
+        h.clock.advance(10); h.engine.tick()
+        h.engine.workerMenuTracking(true)
+        var fastExcluded = makeBrowserExcluded(try XCTUnwrap(h.env.launched.last))
+        fastExcluded.enablement = AXEnablementResult(status: .enabled, attribute: .manual)
+        h.engine.complete(fastExcluded)
+        XCTAssertEqual(h.engine.nextWakeDeadlineMs, h.clock.monotonicMs + 1_000, "Latched browser-excluded must clear menuTrackingUntilMs and stay on 1s schedule")
+        XCTAssertEqual(h.frames, latchedFrames)
+        h.control("heartbeat", lease: 30_000)
+        XCTAssertNil(h.frames.last?["captureDiagnostics"])
+
+        // 3. reportBackpressure() breaks the latch so the next browser-excluded reports cleanly.
+        h.engine.reportBackpressure()
+        h.clock.advance(1_000); h.engine.tick()
+        h.engine.complete(makeBrowserExcluded(try XCTUnwrap(h.env.launched.last)))
+        XCTAssertEqual(browserExcludedGaps().count, 2)
+
+        // 4. Intervening application-unavailable breaks the latch so returning to browser-excluded reports cleanly.
+        h.clock.advance(1_000); h.engine.tick()
+        h.engine.complete(ReadResult(
+            token: try XCTUnwrap(h.env.launched.last).token,
+            reason: "policy-boundary",
+            diagnostic: ReadDiagnostic(code: .applicationUnavailable),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        ))
+        h.clock.advance(1_000); h.engine.tick()
+        h.engine.complete(makeBrowserExcluded(try XCTUnwrap(h.env.launched.last)))
+        XCTAssertEqual(browserExcludedGaps().count, 3)
+
+        // 5. session-app-changed while latched keeps privateWindowActivitySuppressed fail-closed
+        // across the full 1s bucket boundary (not a short 51ms sub-bucket wait) until the new app
+        // is verified, AND clears the latch so another private browser reports freshly.
+        h.clock.advance(1_000); h.engine.tick()
+        h.env.workerReady = false // Simulate session worker retiring during app-switch handshake.
+        h.engine.complete(ReadResult(
+            token: try XCTUnwrap(h.env.launched.last).token,
+            reason: "session-app-changed",
+            diagnostic: ReadDiagnostic(code: .focusChanged),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        ))
+        h.engine.inputActivity(InputActivitySample(application: firefox, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(1_000); h.engine.tick()
+        XCTAssertEqual(activityCount(), 0, "session-app-changed from private window must stay fail-closed past bucket intervalEndMs until verified")
+        h.env.workerReady = true
+        h.engine.tick()
+        h.engine.complete(makeBrowserExcluded(try XCTUnwrap(h.env.launched.last)))
+        XCTAssertEqual(browserExcludedGaps().count, 4)
+
+        // 6. Synchronous re-entrancy pausing inside context.changed emit must suppress the trailing browser-excluded gap.
+        let pauseOnEmitHarness = Harness(fixture: false)
+        pauseOnEmitHarness.env.inputAvailable = true
+        pauseOnEmitHarness.engine.receive(.object([
+            "protocolVersion": j(1), "type": .string("configure"), "requestId": .string("cfg"),
+            "ownerId": .string("owner"), "instanceId": .string("instance"), "policyRevision": j(1),
+            "policy": try JSONValue.parse(JSONEncoder().encode(policy)),
+        ]))
+        pauseOnEmitHarness.control("start", lease: 30_000)
+        pauseOnEmitHarness.clock.advance(51); pauseOnEmitHarness.engine.tick()
+        let baseEmit = pauseOnEmitHarness.engine.emit
+        var pausedDuringEmit = false
+        pauseOnEmitHarness.engine.emit = { frame in
+            baseEmit(frame)
+            if !pausedDuringEmit, frame["payload"]?["kind"] == .string("context.changed") {
+                pausedDuringEmit = true
+                pauseOnEmitHarness.control("pause", lease: 30_000)
+            }
+        }
+        pauseOnEmitHarness.engine.complete(ReadResult(
+            token: try XCTUnwrap(pauseOnEmitHarness.env.launched.last).token,
+            reason: "policy-boundary",
+            diagnostic: ReadDiagnostic(code: .browserExcluded),
+            captureStartMs: pauseOnEmitHarness.clock.unixMs,
+            captureEndMs: pauseOnEmitHarness.clock.unixMs
+        ))
+        XCTAssertTrue(pausedDuringEmit)
+        XCTAssertEqual(pauseOnEmitHarness.engine.state, "paused")
+        let orphanedGaps = pauseOnEmitHarness.frames.filter { $0["payload"]?["kind"] == .string("gap") }
+        XCTAssertTrue(orphanedGaps.isEmpty, "Pause during context.changed emit must not emit an orphaned trailing browser-excluded gap")
+
+        // 7. Returning to a verified normal browser clears both suppression and latch; re-entering private reports again.
+        h.clock.advance(1_000); h.engine.tick()
+        var normalChrome = ReadResult(
+            token: try XCTUnwrap(h.env.launched.last).token,
+            application: chrome,
+            text: TextRead(text: "normal", source: "ax.range", totalLength: 6, complete: true, missingReasons: []),
+            captureStartMs: h.clock.unixMs,
+            captureEndMs: h.clock.unixMs
+        )
+        normalChrome.privateState = "user-authorized"
+        normalChrome.nonPrivateWindowVerified = true
+        h.engine.complete(normalChrome)
+        h.engine.inputActivity(InputActivitySample(application: chrome, category: .pointerRelease, callbackTimeMs: h.clock.unixMs))
+        h.clock.advance(1_000); h.engine.tick()
+        XCTAssertEqual(activityCount(), 1)
+        h.engine.complete(makeBrowserExcluded(try XCTUnwrap(h.env.launched.last)))
+        XCTAssertEqual(browserExcludedGaps().count, 5)
+
+        // 8. Fresh desktop lock during a latched browser-excluded poll is never masked by coalescing.
+        h.clock.advance(1_000); h.engine.tick()
+        h.env.desktop = .locked
+        h.engine.complete(makeBrowserExcluded(try XCTUnwrap(h.env.launched.last)))
+        XCTAssertEqual(h.engine.state, "paused")
+    }
 }
