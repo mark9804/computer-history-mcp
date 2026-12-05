@@ -909,6 +909,28 @@ final class DualWorkerEngineTests: XCTestCase {
             h.clock.advance(1_000)
             h.engine.tick()
             XCTAssertEqual(h.env.launched.count, 3, "privateWindowBlocked with outstanding Pipe A read must not stall nextRead")
+
+            // Subsequent Pipe A browser-excluded poll in the same sealed epoch coalesces cleanly.
+            let epochAfterSurfaceBlock = h.engine.captureEpoch
+            let gapsAfterSurfaceBlock = h.gapFrames.count
+            let contextsAfterSurfaceBlock = h.contextFrames.count
+            let retiresAfterSurfaceBlock = h.env.retireCalls
+            h.engine.complete(ReadResult(
+                token: try XCTUnwrap(h.env.launched.last).token,
+                reason: "policy-boundary",
+                diagnostic: ReadDiagnostic(code: .browserExcluded),
+                captureStartMs: h.clock.unixMs,
+                captureEndMs: h.clock.unixMs
+            ))
+            XCTAssertEqual(h.engine.captureEpoch, epochAfterSurfaceBlock)
+            XCTAssertEqual(h.gapFrames.count, gapsAfterSurfaceBlock)
+            XCTAssertEqual(h.contextFrames.count, contextsAfterSurfaceBlock)
+            XCTAssertEqual(h.env.retireCalls, retiresAfterSurfaceBlock)
+
+            // Polling stays alive after coalescing the Pipe A browser-excluded reply.
+            h.clock.advance(1_000)
+            h.engine.tick()
+            XCTAssertEqual(h.env.launched.count, 4)
         }
 
         // Subcase 2: application-excluded from SurfaceReadWorker seals epoch silently with zero attributed gap.

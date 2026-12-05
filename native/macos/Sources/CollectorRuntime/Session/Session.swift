@@ -139,6 +139,12 @@ final class AXWorkerSession {
 
     func invalidateReadFailure(_ code: ReadDiagnostic.Code?, reason: String? = nil) {
         input?.invalidate(); currentInputContext = nil
+        if code == .browserExcluded || code == .secureField {
+            // Detach any active AXObserver locally without blocking IPC so a
+            // reused session worker never receives dirty/menu callbacks from a
+            // private browser window or sensitive field.
+            sessionObserver.remove(deadline: clock.monotonicMs)
+        }
         if reason == "policy-boundary" || reason == "focus-unavailable" ||
            code == .applicationUnavailable || code == .browserExcluded {
             // Collector discards its Worker identity on these negative replies.
@@ -398,6 +404,7 @@ final class AXWorkerSession {
             if !accepted { baseline.reset(); nodeMap.reset(); invalidatedFocus = true }
         }
         func failure(_ reason: String, _ code: ReadDiagnostic.Code) -> ReadResult {
+            invalidateReadFailure(code, reason: reason)
             var result = ReadResult(token: ticket.token, reason: reason, diagnostic: .init(code: code), captureStartMs: started, captureEndMs: max(started, clock.unixMs))
             result.enablement = enablement
             Self.recordSurfaceFailureForReadError(provider: provider, code: code, surfaceAttempted: surfaceAttempted)
