@@ -1,7 +1,15 @@
 import * as React from 'react';
-import type { PermissionGrantState, PermissionStatus, ServiceLifecycleState, ServiceStatus } from '../../shared/api-types.ts';
+import type {
+  PermissionGrantState,
+  PermissionStatus,
+  ServiceLifecycleState,
+  ServiceStatus,
+  StorageInitPhase,
+  StorageInitProgress,
+} from '../../shared/api-types.ts';
 import { formatBytes, formatDurationDays, formatTime } from '../format.ts';
 import type { MessageKey, Translate } from '../i18n.ts';
+import { computeInitProgressView, INITIAL_KEY_PROGRESS } from '../init-progress.ts';
 import { Button } from '../ui.tsx';
 
 type OverviewTabProps = {
@@ -9,6 +17,8 @@ type OverviewTabProps = {
   permissions: PermissionStatus;
   dataRoot: string;
   busy: boolean;
+  initializingKey: boolean;
+  initProgress: StorageInitProgress | null;
   t: Translate;
   onInitKey: () => void;
   onStart: () => void;
@@ -53,11 +63,20 @@ const DESKTOP_KEY: Record<PermissionStatus['desktopStatus'], MessageKey> = {
   unknown: 'unknown',
 };
 
+const INIT_PHASE_KEY: Record<StorageInitPhase, MessageKey> = {
+  key: 'initPhase_key',
+  scanning: 'initPhase_scanning',
+  loading: 'initPhase_loading',
+  evicting: 'initPhase_evicting',
+};
+
 export function OverviewTab({
   status,
   permissions,
   dataRoot,
   busy,
+  initializingKey,
+  initProgress,
   t,
   onInitKey,
   onStart,
@@ -71,6 +90,10 @@ export function OverviewTab({
   const storage = status.storage;
   const collector = status.collector;
   const isMac = permissions.platform === 'darwin' || status.platform === 'darwin';
+  const activeInitProgress = initializingKey
+    ? initProgress ?? INITIAL_KEY_PROGRESS
+    : status.storageInitProgress ?? null;
+  const initView = activeInitProgress ? computeInitProgressView(activeInitProgress) : null;
 
   return (
     <div>
@@ -104,8 +127,8 @@ export function OverviewTab({
 
           <div className="chmcp-actions">
             {status.state === 'not-initialized' ? (
-              <Button variant="primary" disabled={busy} onClick={onInitKey}>
-                {t('initKey')}
+              <Button variant="primary" disabled={busy || activeInitProgress !== null} onClick={onInitKey}>
+                {initializingKey || activeInitProgress !== null ? t('initializingKey') : t('initKey')}
               </Button>
             ) : null}
             {(status.state === 'stopped' || status.state === 'failed') ? (
@@ -134,6 +157,43 @@ export function OverviewTab({
               </Button>
             ) : null}
           </div>
+
+          {activeInitProgress && initView ? (
+            <div className="chmcp-init-progress">
+              <div className="chmcp-init-progress-head">
+                <span aria-live="polite">{t(INIT_PHASE_KEY[initView.phase])}</span>
+                {initView.percent !== null ? (
+                  <span className="chmcp-init-progress-pct">{initView.percent}%</span>
+                ) : null}
+              </div>
+              <div
+                className="chmcp-progress-track"
+                role="progressbar"
+                aria-label={t('initProgressAria')}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={initView.percent ?? undefined}
+              >
+                <div
+                  className={
+                    initView.indeterminate
+                      ? 'chmcp-progress-fill chmcp-progress-fill--indeterminate'
+                      : 'chmcp-progress-fill'
+                  }
+                  style={initView.indeterminate ? undefined : { width: `${initView.percent ?? 0}%` }}
+                />
+              </div>
+              {activeInitProgress.segmentsTotal > 0 ? (
+                <p className="chmcp-muted chmcp-init-progress-meta">
+                  {activeInitProgress.segmentsLoaded} / {activeInitProgress.segmentsTotal}{' '}
+                  {t('initSegmentsUnit')}
+                  {activeInitProgress.bytesTotal > 0
+                    ? ` (${formatBytes(activeInitProgress.bytesLoaded)} / ${formatBytes(activeInitProgress.bytesTotal)})`
+                    : ''}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
         </section>
 
         <section className="chmcp-card">

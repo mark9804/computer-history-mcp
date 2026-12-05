@@ -72,6 +72,16 @@ export interface StorageRecordCounts {
   gapException: number;
 }
 
+export type StorageInitPhase = 'key' | 'scanning' | 'loading' | 'evicting';
+
+export interface StorageInitProgress {
+  phase: StorageInitPhase;
+  segmentsLoaded: number;
+  segmentsTotal: number;
+  bytesLoaded: number;
+  bytesTotal: number;
+}
+
 export interface StorageStatusSummary {
   state: 'open' | 'closed' | 'failed';
   storeId: string;
@@ -131,6 +141,7 @@ export interface ServiceStatus {
   activeScope: NormalizedCaptureStartOptions | null;
   mandatoryExcludedApplicationIds: string[];
   storage: StorageStatusSummary | null;
+  storageInitProgress?: StorageInitProgress | null;
   collector: CollectorStatusSummary | null;
   adapters: AdapterSummary[];
 }

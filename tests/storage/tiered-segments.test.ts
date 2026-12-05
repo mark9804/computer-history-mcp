@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,7 @@ import {
   SegmentStore,
   StorageError,
 } from '../../src/storage/index.ts';
+import type { SegmentOpenProgress } from '../../src/storage/index.ts';
 import { formatBytes } from '../../src/web/format.ts';
 
 const BASE_TIME = 1_750_000_000_000;
@@ -442,4 +443,245 @@ test('post-open tampering of a cold segment fails closed with invalid-store on c
   } finally {
     await store.close();
   }
+});
+
+test('SegmentStore.open emits monotonic onProgress phases, isolates throwing observers, and validates option type', async (t) => {
+  const env = await createTempEnv(t);
+  let now = BASE_TIME;
+
+  // Invalid onProgress type must fail closed with invalid-input.
+  await assert.rejects(
+    SegmentStore.open({
+      root: env.root,
+      keyProvider: env.keyProvider,
+      onProgress: 'not-a-fn' as unknown as (p: SegmentOpenProgress) => void,
+    }),
+    expectCode('invalid-input'),
+  );
+
+  // Brand-new empty store emits scanning(0/0) -> evicting(0/0).
+  const emptyEvents: SegmentOpenProgress[] = [];
+  const store = await SegmentStore.open({
+    root: env.root,
+    keyProvider: env.keyProvider,
+    maxSegmentBytes: 1800,
+    hotCacheMaxSegments: 2,
+    clock: () => now,
+    onProgress: (p) => emptyEvents.push({ ...p }),
+  });
+
+  let expectedSegmentCount = 0;
+  try {
+    assert.deepEqual(
+      emptyEvents.map((e) => e.phase),
+      ['scanning', 'evicting'],
+    );
+    assert.equal(emptyEvents[0]!.segmentsTotal, 0);
+    assert.equal(emptyEvents[1]!.bytesTotal, 0);
+
+    const pad = 'P'.repeat(600);
+    for (let seq = 1; seq <= 8; seq++) {
+      now = BASE_TIME + seq * 1000;
+      await store.append(makeTextObs(seq, `progress-${seq}-${pad}`, now));
+    }
+    expectedSegmentCount = store.status().segments;
+    assert.ok(expectedSegmentCount >= 5, `expected >= 5 segments, got ${expectedSegmentCount}`);
+  } finally {
+    await store.close();
+  }
+
+  // Reopen multi-segment store and verify strict phase order + monotonic byte/segment counts.
+  const events: SegmentOpenProgress[] = [];
+  const reopened = await SegmentStore.open({
+    root: env.root,
+    keyProvider: env.keyProvider,
+    maxSegmentBytes: 1800,
+    hotCacheMaxSegments: 2,
+    clock: () => now,
+    onProgress: (p) => events.push({ ...p }),
+  });
+  try {
+    assert.equal(events[0]?.phase, 'scanning');
+    assert.equal(events[0]?.segmentsTotal, expectedSegmentCount);
+    assert.equal(events[events.length - 1]?.phase, 'evicting');
+
+    const loadingEvents = events.filter((e) => e.phase === 'loading');
+    assert.equal(loadingEvents.length, expectedSegmentCount + 1);
+    assert.equal(loadingEvents[0]?.segmentsLoaded, 0);
+    assert.equal(loadingEvents[0]?.bytesLoaded, 0);
+    assert.ok((loadingEvents[0]?.bytesTotal ?? 0) > 0);
+
+    const totalBytes = loadingEvents[0]!.bytesTotal;
+    for (let i = 1; i < loadingEvents.length; i++) {
+      const prev = loadingEvents[i - 1]!;
+      const cur = loadingEvents[i]!;
+      assert.equal(cur.segmentsLoaded, i);
+      assert.equal(cur.segmentsTotal, expectedSegmentCount);
+      assert.equal(cur.bytesTotal, totalBytes);
+      assert.ok(cur.bytesLoaded >= prev.bytesLoaded);
+      assert.ok(cur.bytesLoaded <= totalBytes);
+    }
+    const lastLoad = loadingEvents[loadingEvents.length - 1]!;
+    assert.equal(lastLoad.segmentsLoaded, expectedSegmentCount);
+    assert.equal(lastLoad.bytesLoaded, totalBytes);
+
+    const evictEvent = events[events.length - 1]!;
+    assert.equal(evictEvent.segmentsLoaded, expectedSegmentCount);
+    assert.equal(evictEvent.bytesLoaded, totalBytes);
+  } finally {
+    await reopened.close();
+  }
+
+  // Throwing observer must not abort store open.
+  const resilient = await SegmentStore.open({
+    root: env.root,
+    keyProvider: env.keyProvider,
+    maxSegmentBytes: 1800,
+    hotCacheMaxSegments: 2,
+    clock: () => now,
+    onProgress: () => {
+      throw new Error('observer-boom');
+    },
+  });
+  try {
+    assert.equal(resilient.status().records, 8);
+  } finally {
+    await resilient.close();
+  }
+
+  // Short tail-healed segment still reports complete monotonic progress.
+  const tailSeq = expectedSegmentCount + 1;
+  await writeFile(join(env.root, `seg-${String(tailSeq).padStart(8, '0')}.cah`), Buffer.alloc(12, 0), {
+    mode: 0o600,
+  });
+  const healedEvents: SegmentOpenProgress[] = [];
+  const healed = await SegmentStore.open({
+    root: env.root,
+    keyProvider: env.keyProvider,
+    maxSegmentBytes: 1800,
+    hotCacheMaxSegments: 2,
+    clock: () => now,
+    onProgress: (p) => healedEvents.push({ ...p }),
+  });
+  try {
+    const lastEvict = healedEvents[healedEvents.length - 1]!;
+    assert.equal(lastEvict.phase, 'evicting');
+    assert.equal(lastEvict.segmentsLoaded, expectedSegmentCount + 1);
+    assert.equal(lastEvict.segmentsTotal, expectedSegmentCount + 1);
+    assert.equal(lastEvict.bytesLoaded, lastEvict.bytesTotal);
+    assert.equal(healed.status().records, 8);
+  } finally {
+    await healed.close();
+  }
+});
+
+test('SegmentStore.open rejects duplicate textSnapshot.snapshotId across cold segments', async (t) => {
+  const env = await createTempEnv(t);
+  let now = BASE_TIME;
+  const store = await SegmentStore.open({
+    root: env.root,
+    keyProvider: env.keyProvider,
+    maxSegmentBytes: 1800,
+    hotCacheMaxSegments: 1,
+    clock: () => now,
+  });
+
+  let storeId = '';
+  let nextSegSeq = 0;
+  try {
+    const pad = 'D'.repeat(600);
+    for (let seq = 1; seq <= 4; seq++) {
+      now = BASE_TIME + seq * 1000;
+      await store.append(makeTextObs(seq, `dup-check-${seq}-${pad}`, now));
+    }
+    storeId = store.storeId;
+    nextSegSeq = store.status().segments + 1;
+    assert.ok(nextSegSeq >= 4);
+  } finally {
+    await store.close();
+  }
+
+  // Forge an authenticated extra segment whose textSnapshot.snapshotId duplicates seq=1 from cold seg-1.
+  const rawKey = await env.keyProvider.readKey();
+  assert.ok(rawKey);
+  const key = Buffer.from(rawKey);
+  const dupObs = makeTextObs(99, 'duplicate-snapshot-id-body', now + 5000, {
+    snapshotId: 'snap-inst-tiered-1',
+  });
+  const frameObj = {
+    version: 1,
+    inputHash: createHash('sha256').update(JSON.stringify(dupObs)).digest('hex'),
+    receivedAtMs: now + 5000,
+    record: dupObs,
+  };
+  const plain = Buffer.from(JSON.stringify(frameObj), 'utf8');
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, nonce);
+  cipher.setAAD(Buffer.from(`${storeId}:${nextSegSeq}:0`, 'utf8'));
+  const ct = Buffer.concat([cipher.update(plain), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const lenHeader = Buffer.alloc(4);
+  lenHeader.writeUInt32BE(nonce.length + ct.length + tag.length, 0);
+
+  const segHeader = Buffer.alloc(32, 0);
+  Buffer.from('CAHS\x01', 'binary').copy(segHeader, 0);
+  segHeader.writeBigUInt64BE(BigInt(nextSegSeq), 8);
+  segHeader.writeBigUInt64BE(BigInt(now + 5000), 16);
+
+  await writeFile(
+    join(env.root, `seg-${String(nextSegSeq).padStart(8, '0')}.cah`),
+    Buffer.concat([segHeader, lenHeader, nonce, ct, tag]),
+    { mode: 0o600 },
+  );
+
+  await assert.rejects(
+    SegmentStore.open({
+      root: env.root,
+      keyProvider: env.keyProvider,
+      maxSegmentBytes: 1800,
+      hotCacheMaxSegments: 1,
+      clock: () => now + 6000,
+    }),
+    expectCode('invalid-store'),
+  );
+});
+
+test('SegmentStore.open drains in-flight prefetched read cleanly when an earlier segment is corrupted', async (t) => {
+  const env = await createTempEnv(t);
+  let now = BASE_TIME;
+  const store = await SegmentStore.open({
+    root: env.root,
+    keyProvider: env.keyProvider,
+    maxSegmentBytes: 1800,
+    hotCacheMaxSegments: 2,
+    clock: () => now,
+  });
+
+  try {
+    const pad = 'C'.repeat(600);
+    for (let seq = 1; seq <= 6; seq++) {
+      now = BASE_TIME + seq * 1000;
+      await store.append(makeTextObs(seq, `mid-corrupt-${seq}-${pad}`, now));
+    }
+    assert.ok(store.status().segments >= 4);
+  } finally {
+    await store.close();
+  }
+
+  // Corrupt middle segment 2 while segments 3+ exist and will be prefetched during #load().
+  const seg2Path = join(env.root, 'seg-00000002.cah');
+  const raw = Buffer.from(await readFile(seg2Path));
+  raw[raw.length - 1] = (raw[raw.length - 1] ?? 0) ^ 0xff;
+  await writeFile(seg2Path, raw, { mode: 0o600 });
+
+  await assert.rejects(
+    SegmentStore.open({
+      root: env.root,
+      keyProvider: env.keyProvider,
+      maxSegmentBytes: 1800,
+      hotCacheMaxSegments: 2,
+      clock: () => now + 1000,
+    }),
+    expectCode('invalid-store'),
+  );
 });

@@ -10,6 +10,7 @@ import type {
   PermissionStatus,
   ServiceStatus,
   StdioLauncherSpec,
+  StorageInitProgress,
 } from '../shared/api-types.ts';
 import { defaultCaptureStartOptions } from '../shared/app-policy.ts';
 import type { Observation } from '../shared/protocol/generated.ts';
@@ -26,6 +27,7 @@ import {
 } from './auto-refresh.ts';
 import { formatClockTime } from './format.ts';
 import { createTranslator, initialLanguage, persistLanguage, type Language, type MessageKey } from './i18n.ts';
+import { INITIAL_KEY_PROGRESS } from './init-progress.ts';
 import { mergeLayoutPages } from './layout-visual.ts';
 import { HistoryTab } from './tabs/history-tab.tsx';
 import { McpTab } from './tabs/mcp-tab.tsx';
@@ -63,6 +65,8 @@ export function App() {
 
   const [tab, setTab] = React.useState<TabKey>('overview');
   const [busy, setBusy] = React.useState(false);
+  const [initializingKey, setInitializingKey] = React.useState(false);
+  const [initProgress, setInitProgress] = React.useState<StorageInitProgress | null>(null);
   const [notice, setNotice] = React.useState<Notice | null>(null);
   const [autoRefreshMs, setAutoRefreshMs] = React.useState<AutoRefreshIntervalMs>(initialAutoRefreshMs);
   const [lastUpdatedAtMs, setLastUpdatedAtMs] = React.useState<number | null>(null);
@@ -94,6 +98,7 @@ export function App() {
   const inspectorEpochRef = React.useRef(0);
   const pendingActionsRef = React.useRef(0);
   const lastHistoryWatermarkRef = React.useRef<string | null>(null);
+  const initPollStopRef = React.useRef<(() => void) | null>(null);
 
   const beginBusy = React.useCallback(() => {
     pendingActionsRef.current += 1;
@@ -111,8 +116,12 @@ export function App() {
     sessionEpochRef.current += 1;
     syncEpochRef.current += 1;
     inspectorEpochRef.current += 1;
+    initPollStopRef.current?.();
+    initPollStopRef.current = null;
     clearAdminToken();
     setAuthenticated(false);
+    setInitializingKey(false);
+    setInitProgress(null);
     setStatus(null);
     setPermissions(null);
     setLastUpdatedAtMs(null);
@@ -301,6 +310,13 @@ export function App() {
     void refreshAll(false);
   }, [refreshAll]);
 
+  React.useEffect(() => {
+    return () => {
+      initPollStopRef.current?.();
+      initPollStopRef.current = null;
+    };
+  }, []);
+
   const readyForPolling = authenticated && status !== null && permissions !== null && autoRefreshMs > 0;
   React.useEffect(() => {
     if (!readyForPolling) return;
@@ -355,6 +371,63 @@ export function App() {
     if (parsed === null) return;
     setAutoRefreshMs(parsed);
     persistAutoRefreshMs(parsed);
+  };
+
+  const handleInitKey = () => {
+    if (initPollStopRef.current !== null) return;
+    void runAction(async (isCurrentSession) => {
+      setInitializingKey(true);
+      setInitProgress(INITIAL_KEY_PROGRESS);
+      let stopped = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const stopPolling = () => {
+        stopped = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+      initPollStopRef.current = stopPolling;
+
+      const schedulePoll = () => {
+        if (stopped || !isCurrentSession()) return;
+        timer = setTimeout(() => {
+          timer = null;
+          if (stopped || !isCurrentSession()) return;
+          void api
+            .getStatus({ includePermissions: false })
+            .then((res) => {
+              if (stopped || !isCurrentSession()) return;
+              if (res.status.storageInitProgress) {
+                setInitProgress(res.status.storageInitProgress);
+              }
+            })
+            .catch(() => {
+              // Best-effort progress poll; primary error handling belongs to initializeKey().
+            })
+            .finally(() => {
+              schedulePoll();
+            });
+        }, 250);
+      };
+      schedulePoll();
+
+      try {
+        const nextStatus = await api.initializeKey();
+        if (!isCurrentSession()) return;
+        setStatus(nextStatus);
+        setLastUpdatedAtMs(Date.now());
+      } finally {
+        stopPolling();
+        if (initPollStopRef.current === stopPolling) {
+          initPollStopRef.current = null;
+          if (isCurrentSession()) {
+            setInitializingKey(false);
+            setInitProgress(null);
+          }
+        }
+      }
+    });
   };
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -504,13 +577,10 @@ export function App() {
               permissions={permissions}
               dataRoot={dataRoot}
               busy={busy}
+              initializingKey={initializingKey}
+              initProgress={initProgress}
               t={t}
-              onInitKey={() =>
-                void runAction(async () => {
-                  setStatus(await api.initializeKey());
-                  setLastUpdatedAtMs(Date.now());
-                })
-              }
+              onInitKey={handleInitKey}
               onStart={() =>
                 void runAction(async () => {
                   setStatus(await api.startCapture(draftScope));

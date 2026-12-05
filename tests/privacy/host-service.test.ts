@@ -311,3 +311,98 @@ test('HistoryService exposes built-in adapters, defaults debugTrace to false, an
     await service.close();
   }
 });
+
+test('HistoryService exposes live storageInitProgress during initializeKey and clears it on success and failure', async (t) => {
+  const base = await makeTempDir(t);
+  const dataRoot = join(base, 'progress-data');
+  const backingKey = new MemoryKeyProvider();
+  const keyBytes = await backingKey.getOrCreateKey();
+
+  // Seed a small multi-segment store first.
+  const recentNow = Date.now();
+  const seeded = await SegmentStore.open({
+    root: dataRoot,
+    keyProvider: backingKey,
+    maxSegmentBytes: 1800,
+    clock: () => recentNow,
+  });
+  for (let seq = 1; seq <= 4; seq++) {
+    await seeded.append(makeCorrelatedObservation('surface', seq, recentNow + seq * 10));
+  }
+  await seeded.close();
+
+  // Controlled key provider that pauses inside getOrCreateKey so status() can observe live init progress.
+  let enteredGetOrCreate!: () => void;
+  const inGetOrCreate = new Promise<void>((resolve) => {
+    enteredGetOrCreate = resolve;
+  });
+  let releaseGetOrCreate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseGetOrCreate = resolve;
+  });
+
+  const gatedProvider = {
+    getOrCreateKey: async () => {
+      enteredGetOrCreate();
+      await gate;
+      return Buffer.from(keyBytes);
+    },
+    readKey: async () => Buffer.from(keyBytes),
+    deleteKey: async () => {},
+  };
+
+  const service = createHistoryService({
+    dataRoot,
+    deviceId: 'dev-progress',
+    keyProvider: gatedProvider,
+    maxSegmentBytes: 1800,
+  });
+
+  try {
+    assert.equal((await service.status()).storageInitProgress, undefined);
+
+    const initPromise = service.initializeKey();
+    await inGetOrCreate;
+
+    // status() is non-blocking even while initializeKey() holds exclusive().
+    const duringKey = await service.status();
+    assert.equal(duringKey.state, 'not-initialized');
+    assert.deepEqual(duringKey.storageInitProgress, {
+      phase: 'key',
+      segmentsLoaded: 0,
+      segmentsTotal: 0,
+      bytesLoaded: 0,
+      bytesTotal: 0,
+    });
+
+    releaseGetOrCreate();
+    const afterInit = await initPromise;
+    assert.equal(afterInit.state, 'stopped');
+    assert.equal(afterInit.storageInitProgress, undefined);
+    assert.equal(afterInit.storage?.records, 4);
+    assert.equal((await service.status()).storageInitProgress, undefined);
+  } finally {
+    await service.close();
+  }
+
+  // Failure path: storageInitProgress must be cleared when key initialization rejects.
+  const failingService = createHistoryService({
+    dataRoot: join(base, 'failing-data'),
+    deviceId: 'dev-fail',
+    keyProvider: {
+      getOrCreateKey: async () => {
+        throw new Error('keychain-denied');
+      },
+      readKey: async () => {
+        throw new Error('keychain-denied');
+      },
+      deleteKey: async () => {},
+    },
+  });
+  try {
+    await assert.rejects(failingService.initializeKey());
+    assert.equal((await failingService.status()).storageInitProgress, undefined);
+  } finally {
+    await failingService.close();
+  }
+});

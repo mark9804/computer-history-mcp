@@ -3,60 +3,354 @@ import { LIMITS } from './generated.ts';
 import type { CapturePolicy, ContentGate, Coverage, InputText, MenuAction, Observation, SelectionSnapshot, SurfaceSnapshot, TextRange, TextSnapshot, WireMessage } from './generated.ts';
 
 type Schema = { $ref?: string; oneOf?: Schema[]; const?: unknown; enum?: unknown[]; type?: string; properties?: Record<string, Schema>; required?: string[]; additionalProperties?: boolean; items?: Schema; minItems?: number; maxItems?: number; minLength?: number; maxLength?: number; 'x-maxUtf16CodeUnits'?: number; minimum?: number; maximum?: number };
+type CheckFn = (value: unknown, depth: number, trustedJson: boolean) => boolean;
+
+interface CompiledProperty {
+  key: string;
+  required: boolean;
+  depthDelta: number;
+  check: CheckFn;
+}
+
+interface CompiledDiscriminator {
+  property: string;
+  branches: Map<string, { node: CompiledSchema; depthDelta: number; check: CheckFn }>;
+}
+interface CompiledSchema {
+  refTarget?: CompiledSchema;
+  oneOf?: CompiledSchema[];
+  discriminator?: CompiledDiscriminator;
+  hasConst: boolean;
+  constValue: unknown;
+  enumSet?: Set<unknown>;
+  type?: string;
+  properties?: Map<string, CompiledSchema>;
+  required?: string[];
+  items?: CompiledSchema;
+  minItems: number;
+  maxItems: number;
+  minLength: number;
+  maxLength: number;
+  maxUtf16?: number;
+  minimum: number;
+  maximum: number;
+  check?: CheckFn;
+}
 export class ProtocolError extends Error {
   readonly code: 'invalid-message' | 'unsupported-version' | 'frame-too-large';
   constructor(code: ProtocolError['code']) { super(code); this.name = 'ProtocolError'; this.code = code; }
 }
 function fail(): never { throw new ProtocolError('invalid-message'); }
-const definitions = schema.$defs as unknown as Record<string, Schema>;
-function validateNode(value: unknown, node: Schema, depth = 0): void {
-  if (depth > LIMITS.maxDepth) fail();
-  if (node.$ref) { const target = definitions[node.$ref.split('/').at(-1)!]; if (!target) fail(); validateNode(value, target, depth + 1); return; }
-  if (node.oneOf) {
-    let matches = 0;
-    for (const branch of node.oneOf) { try { validateNode(value, branch, depth + 1); matches++; } catch (error) { if (!(error instanceof ProtocolError)) throw error; } }
-    if (matches !== 1) fail(); return;
+const APP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
+const AX_ROLE_PATTERN = /^AX[A-Za-z0-9]{1,62}$/;
+const MENU_CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f-\u009f]/;
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const UTF8_ENCODER = new TextEncoder();
+
+const rawDefinitions = schema.$defs as unknown as Record<string, Schema>;
+const compiledDefs = new Map<string, CompiledSchema>();
+
+function compileSchema(node: Schema): CompiledSchema {
+  const compiled: CompiledSchema = {
+    hasConst: 'const' in node,
+    constValue: node.const,
+    minItems: node.minItems ?? 0,
+    maxItems: node.maxItems ?? LIMITS.maxCollectionItems,
+    minLength: node.minLength ?? 0,
+    maxLength: node.maxLength ?? LIMITS.maxTextCodeUnits,
+    minimum: node.minimum ?? -Infinity,
+    maximum: node.maximum ?? Infinity,
+  };
+  if (node.type !== undefined) compiled.type = node.type;
+  if (node['x-maxUtf16CodeUnits'] !== undefined) compiled.maxUtf16 = node['x-maxUtf16CodeUnits'];
+  if (node.enum) compiled.enumSet = new Set(node.enum);
+  if (node.required) compiled.required = node.required;
+  if (node.properties) {
+    const props = new Map<string, CompiledSchema>();
+    for (const [key, child] of Object.entries(node.properties)) {
+      props.set(key, compileSchema(child));
+    }
+    compiled.properties = props;
   }
-  if ('const' in node && value !== node.const) fail();
-  if (node.enum && !node.enum.includes(value)) fail();
+  if (node.items) compiled.items = compileSchema(node.items);
+  if (node.$ref) {
+    const refName = node.$ref.split('/').at(-1)!;
+    compiled.refTarget = compileDef(refName);
+  }
+  if (node.oneOf) {
+    compiled.oneOf = node.oneOf.map(compileSchema);
+    const disc = buildDiscriminator(compiled.oneOf);
+    if (disc) compiled.discriminator = disc;
+  }
+  return compiled;
+}
+
+function compileDef(name: string): CompiledSchema {
+  const existing = compiledDefs.get(name);
+  if (existing) return existing;
+  const raw = rawDefinitions[name];
+  if (!raw) fail();
+  // Insert placeholder before recursing so self-referential $defs remain safe.
+  const placeholder: CompiledSchema = {
+    hasConst: false,
+    constValue: undefined,
+    minItems: 0,
+    maxItems: LIMITS.maxCollectionItems,
+    minLength: 0,
+    maxLength: LIMITS.maxTextCodeUnits,
+    minimum: -Infinity,
+    maximum: Infinity,
+  };
+  compiledDefs.set(name, placeholder);
+  const built = compileSchema(raw);
+  Object.assign(placeholder, built);
+  return placeholder;
+}
+
+function unwrapRef(node: CompiledSchema): { target: CompiledSchema; hops: number } {
+  let current = node;
+  let hops = 0;
+  while (current.refTarget && hops <= LIMITS.maxDepth) {
+    current = current.refTarget;
+    hops++;
+  }
+  return { target: current, hops };
+}
+
+function buildDiscriminator(branches: CompiledSchema[]): CompiledDiscriminator | undefined {
+  if (branches.length < 2) return undefined;
+  const unwrapped = branches.map(unwrapRef);
+  if (unwrapped.some((entry) => entry.target.type !== 'object' || !entry.target.properties || !entry.target.required)) {
+    return undefined;
+  }
+  // Find a required property with a distinct string `const` in every branch.
+  const firstRequired = unwrapped[0]!.target.required!;
+  for (const prop of firstRequired) {
+    const map = new Map<string, { node: CompiledSchema; depthDelta: number; check: CheckFn }>();
+    let valid = true;
+    for (const entry of unwrapped) {
+      const target = entry.target;
+      if (!target.required!.includes(prop)) { valid = false; break; }
+      const propSchema = target.properties!.get(prop);
+      if (!propSchema || !propSchema.hasConst || typeof propSchema.constValue !== 'string') { valid = false; break; }
+      if (map.has(propSchema.constValue)) { valid = false; break; }
+      map.set(propSchema.constValue, { node: target, depthDelta: 1 + entry.hops, check: () => false });
+    }
+    if (valid && map.size === unwrapped.length) {
+      return { property: prop, branches: map };
+    }
+  }
+  return undefined;
+}
+
+const compiledRoot = compileSchema(schema as unknown as Schema);
+
+function isCodePointLengthInRange(value: string, minLength: number, maxLength: number): boolean {
+  const u16 = value.length;
+  if (u16 < minLength || u16 > maxLength * 2) return false;
+  // For well-formed UTF-16: ceil(u16 / 2) <= codePoints <= u16.
+  if (u16 <= maxLength && (minLength <= 1 || u16 >= minLength * 2)) return true;
+  let surrogates = 0;
+  for (let i = 0; i < u16; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) surrogates++;
+  }
+  const codePoints = u16 - surrogates;
+  return codePoints >= minLength && codePoints <= maxLength;
+}
+
+function finalizeChecker(node: CompiledSchema): CheckFn {
+  if (node.check) return node.check;
+  // Bind indirect trampoline first so cyclic $defs remain safe.
+  let resolved: CheckFn = () => false;
+  const trampoline: CheckFn = (value, depth, trustedJson) => resolved(value, depth, trustedJson);
+  node.check = trampoline;
+
+  const built = buildChecker(node);
+  resolved = built;
+  node.check = built;
+  return built;
+}
+
+function buildChecker(node: CompiledSchema): CheckFn {
+  const maxDepth = LIMITS.maxDepth;
+  if (node.refTarget) {
+    const { target, hops } = unwrapRef(node);
+    const targetCheck = finalizeChecker(target);
+    return (value, depth, trustedJson) =>
+      depth + hops <= maxDepth && targetCheck(value, depth + hops, trustedJson);
+  }
+  if (node.discriminator) {
+    const { property, branches } = node.discriminator;
+    for (const branch of branches.values()) {
+      branch.check = finalizeChecker(branch.node);
+    }
+    return (value, depth, trustedJson) => {
+      if (depth > maxDepth || value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) return false;
+      const record = value as Record<string, unknown>;
+      let discValue: unknown;
+      if (trustedJson) {
+        if (!Object.hasOwn(record, property)) return false;
+        discValue = record[property];
+      } else {
+        const desc = Object.getOwnPropertyDescriptor(value, property);
+        if (!desc || !('value' in desc) || !desc.enumerable) return false;
+        discValue = desc.value;
+      }
+      if (typeof discValue !== 'string') return false;
+      const branch = branches.get(discValue);
+      if (!branch) return false;
+      return branch.check(value, depth + branch.depthDelta, trustedJson);
+    };
+  }
+  if (node.oneOf) {
+    const branchChecks = node.oneOf.map(finalizeChecker);
+    return (value, depth, trustedJson) => {
+      if (depth > maxDepth) return false;
+      let matches = 0;
+      for (let i = 0; i < branchChecks.length; i++) {
+        if (branchChecks[i]!(value, depth + 1, trustedJson)) {
+          matches++;
+          if (matches > 1) return false;
+        }
+      }
+      return matches === 1;
+    };
+  }
+  if (node.hasConst) {
+    const expected = node.constValue;
+    return (value, depth) => depth <= maxDepth && value === expected;
+  }
+  if (node.enumSet) {
+    const enumSet = node.enumSet;
+    return (value, depth) => depth <= maxDepth && enumSet.has(value);
+  }
   switch (node.type) {
     case 'object': {
-      if (value === null || typeof value !== 'object' || Array.isArray(value)) fail();
-      if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) fail();
-      const record = value as Record<string, unknown>;
-      const properties = node.properties ?? {};
-      for (const key of node.required ?? []) if (!Object.hasOwn(record, key)) fail();
-      for (const key of Reflect.ownKeys(record)) {
-        if (typeof key !== 'string' || !Object.hasOwn(properties, key)) fail();
-        const descriptor = Object.getOwnPropertyDescriptor(record, key);
-        if (!descriptor || !('value' in descriptor) || !descriptor.enumerable) fail();
-        validateNode(descriptor.value, properties[key]!, depth + 1);
+      const properties = node.properties;
+      const required = node.required;
+      const requiredSet = new Set(required ?? []);
+      const propList: CompiledProperty[] = [];
+      const strictProps = new Map<string, { check: CheckFn; depthDelta: number }>();
+      if (properties) {
+        for (const [key, child] of properties) {
+          const { target, hops } = unwrapRef(child);
+          const check = finalizeChecker(target);
+          const depthDelta = 1 + hops;
+          propList.push({ key, required: requiredSet.has(key), depthDelta, check });
+          strictProps.set(key, { check, depthDelta });
+        }
       }
-      break;
+      return (value, depth, trustedJson) => {
+        if (depth > maxDepth || value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+        const proto = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) return false;
+        const record = value as Record<string, unknown>;
+        if (trustedJson) {
+          let matched = 0;
+          for (let i = 0; i < propList.length; i++) {
+            const prop = propList[i]!;
+            if (Object.hasOwn(record, prop.key)) {
+              matched++;
+              if (!prop.check(record[prop.key], depth + prop.depthDelta, true)) return false;
+            } else if (prop.required) {
+              return false;
+            }
+          }
+          // Every own enumerable key must be in propList (rejects extra keys including literal "__proto__").
+          return Object.keys(record).length === matched;
+        }
+        if (required) {
+          for (let i = 0; i < required.length; i++) {
+            if (!Object.hasOwn(record, required[i]!)) return false;
+          }
+        }
+        for (const key of Reflect.ownKeys(record)) {
+          if (typeof key !== 'string') return false;
+          const prop = strictProps.get(key);
+          if (!prop) return false;
+          const descriptor = Object.getOwnPropertyDescriptor(record, key);
+          if (!descriptor || !('value' in descriptor) || !descriptor.enumerable) return false;
+          if (!prop.check(descriptor.value, depth + prop.depthDelta, false)) return false;
+        }
+        return true;
+      };
     }
-    case 'array':
-      if (!Array.isArray(value) || value.length < (node.minItems ?? 0) || value.length > (node.maxItems ?? LIMITS.maxCollectionItems)) fail();
-      if (Object.getPrototypeOf(value) !== Array.prototype || Reflect.ownKeys(value as unknown[]).length !== (value as unknown[]).length + 1) fail();
-      for (let i = 0; i < (value as unknown[]).length; i++) {
-        const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
-        if (!descriptor || !('value' in descriptor)) fail();
-        validateNode(descriptor.value, node.items!, depth + 1);
+    case 'array': {
+      const { target, hops } = unwrapRef(node.items!);
+      const itemCheck = finalizeChecker(target);
+      const itemDepthDelta = 1 + hops;
+      const { minItems, maxItems } = node;
+      return (value, depth, trustedJson) => {
+        if (depth > maxDepth || !Array.isArray(value) || value.length < minItems || value.length > maxItems) return false;
+        if (Object.getPrototypeOf(value) !== Array.prototype) return false;
+        if (trustedJson) {
+          for (let i = 0; i < value.length; i++) {
+            if (!itemCheck(value[i], depth + itemDepthDelta, true)) return false;
+          }
+          return true;
+        }
+        if (Reflect.ownKeys(value).length !== value.length + 1) return false;
+        for (let i = 0; i < value.length; i++) {
+          const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
+          if (!descriptor || !('value' in descriptor)) return false;
+          if (!itemCheck(descriptor.value, depth + itemDepthDelta, false)) return false;
+        }
+        return true;
+      };
+    }
+    case 'string': {
+      const { minLength, maxLength, maxUtf16 } = node;
+      if (maxUtf16 !== undefined) {
+        return (value, depth) =>
+          depth <= maxDepth &&
+          typeof value === 'string' &&
+          value.length <= maxUtf16 &&
+          value.isWellFormed() &&
+          isCodePointLengthInRange(value, minLength, maxLength);
       }
-      break;
-    case 'string':
-      if (typeof value !== 'string') fail();
-      // JSON Schema length counts code points; explicit wire extension also caps UTF-16 units.
-      if (Array.from(value as string).length < (node.minLength ?? 0) || Array.from(value as string).length > (node.maxLength ?? LIMITS.maxTextCodeUnits)) fail();
-      if (node['x-maxUtf16CodeUnits'] !== undefined && (value as string).length > node['x-maxUtf16CodeUnits']) fail();
-      // JSON permits escaped lone surrogates; reject them to keep Swift/TS identical.
-      if (!(value as string).isWellFormed()) fail();
-      break;
-    case 'integer': case 'number':
-      if (typeof value !== 'number' || !Number.isFinite(value) || (node.type === 'integer' && !Number.isSafeInteger(value))) fail();
-      if ((value as number) < (node.minimum ?? -Infinity) || (value as number) > (node.maximum ?? Infinity)) fail();
-      break;
-    case 'boolean': if (typeof value !== 'boolean') fail(); break;
+      return (value, depth) =>
+        depth <= maxDepth &&
+        typeof value === 'string' &&
+        value.isWellFormed() &&
+        isCodePointLengthInRange(value, minLength, maxLength);
+    }
+    case 'integer': {
+      const { minimum, maximum } = node;
+      return (value, depth) =>
+        depth <= maxDepth &&
+        typeof value === 'number' &&
+        Number.isSafeInteger(value) &&
+        value >= minimum &&
+        value <= maximum;
+    }
+    case 'number': {
+      const { minimum, maximum } = node;
+      return (value, depth) =>
+        depth <= maxDepth &&
+        typeof value === 'number' &&
+        Number.isFinite(value) &&
+        value >= minimum &&
+        value <= maximum;
+    }
+    case 'boolean':
+      return (value, depth) => depth <= maxDepth && typeof value === 'boolean';
   }
+  return (_value, depth) => depth <= maxDepth;
+}
+
+const checkRoot = finalizeChecker(compiledRoot);
+
+export interface ValidateMessageOptions {
+  /**
+   * Caller guarantees `value` was freshly produced by `JSON.parse` (plain data
+   * properties, dense arrays, no getters/symbols/non-enumerable keys). Skips
+   * per-property descriptor allocations while retaining all schema, prototype,
+   * well-formed UTF-16, depth, and semantic invariants.
+   */
+  trustedJson?: boolean;
 }
 function validateCoverage(coverage: Coverage): void {
   if (coverage.status === 'complete' && (coverage.truncated || coverage.missingReasons.length > 0)) fail();
@@ -70,7 +364,7 @@ function validateGate(gate: ContentGate | undefined, revision: number): void {
 function validatePolicy(policy: CapturePolicy): void {
   if (policy.maxWaitMs < policy.debounceMs) fail();
   for (const ids of [policy.allowedApplicationIds, policy.excludedApplicationIds ?? []]) {
-    if (ids.some(id => /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.exec(id)?.[0] !== id) || new Set(ids.map(id => id.toLowerCase())).size !== ids.length) fail();
+    if (ids.some(id => !APP_ID_PATTERN.test(id)) || new Set(ids.map(id => id.toLowerCase())).size !== ids.length) fail();
   }
   // Empty legacy lists remain representable. Exclusions win over overlapping allow entries in Host policy.
 }
@@ -80,25 +374,45 @@ function validateRange(range: TextRange): void {
 function validateSurface(snapshot: SurfaceSnapshot): void {
   if (snapshot.captureEndMs < snapshot.captureStartMs) fail();
   validateCoverage(snapshot.coverage);
-  const nodes = new Map(snapshot.nodes.map(node => [node.id, node]));
-  if (nodes.size !== snapshot.nodes.length) fail();
+  const nodes = new Map<string, SurfaceSnapshot['nodes'][number]>();
+  let focusedCount = 0;
+  let hasParentRefs = false;
+  for (const node of snapshot.nodes) {
+    if (nodes.has(node.id)) fail();
+    nodes.set(node.id, node);
+    if (node.focused === true) {
+      focusedCount++;
+      if (focusedCount > 1) fail();
+    }
+    if (node.parentId !== undefined) hasParentRefs = true;
+  }
   let textUnits = 0;
   if (snapshot.geometry && (snapshot.geometry.observedAtMs < snapshot.captureStartMs || snapshot.geometry.observedAtMs > snapshot.captureEndMs)) fail();
-  if (snapshot.nodes.filter(node => node.focused === true).length > 1) fail();
+  // 1 = visiting in current walk, 2 = verified acyclic within this snapshot.
+  const ancestryState = hasParentRefs ? new Map<string, 1 | 2>() : undefined;
+  const walkPath: string[] = [];
   for (const node of snapshot.nodes) {
     if ((node.bounds === undefined) !== (node.boundsObservedAtMs === undefined)) fail();
     if (node.bounds !== undefined && snapshot.geometry === undefined) fail();
     if (node.boundsObservedAtMs !== undefined && (node.boundsObservedAtMs < snapshot.captureStartMs || node.boundsObservedAtMs > snapshot.captureEndMs)) fail();
-    if (node.axRole !== undefined && /^AX[A-Za-z0-9]{1,62}$/.exec(node.axRole)?.[0] !== node.axRole) fail();
+    if (node.axRole !== undefined && !AX_ROLE_PATTERN.test(node.axRole)) fail();
     textUnits += node.text?.length ?? 0;
     if (textUnits > LIMITS.maxTextCodeUnits || node.observedAtMs < snapshot.captureStartMs || node.observedAtMs > snapshot.captureEndMs) fail();
-    // Iterative, bounded ancestry walk: no implicit parents from an older snapshot.
-    const seen = new Set([node.id]);
-    let parent = node.parentId;
-    while (parent !== undefined) {
-      if (seen.has(parent) || !nodes.has(parent)) fail();
-      seen.add(parent);
-      parent = nodes.get(parent)!.parentId;
+    if (ancestryState && node.parentId !== undefined && ancestryState.get(node.id) !== 2) {
+      // Iterative O(N) memoized ancestry walk: no cycles, no implicit parents from older snapshots.
+      walkPath.length = 0;
+      let curId: string | undefined = node.id;
+      while (curId !== undefined) {
+        const state = ancestryState.get(curId);
+        if (state === 2) break;
+        if (state === 1) fail();
+        const curNode = nodes.get(curId);
+        if (!curNode) fail();
+        ancestryState.set(curId, 1);
+        walkPath.push(curId);
+        curId = curNode.parentId;
+      }
+      for (const id of walkPath) ancestryState.set(id, 2);
     }
   }
   if (snapshot.mode === 'full') {
@@ -132,7 +446,7 @@ function validateMenuAction(payload: MenuAction, message: Observation): void {
   let totalUnits = 0;
   for (const segment of payload.path) {
     // Reject blank segments and C0/C1 control characters; total UTF-16 budget is 512.
-    if (segment.length < 1 || segment.length > 128 || segment.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f]/.test(segment)) fail();
+    if (segment.length < 1 || segment.length > 128 || segment.trim().length === 0 || MENU_CONTROL_CHAR_PATTERN.test(segment)) fail();
     totalUnits += segment.length;
     if (totalUnits > 512) fail();
   }
@@ -166,19 +480,26 @@ function validateText(snapshot: TextSnapshot): void {
     if (selection && (selection.start < range.start || selection.start > end || selection.length > end - selection.start)) fail();
   }
 }
-export function validateMessage(value: unknown): WireMessage {
+export function validateMessage(value: unknown, options?: ValidateMessageOptions): WireMessage {
+  const trustedJson = options?.trustedJson === true;
   if (value && typeof value === 'object') {
-    const version = Object.getOwnPropertyDescriptor(value, 'protocolVersion');
-    if (version && !('value' in version)) fail();
-    if (version && version.value !== 1) throw new ProtocolError('unsupported-version');
+    if (trustedJson) {
+      if (Object.hasOwn(value, 'protocolVersion') && (value as Record<string, unknown>).protocolVersion !== 1) {
+        throw new ProtocolError('unsupported-version');
+      }
+    } else {
+      const version = Object.getOwnPropertyDescriptor(value, 'protocolVersion');
+      if (version && !('value' in version)) fail();
+      if (version && version.value !== 1) throw new ProtocolError('unsupported-version');
+    }
   }
-  validateNode(value, schema as unknown as Schema);
+  if (!checkRoot(value, 0, trustedJson)) fail();
   const message = value as WireMessage;
   if (message.type === 'configure') validatePolicy(message.policy);
   if (message.type === 'observation') {
     const payload = message.payload;
     if (payload.kind === 'gap' && payload.providerApplicationId !== undefined
-      && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.exec(payload.providerApplicationId)?.[0] !== payload.providerApplicationId) fail();
+      && !APP_ID_PATTERN.test(payload.providerApplicationId)) fail();
     const contentKind = payload.kind === 'text.snapshot' || payload.kind === 'text.changed' || payload.kind === 'surface.snapshot' || payload.kind === 'selection.snapshot' || payload.kind === 'input.text';
     if (message.relation && (!contentKind || new Set(message.relation.evidenceIds).size !== message.relation.evidenceIds.length || message.relation.evidenceIds.includes(message.eventId))) fail();
     // History existence/order/target checks for relation IDs belong to trusted Host admission.
@@ -231,14 +552,14 @@ function validateDecodedShape(value: unknown, depth = 0): void {
 export function decodeFrame(bytes: Uint8Array): WireMessage {
   if (bytes.byteLength > LIMITS.maxFrameBytes) throw new ProtocolError('frame-too-large');
   let value: unknown;
-  try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)); }
+  try { value = JSON.parse(UTF8_DECODER.decode(bytes)); }
   catch { throw new ProtocolError('invalid-message'); }
   validateDecodedShape(value);
-  return validateMessage(value);
+  return validateMessage(value, { trustedJson: true });
 }
 export function encodeFrame(value: WireMessage): Uint8Array {
   validateMessage(value);
-  const bytes = new TextEncoder().encode(JSON.stringify(value) + '\n');
+  const bytes = UTF8_ENCODER.encode(JSON.stringify(value) + '\n');
   if (bytes.byteLength > LIMITS.maxFrameBytes) throw new ProtocolError('frame-too-large');
   return bytes;
 }

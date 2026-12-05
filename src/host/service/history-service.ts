@@ -18,6 +18,7 @@ import type {
   OpenSourceResult,
   PermissionStatus,
   ServiceStatus,
+  StorageInitProgress,
 } from '../../shared/api-types.ts';
 import {
   BUILT_IN_ADAPTERS,
@@ -274,6 +275,7 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
   const debugLog = new CollectorDebugLog(join(dataRoot, 'debug-log'), debugTrace);
 
   let store: SegmentStore | undefined;
+  let storageInitProgress: StorageInitProgress | null = null;
   let collector: CollectorSupervisor | undefined;
   let activeScope: NormalizedCaptureStartOptions | null = null;
   let closed = false;
@@ -317,39 +319,59 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
   async function openStore(assertActive: () => void = () => {}): Promise<SegmentStore> {
     assertActive();
     if (store) return store;
-    await verifyKeyHelperIfNeeded();
-    assertActive();
-    store = await SegmentStore.open({
-      root: dataRoot,
-      keyProvider,
-      retentionMs,
-      maxBytes,
-      ...(options.maxSegmentBytes !== undefined ? { maxSegmentBytes: options.maxSegmentBytes } : {}),
-      platform,
-    });
-    await persistDeviceIdIfMissing(dataRoot, deviceId, platform);
-    if (!closed && !retentionTimer) {
-      retentionTimer = setInterval(() => {
-        if (!store || closed || pruning) return;
-        pruning = true;
-        void store
-          .pruneExpired()
-          .catch(() => {
-            reason = 'retention-failed';
-            sourceGeneration++;
-            controlEpoch++;
-            correlator.clear();
-            void collector?.stop().catch(() => {
-              reason = 'helper-exit-unconfirmed';
-            });
-          })
-          .finally(() => {
-            pruning = false;
-          });
-      }, 60_000);
-      retentionTimer.unref();
+    const ownsProgress = storageInitProgress === null;
+    if (ownsProgress) {
+      storageInitProgress = {
+        phase: 'key',
+        segmentsLoaded: 0,
+        segmentsTotal: 0,
+        bytesLoaded: 0,
+        bytesTotal: 0,
+      };
     }
-    return store;
+    try {
+      await verifyKeyHelperIfNeeded();
+      assertActive();
+      const opened = await SegmentStore.open({
+        root: dataRoot,
+        keyProvider,
+        retentionMs,
+        maxBytes,
+        ...(options.maxSegmentBytes !== undefined ? { maxSegmentBytes: options.maxSegmentBytes } : {}),
+        platform,
+        onProgress: (progress) => {
+          storageInitProgress = { ...progress };
+        },
+      });
+      await persistDeviceIdIfMissing(dataRoot, deviceId, platform);
+      store = opened;
+      if (!closed && !retentionTimer) {
+        retentionTimer = setInterval(() => {
+          if (!store || closed || pruning) return;
+          pruning = true;
+          void store
+            .pruneExpired()
+            .catch(() => {
+              reason = 'retention-failed';
+              sourceGeneration++;
+              controlEpoch++;
+              correlator.clear();
+              void collector?.stop().catch(() => {
+                reason = 'helper-exit-unconfirmed';
+              });
+            })
+            .finally(() => {
+              pruning = false;
+            });
+        }, 60_000);
+        retentionTimer.unref();
+      }
+      return store;
+    } finally {
+      if (ownsProgress) {
+        storageInitProgress = null;
+      }
+    }
   }
 
   function snapshotStatus(): ServiceStatus {
@@ -367,6 +389,7 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
       activeScope: activeScope ? structuredClone(activeScope) : null,
       mandatoryExcludedApplicationIds: [...MANDATORY_EXCLUDED_APPLICATION_IDS],
       storage: store?.status() ?? null,
+      ...(!closed && storageInitProgress ? { storageInitProgress: { ...storageInitProgress } } : {}),
       collector: collectorState,
       adapters: BUILT_IN_ADAPTERS.map((adapter) => ({
         ...adapter,
@@ -509,11 +532,22 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
 
     initializeKey: () =>
       exclusive(async () => {
-        await verifyKeyHelperIfNeeded();
-        const key = await keyProvider.getOrCreateKey();
-        key.fill(0);
-        await openStore();
-        reason = '';
+        storageInitProgress = {
+          phase: 'key',
+          segmentsLoaded: 0,
+          segmentsTotal: 0,
+          bytesLoaded: 0,
+          bytesTotal: 0,
+        };
+        try {
+          await verifyKeyHelperIfNeeded();
+          const key = await keyProvider.getOrCreateKey();
+          key.fill(0);
+          await openStore();
+          reason = '';
+        } finally {
+          storageInitProgress = null;
+        }
         return snapshotStatus();
       }),
 
