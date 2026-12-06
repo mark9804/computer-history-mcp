@@ -36,6 +36,8 @@ import type {
   ApplicationTargetIdentity,
   Coverage,
   Observation,
+  SurfaceNode,
+  SurfaceSnapshot,
   TextSnapshot,
 } from '../shared/protocol/generated.ts';
 import { validateMessage } from '../shared/protocol/validate.ts';
@@ -58,6 +60,13 @@ import {
   shouldStoreTextPatch,
 } from './text-delta.ts';
 import type { TextSpanPatch } from './text-delta.ts';
+import {
+  applySurfaceNodesPatch,
+  computeSurfaceNodesPatch,
+  DEFAULT_MAX_SURFACE_DELTA_CHAIN_DEPTH,
+  shouldStoreSurfacePatch,
+} from './surface-delta.ts';
+import type { SurfaceNodesPatch } from './surface-delta.ts';
 
 export { StorageError, HistoryStoreError } from './errors.ts';
 export type { StorageErrorCode, HistoryStoreErrorCode } from './errors.ts';
@@ -143,6 +152,26 @@ interface StoredTextDeltaFramePayload {
 interface TextDeltaBaseline {
   readonly eventId: string;
   readonly text: string;
+  readonly chainDepth: number;
+}
+
+type StoredSurfaceDeltaRecord = Omit<Observation, 'payload'> & {
+  payload: Omit<SurfaceSnapshot, 'nodes'>;
+};
+
+interface StoredSurfaceDeltaFramePayload {
+  version: 3;
+  encoding: 'surface-node-patch-v1';
+  inputHash: string;
+  receivedAtMs: number;
+  baseEventId: string;
+  patch: SurfaceNodesPatch;
+  record: StoredSurfaceDeltaRecord;
+}
+
+interface SurfaceDeltaBaseline {
+  readonly eventId: string;
+  readonly nodes: readonly SurfaceNode[];
   readonly chainDepth: number;
 }
 
@@ -513,6 +542,34 @@ function omitTextFromObservation(record: Observation): StoredTextDeltaRecord {
   };
 }
 
+function surfaceDeltaTargetKey(record: Observation, snap: SurfaceSnapshot): string | null {
+  if (record.target.kind !== 'resolved') return null;
+  const id = record.target.identity;
+  return canonicalJson([
+    id.deviceId,
+    id.osSessionId,
+    id.desktopId,
+    id.applicationId,
+    id.processId,
+    id.processStartTime,
+    id.windowId,
+    id.windowGeneration,
+    snap.surfaceId,
+    snap.scope,
+  ]);
+}
+
+function omitNodesFromObservation(record: Observation): StoredSurfaceDeltaRecord {
+  if (record.payload.kind !== 'surface.snapshot') {
+    rejectStorage('invalid-input');
+  }
+  const { nodes: _omitted, ...payloadWithoutNodes } = record.payload;
+  return {
+    ...record,
+    payload: payloadWithoutNodes,
+  };
+}
+
 function parseStoredTextPatch(raw: unknown): TextSpanPatch {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     rejectStorage('invalid-store');
@@ -769,8 +826,13 @@ function validateObservationInput(
     const validated = validateMessage(input, trustedJson ? { trustedJson: true } : undefined);
     if (validated.type !== 'observation') rejectStorage('invalid-input');
     if (validated.eventId !== `${validated.instanceId}:${validated.seq}`) rejectStorage('invalid-input');
-    if (!skipCanonicalSizeCheck && Buffer.byteLength(canonicalJson(validated), 'utf8') + 1 > LIMITS.maxFrameBytes) {
-      rejectStorage('budget-exceeded');
+    if (!skipCanonicalSizeCheck) {
+      // A validated JSON message has no undefined properties or custom toJSON, so
+      // JSON.stringify and canonicalJson produce identical UTF-8 byte lengths.
+      const serialized = trustedJson ? JSON.stringify(validated) : canonicalJson(validated);
+      if (Buffer.byteLength(serialized, 'utf8') + 1 > LIMITS.maxFrameBytes) {
+        rejectStorage('budget-exceeded');
+      }
     }
     return validated;
   } catch (error) {
@@ -836,6 +898,7 @@ export class SegmentStore {
   #activeSegment: SegmentInfo | null = null;
   #activeSegmentBaselineSeq = 0;
   #activeSegmentBaselines = new Map<string, TextDeltaBaseline>();
+  #activeSegmentSurfaceBaselines = new Map<string, SurfaceDeltaBaseline>();
   #activeDirty = false;
   #lastActiveSyncMs = 0;
   #activeSyncCount = 0;
@@ -1131,12 +1194,23 @@ export class SegmentStore {
           : undefined;
       const deltaTargetKey =
         textSnapForDelta !== undefined ? textDeltaTargetKey(storedRecord, textSnapForDelta) : null;
+      const surfaceSnapForDelta =
+        storedRecord.payload.kind === 'surface.snapshot' ? storedRecord.payload : undefined;
+      const surfaceDeltaKey =
+        surfaceSnapForDelta !== undefined ? surfaceDeltaTargetKey(storedRecord, surfaceSnapForDelta) : null;
 
       let deltaCandidate:
         | {
+            kind: 'text';
             segmentSeq: number;
             payload: StoredTextDeltaFramePayload;
             textDelta: HistoryTextDelta;
+            nextChainDepth: number;
+          }
+        | {
+            kind: 'surface';
+            segmentSeq: number;
+            payload: StoredSurfaceDeltaFramePayload;
             nextChainDepth: number;
           }
         | undefined;
@@ -1151,6 +1225,7 @@ export class SegmentStore {
               const patch = computeSingleSpanPatch(baseline.text, textSnapForDelta.text);
               if (shouldStoreTextPatch(textSnapForDelta.text, patch, baseline.chainDepth)) {
                 deltaCandidate = {
+                  kind: 'text',
                   segmentSeq: tail.seq,
                   payload: {
                     version: 2,
@@ -1168,6 +1243,38 @@ export class SegmentStore {
                     deleteCount: patch.deleteCount,
                     insert: patch.insert,
                     totalLength: textSnapForDelta.text.length,
+                  },
+                  nextChainDepth: baseline.chainDepth + 1,
+                };
+              }
+            }
+          }
+        }
+      } else if (surfaceSnapForDelta && surfaceDeltaKey !== null) {
+        const tail = this.#activeSegment ?? this.#segments[this.#segments.length - 1];
+        if (tail && tail.bytes < this.#maxSegmentBytes && this.#activeSegmentBaselineSeq === tail.seq) {
+          const baseline = this.#activeSegmentSurfaceBaselines.get(surfaceDeltaKey);
+          if (baseline && baseline.chainDepth < DEFAULT_MAX_SURFACE_DELTA_CHAIN_DEPTH) {
+            const tailData = await this.#getSegmentData(tail);
+            if (tailData.byId.has(baseline.eventId)) {
+              const patch = computeSurfaceNodesPatch(
+                baseline.nodes,
+                surfaceSnapForDelta.nodes,
+                surfaceSnapForDelta.captureStartMs,
+                surfaceSnapForDelta.captureEndMs,
+              );
+              if (shouldStoreSurfacePatch(surfaceSnapForDelta.nodes, patch, baseline.chainDepth)) {
+                deltaCandidate = {
+                  kind: 'surface',
+                  segmentSeq: tail.seq,
+                  payload: {
+                    version: 3,
+                    encoding: 'surface-node-patch-v1',
+                    inputHash,
+                    receivedAtMs: now,
+                    baseEventId: baseline.eventId,
+                    patch,
+                    record: omitNodesFromObservation(storedRecord),
                   },
                   nextChainDepth: baseline.chainDepth + 1,
                 };
@@ -1242,7 +1349,7 @@ export class SegmentStore {
           inputHash,
           receivedAtMs: now,
           record: storedRecord,
-          ...(deltaCandidate ? { textDelta: deltaCandidate.textDelta } : {}),
+          ...(deltaCandidate?.kind === 'text' ? { textDelta: deltaCandidate.textDelta } : {}),
         };
         addEntryToSegmentSummary(active, memEntry);
         addEntryToCachedSegment(activeData, memEntry);
@@ -1257,13 +1364,21 @@ export class SegmentStore {
 
         if (textSnapForDelta && deltaTargetKey !== null && textSnapForDelta.text !== undefined) {
           if (this.#activeSegmentBaselineSeq !== active.seq) {
-            this.#activeSegmentBaselineSeq = active.seq;
-            this.#activeSegmentBaselines.clear();
+            this.#resetActiveSegmentBaselines(active.seq);
           }
           this.#activeSegmentBaselines.set(deltaTargetKey, {
             eventId: storedRecord.eventId,
             text: textSnapForDelta.text,
-            chainDepth: deltaCandidate ? deltaCandidate.nextChainDepth : 0,
+            chainDepth: deltaCandidate?.kind === 'text' ? deltaCandidate.nextChainDepth : 0,
+          });
+        } else if (surfaceSnapForDelta && surfaceDeltaKey !== null) {
+          if (this.#activeSegmentBaselineSeq !== active.seq) {
+            this.#resetActiveSegmentBaselines(active.seq);
+          }
+          this.#activeSegmentSurfaceBaselines.set(surfaceDeltaKey, {
+            eventId: storedRecord.eventId,
+            nodes: surfaceSnapForDelta.nodes,
+            chainDepth: deltaCandidate?.kind === 'surface' ? deltaCandidate.nextChainDepth : 0,
           });
         }
 
@@ -1922,16 +2037,21 @@ export class SegmentStore {
     cached: CachedSegment;
     allFrameMaxSeq: Map<string, number>;
     tailBaselines: Map<string, TextDeltaBaseline> | undefined;
+    tailSurfaceBaselines: Map<string, SurfaceDeltaBaseline> | undefined;
   } {
     const header = parseSegmentHeader(bytes, seq);
     let offset = SEGMENT_HEADER_BYTES;
     let frameIndex = 0;
     let truncatedAt: number | undefined;
-    // Strictly segment-scoped text map: cleared at the end of every segment so delta chains never cross files.
+    // Strictly segment-scoped maps: cleared at the end of every segment so delta chains never cross files.
     const segmentTexts = new Map<string, { text: string; depth: number }>();
+    const segmentSurfaces = new Map<string, { nodes: readonly SurfaceNode[]; depth: number }>();
     const seenEventIds = new Set<string>();
     const allFrameMaxSeq = new Map<string, number>();
     const tailBaselines = options.collectTailBaselines ? new Map<string, TextDeltaBaseline>() : undefined;
+    const tailSurfaceBaselines = options.collectTailBaselines
+      ? new Map<string, SurfaceDeltaBaseline>()
+      : undefined;
     const cached = createEmptyCachedSegment(seq, bytes.length);
 
     while (offset < bytes.length) {
@@ -2063,6 +2183,66 @@ export class SegmentStore {
             insert: patch.insert,
             totalLength: materializedText.length,
           };
+        } else if (obj.version === 3) {
+          if (
+            Object.keys(obj).length !== 7 ||
+            obj.encoding !== 'surface-node-patch-v1' ||
+            obj.materializedBase !== undefined ||
+            typeof obj.baseEventId !== 'string' ||
+            obj.baseEventId.length === 0 ||
+            obj.baseEventId.length > 256 ||
+            !obj.record ||
+            typeof obj.record !== 'object' ||
+            Array.isArray(obj.record)
+          ) {
+            rejectStorage('invalid-store');
+          }
+          const base = segmentSurfaces.get(obj.baseEventId);
+          if (!base) {
+            rejectStorage('invalid-store');
+          }
+          const rawRecord = obj.record as Record<string, unknown>;
+          if (
+            !rawRecord.payload ||
+            typeof rawRecord.payload !== 'object' ||
+            Array.isArray(rawRecord.payload)
+          ) {
+            rejectStorage('invalid-store');
+          }
+          const rawPayload = rawRecord.payload as Record<string, unknown>;
+          if (
+            rawPayload.kind !== 'surface.snapshot' ||
+            Object.hasOwn(rawPayload, 'nodes') ||
+            !isSafeInt(rawPayload.captureStartMs) ||
+            !isSafeInt(rawPayload.captureEndMs) ||
+            rawPayload.captureEndMs < rawPayload.captureStartMs
+          ) {
+            rejectStorage('invalid-store');
+          }
+          const materializedNodes = applySurfaceNodesPatch(
+            base.nodes,
+            obj.patch,
+            rawPayload.captureStartMs,
+            rawPayload.captureEndMs,
+          );
+          if (materializedNodes === null) {
+            rejectStorage('invalid-store');
+          }
+          record = validateObservationInput(
+            {
+              ...rawRecord,
+              payload: {
+                ...rawPayload,
+                nodes: materializedNodes,
+              },
+            },
+            false,
+            true,
+          );
+          if (record.payload.kind !== 'surface.snapshot') {
+            rejectStorage('invalid-store');
+          }
+          chainDepth = base.depth + 1;
         } else {
           rejectStorage('invalid-store');
         }
@@ -2078,6 +2258,8 @@ export class SegmentStore {
           typeof record.payload.text === 'string'
         ) {
           segmentTexts.set(record.eventId, { text: record.payload.text, depth: chainDepth });
+        } else if (record.payload.kind === 'surface.snapshot') {
+          segmentSurfaces.set(record.eventId, { nodes: record.payload.nodes, depth: chainDepth });
         }
 
         allFrameMaxSeq.set(
@@ -2115,6 +2297,15 @@ export class SegmentStore {
                 chainDepth,
               });
             }
+          } else if (tailSurfaceBaselines && record.payload.kind === 'surface.snapshot') {
+            const targetKey = surfaceDeltaTargetKey(record, record.payload);
+            if (targetKey !== null) {
+              tailSurfaceBaselines.set(targetKey, {
+                eventId: record.eventId,
+                nodes: record.payload.nodes,
+                chainDepth,
+              });
+            }
           }
         }
       } catch (error) {
@@ -2135,6 +2326,7 @@ export class SegmentStore {
     }
 
     segmentTexts.clear();
+    segmentSurfaces.clear();
     if (truncatedAt !== undefined) {
       cached.diskBytes = truncatedAt;
     }
@@ -2146,6 +2338,7 @@ export class SegmentStore {
       cached,
       allFrameMaxSeq,
       tailBaselines,
+      tailSurfaceBaselines,
     };
   }
 
@@ -2344,8 +2537,7 @@ export class SegmentStore {
     const segmentsTotal = segmentCandidates.length;
     this.#nextSegmentSeq =
       segmentsTotal > 0 ? segmentCandidates[segmentsTotal - 1]!.seq + 1 : 1;
-    this.#activeSegmentBaselineSeq = 0;
-    this.#activeSegmentBaselines.clear();
+    this.#resetActiveSegmentBaselines(0);
 
     reportOpenProgress(onProgress, {
       phase: 'scanning',
@@ -2505,9 +2697,10 @@ export class SegmentStore {
         this.#segments.push(segInfo);
         this.#putCachedSegment(decoded.cached);
 
-        if (isLast && decoded.tailBaselines && finalBytes < this.#maxSegmentBytes) {
+        if (isLast && finalBytes < this.#maxSegmentBytes) {
           this.#activeSegmentBaselineSeq = candidate.seq;
-          this.#activeSegmentBaselines = decoded.tailBaselines;
+          this.#activeSegmentBaselines = decoded.tailBaselines ?? new Map();
+          this.#activeSegmentSurfaceBaselines = decoded.tailSurfaceBaselines ?? new Map();
         }
 
         bytesLoaded += candidate.bytes;
@@ -2601,8 +2794,7 @@ export class SegmentStore {
     this.#activeDirty = false;
     this.#lastActiveSyncMs = performance.now();
     this.#putCachedSegment(createEmptyCachedSegment(seq, SEGMENT_HEADER_BYTES));
-    this.#activeSegmentBaselineSeq = seg.seq;
-    this.#activeSegmentBaselines.clear();
+    this.#resetActiveSegmentBaselines(seg.seq);
     return seg;
   }
 
@@ -2649,10 +2841,7 @@ export class SegmentStore {
     const active = this.#activeSegment;
     if (!active) return;
     this.#activeSegment = null;
-    if (this.#activeSegmentBaselineSeq === active.seq) {
-      this.#activeSegmentBaselineSeq = 0;
-      this.#activeSegmentBaselines.clear();
-    }
+    this.#clearActiveSegmentBaselinesIfSeq(active.seq);
     const handle = active.handle;
     active.handle = null;
     if (handle) {
@@ -2704,10 +2893,7 @@ export class SegmentStore {
         removedAny = true;
         resetSegmentSummary(seg);
         this.#deleteCachedSegment(seg.seq);
-        if (this.#activeSegmentBaselineSeq === seg.seq) {
-          this.#activeSegmentBaselineSeq = 0;
-          this.#activeSegmentBaselines.clear();
-        }
+        this.#clearActiveSegmentBaselinesIfSeq(seg.seq);
         continue;
       }
 
@@ -2743,6 +2929,11 @@ export class SegmentStore {
               this.#activeSegmentBaselines.delete(key);
             }
           }
+          for (const [key, baseline] of this.#activeSegmentSurfaceBaselines) {
+            if (!rebuiltCache.byId.has(baseline.eventId)) {
+              this.#activeSegmentSurfaceBaselines.delete(key);
+            }
+          }
         }
       }
     }
@@ -2772,6 +2963,7 @@ export class SegmentStore {
       ) {
         await unlink(seg.filePath);
         this.#deleteCachedSegment(seg.seq);
+        this.#clearActiveSegmentBaselinesIfSeq(seg.seq);
         deletedSegments++;
       } else {
         remainingSegments.push(seg);
@@ -2797,10 +2989,7 @@ export class SegmentStore {
         await unlink(victim.filePath);
         this.#segments.splice(oldestClosedIdx, 1);
         this.#deleteCachedSegment(victim.seq);
-        if (this.#activeSegmentBaselineSeq === victim.seq) {
-          this.#activeSegmentBaselineSeq = 0;
-          this.#activeSegmentBaselines.clear();
-        }
+        this.#clearActiveSegmentBaselinesIfSeq(victim.seq);
         if (victim.liveRecords > 0) {
           this.#invalidateCursors();
         }
@@ -2816,12 +3005,23 @@ export class SegmentStore {
     }
   }
 
+  #resetActiveSegmentBaselines(seq = 0): void {
+    this.#activeSegmentBaselineSeq = seq;
+    this.#activeSegmentBaselines.clear();
+    this.#activeSegmentSurfaceBaselines.clear();
+  }
+
+  #clearActiveSegmentBaselinesIfSeq(seq: number): void {
+    if (this.#activeSegmentBaselineSeq === seq) {
+      this.#resetActiveSegmentBaselines(0);
+    }
+  }
+
   #clearMemory(): void {
     this.#hotCache.clear();
     this.#hotCacheBytes = 0;
     this.#lastSeq.clear();
-    this.#activeSegmentBaselineSeq = 0;
-    this.#activeSegmentBaselines.clear();
+    this.#resetActiveSegmentBaselines(0);
     this.#lastEvictionCutoffMs = -Infinity;
   }
 
