@@ -685,3 +685,155 @@ test('SegmentStore.open drains in-flight prefetched read cleanly when an earlier
     expectCode('invalid-store'),
   );
 });
+
+test('SegmentStore.open records lastRecovery telemetry for truncated-tail and removed-short-tail and clears on clean reopen', async (t) => {
+  const env = await createTempEnv(t);
+  let now = BASE_TIME;
+  const store = await SegmentStore.open({
+    root: env.root,
+    keyProvider: env.keyProvider,
+    maxSegmentBytes: 64 * 1024,
+    clock: () => now,
+  });
+
+  try {
+    assert.equal(store.lastRecovery, null);
+    assert.equal(store.status().lastRecovery, undefined);
+    await store.append(makeTextObs(1, 'before-crash-1', now + 10));
+    await store.append(makeTextObs(2, 'before-crash-2', now + 20));
+  } finally {
+    await store.close();
+  }
+
+  // Append a partial unauthenticated tail frame (23 bytes) simulating power loss mid-write.
+  const seg1Path = join(env.root, 'seg-00000001.cah');
+  const cleanBytes = Buffer.from(await readFile(seg1Path));
+  const partialTail = Buffer.alloc(23, 0xab);
+  partialTail.writeUInt32BE(200, 0);
+  await writeFile(seg1Path, Buffer.concat([cleanBytes, partialTail]), { mode: 0o600 });
+
+  now = BASE_TIME + 5000;
+  const truncatedStore = await SegmentStore.open({
+    root: env.root,
+    keyProvider: env.keyProvider,
+    maxSegmentBytes: 64 * 1024,
+    clock: () => now,
+  });
+  try {
+    const expected = {
+      segmentSeq: 1,
+      action: 'truncated-tail' as const,
+      originalBytes: cleanBytes.length + 23,
+      healedBytes: cleanBytes.length,
+      droppedBytes: 23,
+      recoveredAtMs: now,
+    };
+    assert.deepEqual(truncatedStore.lastRecovery, expected);
+    assert.deepEqual(truncatedStore.status().lastRecovery, expected);
+    assert.equal(truncatedStore.status().records, 2);
+    assert.ok(await truncatedStore.read('inst-tiered:2'));
+  } finally {
+    await truncatedStore.close();
+  }
+
+  // Clean reopen must report no recovery event.
+  const cleanReopen = await SegmentStore.open({
+    root: env.root,
+    keyProvider: env.keyProvider,
+    maxSegmentBytes: 64 * 1024,
+    clock: () => now + 1000,
+  });
+  try {
+    assert.equal(cleanReopen.lastRecovery, null);
+    assert.equal(cleanReopen.status().lastRecovery, undefined);
+  } finally {
+    await cleanReopen.close();
+  }
+
+  // Write a short (< 32-byte) tail segment simulating crash during segment creation.
+  await writeFile(join(env.root, 'seg-00000002.cah'), Buffer.alloc(12, 0), { mode: 0o600 });
+  now = BASE_TIME + 9000;
+  const removedShortStore = await SegmentStore.open({
+    root: env.root,
+    keyProvider: env.keyProvider,
+    maxSegmentBytes: 64 * 1024,
+    clock: () => now,
+  });
+  try {
+    const expected = {
+      segmentSeq: 2,
+      action: 'removed-short-tail' as const,
+      originalBytes: 12,
+      healedBytes: 0,
+      droppedBytes: 12,
+      recoveredAtMs: now,
+    };
+    assert.deepEqual(removedShortStore.lastRecovery, expected);
+    assert.deepEqual(removedShortStore.status().lastRecovery, expected);
+    assert.equal(removedShortStore.status().records, 2);
+    assert.equal((await readdir(env.root)).includes('seg-00000002.cah'), false);
+
+    // forget({ all: true }) rotates storeId and must clear stale lastRecovery metadata.
+    await removedShortStore.forget({ all: true });
+    assert.equal(removedShortStore.lastRecovery, null);
+    assert.equal(removedShortStore.status().lastRecovery, undefined);
+  } finally {
+    await removedShortStore.close();
+  }
+});
+
+test('SegmentStore validates activeSyncIntervalMs and flushes active segment cleanly on idle and inline sync', async (t) => {
+  const env = await createTempEnv(t);
+  for (const invalidInterval of [5, 0, -10, 400_000]) {
+    await assert.rejects(
+      SegmentStore.open({
+        root: env.root,
+        keyProvider: env.keyProvider,
+        activeSyncIntervalMs: invalidInterval,
+      }),
+      expectCode('invalid-input'),
+    );
+  }
+
+  const now = BASE_TIME;
+  const syncIntervalMs = 100;
+  const store = await SegmentStore.open({
+    root: env.root,
+    keyProvider: env.keyProvider,
+    activeSyncIntervalMs: syncIntervalMs,
+    clock: () => now,
+  });
+  try {
+    await store.append(makeTextObs(1, 'sync-idle-frame', now + 10));
+    assert.equal(store.activeSyncCount, 0, 'first frame within sync interval must not force immediate datasync');
+
+    // Bounded poll waiting for the one-shot idle sync timer to flush via #enqueue.
+    const deadline = Date.now() + 2000;
+    while (store.activeSyncCount < 1 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(store.activeSyncCount, 1, 'idle sync timer must flush dirty active segment once');
+
+    // Remaining idle past another interval must not reschedule or spin timers.
+    await new Promise((resolve) => setTimeout(resolve, syncIntervalMs + 60));
+    assert.equal(store.activeSyncCount, 1, 'clean active segment must not wake repeatedly while idle');
+
+    // Subsequent append after interval elapsed must trigger inline periodic sync.
+    await store.append(makeTextObs(2, 'sync-inline-frame', now + 20));
+    assert.equal(store.activeSyncCount, 2, 'append after interval elapsed must sync inline');
+  } finally {
+    await store.close();
+  }
+
+  const reopened = await SegmentStore.open({
+    root: env.root,
+    keyProvider: env.keyProvider,
+    clock: () => now + 100,
+  });
+  try {
+    assert.equal(reopened.status().records, 2);
+    assert.equal(reopened.lastRecovery, null);
+  } finally {
+    await reopened.close();
+  }
+});

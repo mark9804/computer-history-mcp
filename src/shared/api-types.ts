@@ -82,6 +82,17 @@ export interface StorageInitProgress {
   bytesTotal: number;
 }
 
+export type StorageRecoveryAction = 'truncated-tail' | 'removed-short-tail';
+
+export interface StorageRecoveryEvent {
+  segmentSeq: number;
+  action: StorageRecoveryAction;
+  originalBytes: number;
+  healedBytes: number;
+  droppedBytes: number;
+  recoveredAtMs: number;
+}
+
 export interface StorageStatusSummary {
   state: 'open' | 'closed' | 'failed';
   storeId: string;
@@ -94,6 +105,7 @@ export interface StorageStatusSummary {
   forgetBeforeMs: number;
   retainedTimeRange: { fromTimeMs: number; toTimeMs: number } | null;
   counts: StorageRecordCounts;
+  lastRecovery?: StorageRecoveryEvent;
 }
 
 export interface CollectorAcceptedCounts {

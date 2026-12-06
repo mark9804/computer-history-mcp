@@ -15,6 +15,7 @@ export type {
   StorageErrorCode,
 } from './errors.ts';
 export {
+  assertExistingSafeDirectory,
   assertSafeDirectoryStat,
   assertSafeFileStat,
   defaultDataRoot,
@@ -39,6 +40,7 @@ export type {
   WindowsDpapiKeyProviderOptions,
 } from './key-provider.ts';
 export {
+  ACTIVE_SEGMENT_SYNC_INTERVAL_MS,
   HISTORY_MAX_BYTES,
   HISTORY_RETENTION_MS,
   HOT_CACHE_MAX_BYTES,
@@ -53,6 +55,7 @@ export type {
   SegmentOpenProgress,
   SegmentStoreOptions,
 } from './segment-store.ts';
+export type { StorageRecoveryAction, StorageRecoveryEvent } from '../shared/api-types.ts';
 export {
   applySingleSpanPatch,
   computeSingleSpanPatch,

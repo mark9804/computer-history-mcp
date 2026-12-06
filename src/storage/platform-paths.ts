@@ -125,6 +125,22 @@ export function assertSafeFileStat(
   }
 }
 
+export async function assertExistingSafeDirectory(
+  dir: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string> {
+  const normalized = validatePathString(dir);
+  try {
+    await verifyNoSymlinkChain(normalized);
+    const stat = await lstat(normalized);
+    assertSafeDirectoryStat(stat, platform);
+    return normalized;
+  } catch (error) {
+    if (error instanceof StorageError) throw error;
+    rejectStorage('io-failure');
+  }
+}
+
 export async function prepareDataDirectory(
   dir: string,
   options: PrepareDirectoryOptions = {},

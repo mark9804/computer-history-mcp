@@ -1,7 +1,8 @@
 import { constants, lstatSync, readFileSync } from 'node:fs';
-import { open as openFile } from 'node:fs/promises';
+import { lstat, open as openFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import type {
   CaptureStartOptions,
@@ -30,8 +31,9 @@ import { KEY_ERROR_CODES, KeyProviderError, safeKeyDiagnostic } from '../../stor
 import type { KeyDiagnostic } from '../../storage/errors.ts';
 import { createPlatformKeyProvider } from '../../storage/key-provider.ts';
 import type { KeyProvider } from '../../storage/key-provider.ts';
-import { defaultDataRoot } from '../../storage/platform-paths.ts';
+import { assertExistingSafeDirectory, assertSafeFileStat, defaultDataRoot } from '../../storage/platform-paths.ts';
 import { HISTORY_MAX_BYTES, HISTORY_RETENTION_MS, SegmentStore } from '../../storage/segment-store.ts';
+import { acquireStorageLock } from '../../storage/storage-lock.ts';
 import { CollectorDebugLog } from '../collectors/debug-log.ts';
 import { EvidenceCorrelator } from '../collectors/evidence-correlator.ts';
 import { spawnLocal } from '../collectors/local-process.ts';
@@ -272,7 +274,26 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
   const permissions = createPermissionActions({ executable: helperPath, spawn, platform });
   const navigator = createSourceNavigation({ executable: helperPath, spawn });
   const correlator = new EvidenceCorrelator();
-  const debugLog = new CollectorDebugLog(join(dataRoot, 'debug-log'), debugTrace);
+  const debugLogDir = join(dataRoot, 'debug-log');
+  // High-frequency IPC trace ring (8 MiB) separated from durable low-frequency lifecycle/recovery log (1 MiB).
+  const debugLog = new CollectorDebugLog(debugLogDir, debugTrace, {
+    filePrefix: 'trace',
+    maxFiles: 8,
+    maxFileBytes: 1_048_576,
+  });
+  const lifecycleLog = new CollectorDebugLog(debugLogDir, debugTrace, {
+    filePrefix: 'lifecycle',
+    maxFiles: 4,
+    maxFileBytes: 262_144,
+  });
+  const logLifecycle = (event: string, detail?: Record<string, string | number | boolean | null>) => {
+    if (!debugTrace) return;
+    lifecycleLog.append({
+      timeMs: Date.now(),
+      event,
+      ...(detail ? { detail } : {}),
+    });
+  };
 
   let store: SegmentStore | undefined;
   let storageInitProgress: StorageInitProgress | null = null;
@@ -332,18 +353,80 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
     try {
       await verifyKeyHelperIfNeeded();
       assertActive();
-      const opened = await SegmentStore.open({
-        root: dataRoot,
-        keyProvider,
-        retentionMs,
-        maxBytes,
-        ...(options.maxSegmentBytes !== undefined ? { maxSegmentBytes: options.maxSegmentBytes } : {}),
-        platform,
-        onProgress: (progress) => {
-          storageInitProgress = { ...progress };
-        },
-      });
+      const openStartedMs = performance.now();
+      let opened: SegmentStore;
+      try {
+        opened = await SegmentStore.open({
+          root: dataRoot,
+          keyProvider,
+          retentionMs,
+          maxBytes,
+          ...(options.maxSegmentBytes !== undefined ? { maxSegmentBytes: options.maxSegmentBytes } : {}),
+          platform,
+          onProgress: (progress) => {
+            storageInitProgress = { ...progress };
+          },
+        });
+      } catch (error) {
+        const failureReason = safeReason(error);
+        // Record open failures only under an ephemeral store.lock on an already-initialized safe dataRoot
+        // so failed probes never create directories, follow symlinks, race a live daemon, or leak open FDs.
+        if (debugTrace) {
+          try {
+            const safeRoot = await assertExistingSafeDirectory(dataRoot, platform);
+            const lockPath = join(safeRoot, 'store.lock');
+            assertSafeFileStat(await lstat(lockPath), platform);
+            const failureLock = await acquireStorageLock(lockPath, { platform });
+            try {
+              const failureLog = new CollectorDebugLog(join(safeRoot, 'debug-log'), true, {
+                filePrefix: 'lifecycle',
+                maxFiles: 4,
+                maxFileBytes: 262_144,
+              });
+              try {
+                await failureLog.prepare();
+                failureLog.append({
+                  timeMs: Date.now(),
+                  event: 'storage-open-failed',
+                  detail: { reason: failureReason },
+                });
+              } finally {
+                await failureLog.close();
+              }
+            } finally {
+              await failureLock.release();
+            }
+          } catch {
+            // Best-effort diagnostic only; preserve original open error.
+          }
+        }
+        throw error;
+      }
       await persistDeviceIdIfMissing(dataRoot, deviceId, platform);
+      const openMs = Math.round(performance.now() - openStartedMs);
+      const summary = opened.status();
+      const recovery = opened.lastRecovery;
+      if (debugTrace) {
+        await lifecycleLog.prepare();
+        if (recovery) {
+          logLifecycle('storage-tail-healed', {
+            segmentSeq: recovery.segmentSeq,
+            action: recovery.action,
+            originalBytes: recovery.originalBytes,
+            healedBytes: recovery.healedBytes,
+            droppedBytes: recovery.droppedBytes,
+            recoveredAtMs: recovery.recoveredAtMs,
+          });
+        }
+        logLifecycle('storage-opened', {
+          segments: summary.segments,
+          records: summary.records,
+          bytes: summary.bytes,
+          openMs,
+          healed: recovery !== null,
+        });
+        await lifecycleLog.flush();
+      }
       store = opened;
       if (!closed && !retentionTimer) {
         retentionTimer = setInterval(() => {
@@ -353,6 +436,8 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
             .pruneExpired()
             .catch(() => {
               reason = 'retention-failed';
+              logLifecycle('retention-failed', { reason: 'retention-failed' });
+              void lifecycleLog.flush();
               sourceGeneration++;
               controlEpoch++;
               correlator.clear();
@@ -460,6 +545,7 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
 
     if (debugTrace) {
       await debugLog.prepare();
+      await lifecycleLog.prepare();
       assertCurrent();
     }
 
@@ -477,7 +563,7 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
       deviceId,
       spawn,
       debugTrace,
-      ...(debugTrace ? { debugLog } : {}),
+      ...(debugTrace ? { debugLog, lifecycleLog } : {}),
       onObservation: async (observation: Observation, isCurrent) => {
         const stillAllowed = () => {
           if (closed || activeGeneration !== sourceGeneration || !isCurrent()) return false;
@@ -581,6 +667,7 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
         if (!(await pausing)) throw new Error('pause-failed');
         await store?.barrier();
         await debugLog.flush();
+        await lifecycleLog.flush();
         reason = '';
         return snapshotStatus();
       });
@@ -622,6 +709,7 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
         }
         await store?.barrier();
         await debugLog.flush();
+        await lifecycleLog.flush();
         reason = '';
         return snapshotStatus();
       });
@@ -644,6 +732,11 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
           await store?.barrier();
           await debugLog.flush();
         }
+        logLifecycle('service-reload-collector', {
+          wasRunning,
+          resumed: wasRunning && priorScope !== null,
+        });
+        await lifecycleLog.flush();
 
         // Never start capture if the service was stopped, paused, failed, or not-initialized.
         if (wasRunning && priorScope) {
@@ -800,7 +893,9 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
         failed = true;
       }
       await operations;
+      logLifecycle('service-close', { failed });
       await debugLog.close();
+      await lifecycleLog.close();
       try {
         await store?.close();
       } catch {

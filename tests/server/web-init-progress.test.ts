@@ -130,6 +130,9 @@ test('en and zh locales have identical UI keys including storage init progress l
     'initPhase_loading',
     'initPhase_evicting',
     'initSegmentsUnit',
+    'lastRecoveryLabel',
+    'recoveryAction_truncated_tail',
+    'recoveryAction_removed_short_tail',
   ] as const) {
     assert.ok(enLocale.ui[key].length > 0);
     assert.ok(zhLocale.ui[key].length > 0);
@@ -423,4 +426,92 @@ test('OverviewTab renders accessible progress bar while initializing and reflect
   assert.ok(scanBar.querySelector('.chmcp-progress-fill--indeterminate'));
   const otherClientBtn = container.querySelector('button.chmcp-btn[data-variant="primary"]') as HTMLButtonElement | null;
   assert.equal(otherClientBtn?.disabled, true);
+
+  // Storage card renders lastRecovery row only when crash tail-healing occurred.
+  const baseStorage = {
+    state: 'open' as const,
+    storeId: 'store-1',
+    generation: 0,
+    segments: 220,
+    records: 170_000,
+    bytes: 900 * 1024 * 1024,
+    retentionMs: 14 * 24 * 3_600_000,
+    maxBytes: 16 * 1024 * 1024 * 1024,
+    forgetBeforeMs: 0,
+    retainedTimeRange: { fromTimeMs: 1_700_000_000_000, toTimeMs: 1_700_000_100_000 },
+    counts: {
+      text: 100,
+      surface: 100,
+      selection: 0,
+      inputText: 0,
+      activity: 0,
+      menu: 0,
+      context: 0,
+      gap: 0,
+      gapDiscarded: 0,
+      gapException: 0,
+    },
+  };
+  await mod.act(async () => {
+    root!.render(
+      mod.React.createElement(mod.OverviewTab, {
+        status: { ...makeUninitStatus(), state: 'stopped', storage: baseStorage },
+        permissions: makePermissions(),
+        dataRoot: '/tmp/chmcp-test',
+        busy: false,
+        initializingKey: false,
+        initProgress: null,
+        t: tEn,
+        onInitKey: noop,
+        onStart: noop,
+        onPause: noop,
+        onResume: noop,
+        onStop: noop,
+        onReloadCollector: noop,
+        onRecheckPermissions: noop,
+        onPermissionAction: noop,
+      }),
+    );
+  });
+  assert.equal(container.textContent?.includes('Last crash recovery'), false);
+
+  await mod.act(async () => {
+    root!.render(
+      mod.React.createElement(mod.OverviewTab, {
+        status: {
+          ...makeUninitStatus(),
+          state: 'stopped',
+          storage: {
+            ...baseStorage,
+            lastRecovery: {
+              segmentSeq: 220,
+              action: 'truncated-tail',
+              originalBytes: 4096,
+              healedBytes: 3684,
+              droppedBytes: 412,
+              recoveredAtMs: 1_700_000_100_000,
+            },
+          },
+        },
+        permissions: makePermissions(),
+        dataRoot: '/tmp/chmcp-test',
+        busy: false,
+        initializingKey: false,
+        initProgress: null,
+        t: tEn,
+        onInitKey: noop,
+        onStart: noop,
+        onPause: noop,
+        onResume: noop,
+        onStop: noop,
+        onReloadCollector: noop,
+        onRecheckPermissions: noop,
+        onPermissionAction: noop,
+      }),
+    );
+  });
+  assert.ok(container.textContent?.includes('Last crash recovery'));
+  assert.ok(container.textContent?.includes('seg #220'));
+  assert.ok(container.textContent?.includes('truncated incomplete tail frame'));
+  assert.ok(container.textContent?.includes('-412 B'));
 });
