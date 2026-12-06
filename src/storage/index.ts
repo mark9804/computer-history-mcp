@@ -64,3 +64,16 @@ export {
   shouldStoreTextPatch,
 } from './text-delta.ts';
 export type { TextSpanPatch } from './text-delta.ts';
+export {
+  applySurfaceNodesPatch,
+  computeSurfaceNodesPatch,
+  DEFAULT_MAX_SURFACE_DELTA_CHAIN_DEPTH,
+  MIN_SURFACE_DELTA_BYTES,
+  shouldStoreSurfacePatch,
+} from './surface-delta.ts';
+export type {
+  SurfaceBoundsTuple,
+  SurfaceNodePatchEntry,
+  SurfaceNodeRefTuple,
+  SurfaceNodesPatch,
+} from './surface-delta.ts';
