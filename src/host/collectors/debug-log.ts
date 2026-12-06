@@ -1,14 +1,27 @@
 import { constants } from 'node:fs';
-import { mkdir, open } from 'node:fs/promises';
+import { lstat, open } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { DebugLogEntry } from '../../shared/ipc-types.ts';
+import {
+  assertExistingSafeDirectory,
+  assertSafeFileStat,
+  prepareDataDirectory,
+} from '../../storage/platform-paths.ts';
 
-const MAX_FILE_BYTES = 1_048_576;
-const MAX_FILES = 4;
+const DEFAULT_FILE_PREFIX = 'trace';
+const DEFAULT_MAX_FILE_BYTES = 1_048_576;
+const DEFAULT_MAX_FILES = 4;
 const MAX_QUEUE = 128;
 const MAX_QUEUE_BYTES = 512 * 1024;
 const MAX_LINE_BYTES = 8_192;
+const FILE_PREFIX_PATTERN = /^[a-z0-9-]{1,32}$/;
+
+export interface CollectorDebugLogOptions {
+  filePrefix?: string;
+  maxFiles?: number;
+  maxFileBytes?: number;
+}
 
 function sanitizeEntry(entry: DebugLogEntry): DebugLogEntry | null {
   if (
@@ -53,6 +66,9 @@ function sanitizeEntry(entry: DebugLogEntry): DebugLogEntry | null {
 export class CollectorDebugLog {
   readonly directory: string;
   readonly enabled: boolean;
+  readonly #filePrefix: string;
+  readonly #maxFiles: number;
+  readonly #maxFileBytes: number;
 
   #handle: FileHandle | undefined;
   #slot = 0;
@@ -64,9 +80,74 @@ export class CollectorDebugLog {
   #failed = false;
   #work: Promise<void> = Promise.resolve();
 
-  constructor(directory: string, enabled = false) {
+  constructor(directory: string, enabled = false, options: CollectorDebugLogOptions = {}) {
+    const filePrefix = options.filePrefix ?? DEFAULT_FILE_PREFIX;
+    const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
+    const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
+    if (
+      typeof filePrefix !== 'string' ||
+      !FILE_PREFIX_PATTERN.test(filePrefix) ||
+      !Number.isSafeInteger(maxFiles) ||
+      maxFiles < 1 ||
+      maxFiles > 32 ||
+      !Number.isSafeInteger(maxFileBytes) ||
+      maxFileBytes < 1024 ||
+      maxFileBytes > 16 * 1024 * 1024
+    ) {
+      throw new Error('invalid-debug-log-options');
+    }
     this.directory = directory;
     this.enabled = enabled === true;
+    this.#filePrefix = filePrefix;
+    this.#maxFiles = maxFiles;
+    this.#maxFileBytes = maxFileBytes;
+  }
+
+  #slotPath(slot: number): string {
+    return join(this.directory, `${this.#filePrefix}-${slot}.jsonl`);
+  }
+
+  async #assertSafeFileIfExists(filePath: string): Promise<void> {
+    try {
+      assertSafeFileStat(await lstat(filePath));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return;
+      }
+      throw error;
+    }
+  }
+
+  async #selectResumeSlot(): Promise<number> {
+    let bestSlot = 0;
+    let bestMtimeNs = -1n;
+    let bestSize = BigInt(Number.MAX_SAFE_INTEGER);
+
+    for (let slot = 0; slot < this.#maxFiles; slot++) {
+      const candidatePath = this.#slotPath(slot);
+      try {
+        const st = await lstat(candidatePath, { bigint: true });
+        assertSafeFileStat(st);
+        const mtimeNs = st.mtimeNs;
+        const size = st.size;
+        // On equal mtimeNs (e.g., wrap-around within one FS timestamp tick), the freshly
+        // rotated active slot is strictly smaller than the full slot it rotated out of.
+        if (
+          mtimeNs > bestMtimeNs ||
+          (mtimeNs === bestMtimeNs && (size < bestSize || (size === bestSize && slot > bestSlot)))
+        ) {
+          bestSlot = slot;
+          bestMtimeNs = mtimeNs;
+          bestSize = size;
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          continue;
+        }
+        throw error;
+      }
+    }
+    return bestSlot;
   }
 
   async prepare(): Promise<void> {
@@ -76,10 +157,18 @@ export class CollectorDebugLog {
     const init = this.#work.then(async () => {
       if (this.#opened || this.#closed || this.#failed) return;
       try {
-        await mkdir(this.directory, { recursive: true, mode: 0o700 });
-        const filePath = join(this.directory, `trace-${this.#slot}.jsonl`);
-        this.#handle = await open(filePath, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY, 0o600);
+        await prepareDataDirectory(this.directory);
+        // Resume the most recently written ring slot so restart rotation always evicts the oldest log, never the newest.
+        this.#slot = await this.#selectResumeSlot();
+        const filePath = this.#slotPath(this.#slot);
+        await this.#assertSafeFileIfExists(filePath);
+        this.#handle = await open(
+          filePath,
+          constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0),
+          0o600,
+        );
         const st = await this.#handle.stat();
+        assertSafeFileStat(st);
         this.#currentBytes = st.size;
         this.#opened = true;
       } catch {
@@ -111,8 +200,9 @@ export class CollectorDebugLog {
     this.#queuedBytes += line.length;
     this.#work = this.#work
       .then(async () => {
-        if (!this.#opened || this.#closed || this.#failed || !this.#handle) return;
-        if (this.#currentBytes + line.length > MAX_FILE_BYTES) {
+        // Drain entries queued before close() runs; close() only rejects new appends synchronously.
+        if (!this.#opened || this.#failed || !this.#handle) return;
+        if (this.#currentBytes + line.length > this.#maxFileBytes) {
           await this.#rotate();
         }
         if (!this.#handle) return;
@@ -143,9 +233,15 @@ export class CollectorDebugLog {
   }
 
   async close(): Promise<void> {
-    if (this.#closed) return;
+    if (!this.enabled) {
+      this.#closed = true;
+      return;
+    }
+    if (this.#closed) {
+      await this.#work;
+      return;
+    }
     this.#closed = true;
-    if (!this.enabled) return;
     const shutdown = this.#work.then(async () => {
       try {
         await this.#handle?.datasync();
@@ -161,9 +257,16 @@ export class CollectorDebugLog {
 
   async #rotate(): Promise<void> {
     await this.#releaseHandle();
-    this.#slot = (this.#slot + 1) % MAX_FILES;
-    const filePath = join(this.directory, `trace-${this.#slot}.jsonl`);
-    this.#handle = await open(filePath, constants.O_CREAT | constants.O_TRUNC | constants.O_WRONLY, 0o600);
+    await assertExistingSafeDirectory(this.directory);
+    this.#slot = (this.#slot + 1) % this.#maxFiles;
+    const filePath = this.#slotPath(this.#slot);
+    await this.#assertSafeFileIfExists(filePath);
+    this.#handle = await open(
+      filePath,
+      constants.O_CREAT | constants.O_TRUNC | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    assertSafeFileStat(await this.#handle.stat());
     this.#currentBytes = 0;
   }
 

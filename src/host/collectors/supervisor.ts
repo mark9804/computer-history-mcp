@@ -97,6 +97,7 @@ export interface SupervisorOptions {
   leaseDurationMs?: number;
   debugTrace?: boolean;
   debugLog?: CollectorDebugLog;
+  lifecycleLog?: CollectorDebugLog;
 }
 
 export class CollectorSupervisor {
@@ -263,13 +264,7 @@ export class CollectorSupervisor {
 
     const runId = this.instanceId;
     const logDebug = (event: string, detail?: Record<string, string | number | boolean | null>) => {
-      if (!this.options.debugTrace || !this.options.debugLog) return;
-      this.options.debugLog.append({
-        timeMs: Date.now(),
-        runId,
-        event,
-        ...(detail ? { detail } : {}),
-      });
+      this.logLifecycle(event, detail, runId);
     };
 
     this.debugTrace = new CollectorDebugTrace(this.options.debugTrace === true, {
@@ -759,6 +754,7 @@ export class CollectorSupervisor {
           }
           this.state = 'paused';
           this.reason = nativeReason(message.reason, this.reason || 'desktop-unavailable');
+          this.logLifecycle('collection-paused', { reason: this.reason });
           return;
         }
         if (
@@ -787,6 +783,11 @@ export class CollectorSupervisor {
           this.dispatchEnabled = true;
           this.state = 'running';
           this.reason = '';
+          const resumedReason =
+            message.reason === 'secure-input-cleared' || message.reason === 'desktop-unlocked'
+              ? message.reason
+              : 'desktop-resumed';
+          this.logLifecycle('collection-resumed', { reason: resumedReason });
           return;
         }
       }
@@ -983,6 +984,7 @@ export class CollectorSupervisor {
       this.state = 'paused';
       this.reason = reason;
       this.readRecovery = { stamp: structuredClone(stamp), controlEpoch: this.controlEpoch };
+      this.logLifecycle('read-recovery', { state: message.state, reason });
       return;
     }
     if (
@@ -1003,6 +1005,7 @@ export class CollectorSupervisor {
       this.dispatchEnabled = true;
       this.state = 'running';
       this.reason = '';
+      this.logLifecycle('read-recovery', { state: message.state, reason });
       return;
     }
     if (
@@ -1023,6 +1026,7 @@ export class CollectorSupervisor {
       this.dispatchEnabled = false;
       this.state = 'paused';
       if (!this.userPaused) this.reason = reason;
+      this.logLifecycle('read-recovery', { state: message.state, reason });
       return;
     }
     this.fail('unexpected-helper-response');
@@ -1205,15 +1209,29 @@ export class CollectorSupervisor {
       pending.reject(new Error(reason));
     }
     this.requests.clear();
-    if (this.instanceId && this.options.debugTrace && this.options.debugLog) {
-      this.options.debugLog.append({
-        timeMs: Date.now(),
-        runId: this.instanceId,
-        event: 'collector-fault',
-        detail: { phase, reason },
-      });
+    if (this.instanceId) {
+      this.logLifecycle('collector-fault', { phase, reason }, this.instanceId);
+      const target = this.options.lifecycleLog ?? this.options.debugLog;
+      if (this.options.debugTrace && target) {
+        void target.flush();
+      }
     }
     this.process?.terminate();
+  }
+
+  private logLifecycle(
+    event: string,
+    detail?: Record<string, string | number | boolean | null>,
+    runId = this.instanceId,
+  ): void {
+    const target = this.options.lifecycleLog ?? this.options.debugLog;
+    if (!this.options.debugTrace || !target) return;
+    target.append({
+      timeMs: Date.now(),
+      ...(runId ? { runId } : {}),
+      event,
+      ...(detail ? { detail } : {}),
+    });
   }
 
   stop(): Promise<SupervisorStatus> {

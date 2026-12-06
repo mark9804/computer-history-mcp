@@ -21,6 +21,7 @@ import type {
   HistoryQueryResult,
   HistoryTextDelta,
   StorageRecordCounts,
+  StorageRecoveryEvent,
   StorageStatusSummary,
 } from '../shared/api-types.ts';
 import { classifyGap } from '../shared/gap-classification.ts';
@@ -67,6 +68,7 @@ export const HISTORY_MAX_BYTES = 16 * 1024 * 1024 * 1024;
 export const HOT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 export const HOT_CACHE_MAX_SEGMENTS = 16;
 export const SEGMENT_HEADER_BYTES = 32;
+export const ACTIVE_SEGMENT_SYNC_INTERVAL_MS = 5_000;
 
 const BLOOM_BYTES = 4096;
 const BLOOM_BITS = BLOOM_BYTES * 8;
@@ -226,6 +228,7 @@ export interface SegmentStoreOptions {
   maxSegmentBytes?: number;
   hotCacheMaxBytes?: number;
   hotCacheMaxSegments?: number;
+  activeSyncIntervalMs?: number;
   clock?: () => number;
   platform?: NodeJS.Platform;
   nativeLock?: NativeStorageLock;
@@ -810,6 +813,7 @@ export class SegmentStore {
   readonly #maxSegmentBytes: number;
   readonly #hotCacheMaxBytes: number;
   readonly #hotCacheMaxSegments: number;
+  readonly #activeSyncIntervalMs: number;
   readonly #clock: () => number;
   readonly #platform: NodeJS.Platform;
   readonly #cursorKey = randomBytes(32);
@@ -826,11 +830,16 @@ export class SegmentStore {
   #nextOrder = 0;
   #nextSegmentSeq = 1;
   #lastEvictionCutoffMs = -Infinity;
+  #lastRecovery: StorageRecoveryEvent | null = null;
 
   #segments: SegmentInfo[] = [];
   #activeSegment: SegmentInfo | null = null;
   #activeSegmentBaselineSeq = 0;
   #activeSegmentBaselines = new Map<string, TextDeltaBaseline>();
+  #activeDirty = false;
+  #lastActiveSyncMs = 0;
+  #activeSyncCount = 0;
+  #activeSyncTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Bounded LRU cache of decoded segments; activeSegment is always pinned while open.
   #hotCache = new Map<number, CachedSegment>();
@@ -856,6 +865,7 @@ export class SegmentStore {
       maxSegmentBytes: number;
       hotCacheMaxBytes: number;
       hotCacheMaxSegments: number;
+      activeSyncIntervalMs: number;
       clock: () => number;
       platform: NodeJS.Platform;
     },
@@ -868,6 +878,7 @@ export class SegmentStore {
     this.#maxSegmentBytes = options.maxSegmentBytes;
     this.#hotCacheMaxBytes = options.hotCacheMaxBytes;
     this.#hotCacheMaxSegments = options.hotCacheMaxSegments;
+    this.#activeSyncIntervalMs = options.activeSyncIntervalMs;
     this.#clock = options.clock;
     this.#platform = options.platform;
   }
@@ -878,6 +889,7 @@ export class SegmentStore {
     const maxSegmentBytes = options.maxSegmentBytes ?? SEGMENT_MAX_BYTES;
     const hotCacheMaxBytes = options.hotCacheMaxBytes ?? HOT_CACHE_MAX_BYTES;
     const hotCacheMaxSegments = options.hotCacheMaxSegments ?? HOT_CACHE_MAX_SEGMENTS;
+    const activeSyncIntervalMs = options.activeSyncIntervalMs ?? ACTIVE_SEGMENT_SYNC_INTERVAL_MS;
     const platform = options.platform ?? process.platform;
     const clock = options.clock ?? Date.now;
 
@@ -888,6 +900,7 @@ export class SegmentStore {
       !isSafeInt(maxSegmentBytes, 512, HISTORY_MAX_BYTES * 8) ||
       !isSafeInt(hotCacheMaxBytes, 1024, HISTORY_MAX_BYTES) ||
       !isSafeInt(hotCacheMaxSegments, 1, 1024) ||
+      !isSafeInt(activeSyncIntervalMs, 10, 300_000) ||
       typeof clock !== 'function' ||
       (options.onProgress !== undefined && typeof options.onProgress !== 'function')
     ) {
@@ -922,6 +935,7 @@ export class SegmentStore {
         maxSegmentBytes,
         hotCacheMaxBytes,
         hotCacheMaxSegments,
+        activeSyncIntervalMs,
         clock,
         platform,
       });
@@ -959,6 +973,14 @@ export class SegmentStore {
 
   get root(): string {
     return this.#root;
+  }
+
+  get lastRecovery(): StorageRecoveryEvent | null {
+    return this.#lastRecovery ? { ...this.#lastRecovery } : null;
+  }
+
+  get activeSyncCount(): number {
+    return this.#activeSyncCount;
   }
 
   isOpenForRead(): boolean {
@@ -1000,6 +1022,7 @@ export class SegmentStore {
       forgetBeforeMs: this.#meta.forgetBeforeMs,
       retainedTimeRange: totalRecords > 0 ? { fromTimeMs, toTimeMs } : null,
       counts,
+      ...(this.#lastRecovery ? { lastRecovery: { ...this.#lastRecovery } } : {}),
     };
   }
 
@@ -1246,6 +1269,19 @@ export class SegmentStore {
 
         if (active.bytes >= this.#maxSegmentBytes) {
           await this.#rollActiveSegment(now);
+        } else {
+          // Bound hard-crash data loss in OS page cache without forcing a datasync on every frame.
+          const monoNow = performance.now();
+          if (monoNow - this.#lastActiveSyncMs >= this.#activeSyncIntervalMs) {
+            await active.handle.datasync();
+            this.#activeSyncCount++;
+            this.#lastActiveSyncMs = performance.now();
+            this.#activeDirty = false;
+            this.#clearActiveSyncTimer();
+          } else {
+            this.#activeDirty = true;
+            this.#scheduleActiveSync();
+          }
         }
       } finally {
         plainBytes.fill(0);
@@ -1666,6 +1702,7 @@ export class SegmentStore {
         }
         this.#segments = [];
         this.#nextSegmentSeq = 1;
+        this.#lastRecovery = null;
         this.#clearMemory();
         this.#meta = {
           version: 1,
@@ -1721,6 +1758,10 @@ export class SegmentStore {
       await this.#verifyDirectory();
       if (this.#activeSegment?.handle) {
         await this.#activeSegment.handle.datasync();
+        this.#activeSyncCount++;
+        this.#activeDirty = false;
+        this.#lastActiveSyncMs = performance.now();
+        this.#clearActiveSyncTimer();
       }
     });
   }
@@ -1728,6 +1769,7 @@ export class SegmentStore {
   async close(): Promise<void> {
     if (this.#state === 'closed') return;
     this.#closing = true;
+    this.#clearActiveSyncTimer();
     this.#invalidateCursors();
     await this.#tail;
     let closeError: unknown;
@@ -2175,6 +2217,8 @@ export class SegmentStore {
         const safe = toStorageError(error);
         if (FATAL_CODES.has(safe.code)) {
           this.#state = 'failed';
+          this.#clearActiveSyncTimer();
+          this.#activeDirty = false;
           await this.#closeActiveSegment().catch(() => {});
           this.#clearMemory();
           this.#cursors.clear();
@@ -2366,6 +2410,14 @@ export class SegmentStore {
           if (isLast) {
             await unlink(candidate.filePath);
             this.#nextSegmentSeq = candidate.seq;
+            this.#lastRecovery = {
+              segmentSeq: candidate.seq,
+              action: 'removed-short-tail',
+              originalBytes: bytes.length,
+              healedBytes: 0,
+              droppedBytes: bytes.length,
+              recoveredAtMs: this.#now(),
+            };
             bytesLoaded += candidate.bytes;
             reportOpenProgress(onProgress, {
               phase: 'loading',
@@ -2424,6 +2476,14 @@ export class SegmentStore {
           await truncate(candidate.filePath, decoded.truncatedAt);
           finalBytes = decoded.truncatedAt;
           decoded.cached.diskBytes = finalBytes;
+          this.#lastRecovery = {
+            segmentSeq: candidate.seq,
+            action: 'truncated-tail',
+            originalBytes: bytes.length,
+            healedBytes: decoded.truncatedAt,
+            droppedBytes: bytes.length - decoded.truncatedAt,
+            recoveredAtMs: this.#now(),
+          };
         }
 
         this.#nextOrder = baseOrder + decoded.frameCount;
@@ -2492,6 +2552,8 @@ export class SegmentStore {
       );
       tail.handle = handle;
       this.#activeSegment = tail;
+      this.#activeDirty = false;
+      this.#lastActiveSyncMs = performance.now();
       return tail;
     }
 
@@ -2536,13 +2598,54 @@ export class SegmentStore {
     });
     this.#segments.push(seg);
     this.#activeSegment = seg;
+    this.#activeDirty = false;
+    this.#lastActiveSyncMs = performance.now();
     this.#putCachedSegment(createEmptyCachedSegment(seq, SEGMENT_HEADER_BYTES));
     this.#activeSegmentBaselineSeq = seg.seq;
     this.#activeSegmentBaselines.clear();
     return seg;
   }
 
+  #clearActiveSyncTimer(): void {
+    if (this.#activeSyncTimer !== undefined) {
+      clearTimeout(this.#activeSyncTimer);
+      this.#activeSyncTimer = undefined;
+    }
+  }
+
+  #scheduleActiveSync(): void {
+    if (this.#activeSyncTimer !== undefined || this.#closing || this.#state !== 'open') {
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.#activeSyncTimer = undefined;
+      if (!this.#activeDirty || this.#closing || this.#state !== 'open') return;
+      void this.#enqueue(async () => {
+        if (!this.#activeDirty || !this.#activeSegment?.handle) return;
+        await this.#activeSegment.handle.datasync();
+        this.#activeSyncCount++;
+        this.#activeDirty = false;
+        this.#lastActiveSyncMs = performance.now();
+      }).catch((err: unknown) => {
+        // Retry on transient queue saturation so dirty frames stay bounded by activeSyncIntervalMs.
+        if (
+          err instanceof StorageError &&
+          err.code === 'budget-exceeded' &&
+          this.#activeDirty &&
+          !this.#closing &&
+          this.#state === 'open'
+        ) {
+          this.#scheduleActiveSync();
+        }
+      });
+    }, this.#activeSyncIntervalMs);
+    timer.unref();
+    this.#activeSyncTimer = timer;
+  }
+
   async #closeActiveSegment(): Promise<void> {
+    this.#clearActiveSyncTimer();
+    this.#activeDirty = false;
     const active = this.#activeSegment;
     if (!active) return;
     this.#activeSegment = null;

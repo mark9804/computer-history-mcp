@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { lstat, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -404,5 +404,285 @@ test('HistoryService exposes live storageInitProgress during initializeKey and c
     assert.equal((await failingService.status()).storageInitProgress, undefined);
   } finally {
     await failingService.close();
+  }
+});
+
+test('CollectorDebugLog resumes newest ring slot on restart, evicts oldest slot, and rejects symlinks/invalid options', async (t) => {
+  const base = await makeTempDir(t);
+  assert.throws(() => new CollectorDebugLog(base, true, { filePrefix: '../escape' }), /invalid-debug-log-options/);
+  assert.throws(() => new CollectorDebugLog(base, true, { filePrefix: 'a'.repeat(33) }), /invalid-debug-log-options/);
+  assert.throws(() => new CollectorDebugLog(base, true, { maxFiles: 0 }), /invalid-debug-log-options/);
+  assert.throws(() => new CollectorDebugLog(base, true, { maxFileBytes: 128 }), /invalid-debug-log-options/);
+
+  const ringDir = join(base, 'ring-resume');
+  const opts = { filePrefix: 'lifecycle', maxFiles: 3, maxFileBytes: 1024 };
+  const log1 = new CollectorDebugLog(ringDir, true, opts);
+  await log1.prepare();
+
+  const filler = 'x'.repeat(200);
+  // Each line is ~265 B: 3 lines fit in slot 0 (~795 B), 4th spills into slot 1 (~265 B, partial).
+  for (let i = 0; i < 4; i++) {
+    log1.append({ timeMs: NOW + i, event: `run1-ev-${i}`, detail: { pad: filler } });
+  }
+  await log1.close();
+
+  const slot0Path = join(ringDir, 'lifecycle-0.jsonl');
+  const slot1Path = join(ringDir, 'lifecycle-1.jsonl');
+  const slot2Path = join(ringDir, 'lifecycle-2.jsonl');
+  // Make slot 0 strictly older than slot 1 so mtime ordering is deterministic on every filesystem.
+  await utimes(slot0Path, new Date(NOW - 60_000), new Date(NOW - 60_000));
+  await utimes(slot1Path, new Date(NOW), new Date(NOW));
+
+  const preRestartSlot1 = await readFile(slot1Path, 'utf8');
+  assert.ok(preRestartSlot1.includes('run1-ev-3'));
+
+  // Reopen after simulated crash/restart: must append into newest slot 1, then rotate into slot 2 (never truncating slot 1 first).
+  const log2 = new CollectorDebugLog(ringDir, true, opts);
+  await log2.prepare();
+  for (let i = 0; i < 4; i++) {
+    log2.append({ timeMs: NOW + 1000 + i, event: `run2-ev-${i}`, detail: { pad: filler } });
+  }
+  await log2.close();
+
+  const postRestartSlot1 = await readFile(slot1Path, 'utf8');
+  assert.ok(postRestartSlot1.includes('run1-ev-3'), 'newest pre-crash slot must not be truncated on restart');
+  assert.ok(postRestartSlot1.includes('run2-ev-0'), 'restart must resume appending to newest pre-crash slot');
+  const slot2Content = await readFile(slot2Path, 'utf8');
+  assert.ok(slot2Content.includes('run2-ev-3'), 'rotation after resuming slot 1 must advance into slot 2');
+
+  // Wrap-around with identical mtime: slot 2 is nearly full while wrapped slot 0 is fresh/smaller;
+  // resume must pick smaller slot 0 rather than older higher-index slot 2.
+  const wrapDir = join(base, 'ring-wrap');
+  await mkdir(wrapDir, { recursive: true, mode: 0o700 });
+  const wrapSlot0 = join(wrapDir, 'lifecycle-0.jsonl');
+  const wrapSlot1 = join(wrapDir, 'lifecycle-1.jsonl');
+  const wrapSlot2 = join(wrapDir, 'lifecycle-2.jsonl');
+  await writeFile(wrapSlot0, JSON.stringify({ timeMs: NOW, event: 'wrap-newest-slot0' }) + '\n', { mode: 0o600 });
+  await writeFile(wrapSlot1, 'a'.repeat(900) + '\n', { mode: 0o600 });
+  await writeFile(wrapSlot2, 'b'.repeat(900) + '\n', { mode: 0o600 });
+  const sameTime = new Date(NOW);
+  await utimes(wrapSlot1, new Date(NOW - 10_000), new Date(NOW - 10_000));
+  await utimes(wrapSlot2, sameTime, sameTime);
+  await utimes(wrapSlot0, sameTime, sameTime);
+
+  const wrapLog = new CollectorDebugLog(wrapDir, true, opts);
+  await wrapLog.prepare();
+  wrapLog.append({ timeMs: NOW + 50, event: 'wrap-appended-to-slot0' });
+  await Promise.all([wrapLog.close(), wrapLog.close()]);
+  const postWrapSlot0 = await readFile(wrapSlot0, 'utf8');
+  assert.ok(postWrapSlot0.includes('wrap-newest-slot0'));
+  assert.ok(postWrapSlot0.includes('wrap-appended-to-slot0'));
+
+  const dirLinkType = process.platform === 'win32' ? 'junction' : undefined;
+
+  // Symlinked slot file must fail closed without following or overwriting the target.
+  const symDir = join(base, 'sym-log');
+  const outsideTarget = join(base, 'outside.txt');
+  await writeFile(outsideTarget, 'untouched', 'utf8');
+  const symLogSetup = new CollectorDebugLog(symDir, true, { filePrefix: 'lifecycle', maxFiles: 2, maxFileBytes: 1024 });
+  await symLogSetup.prepare();
+  await symLogSetup.close();
+  await rm(join(symDir, 'lifecycle-0.jsonl'));
+  let fileSymlinkCreated = false;
+  try {
+    await symlink(outsideTarget, join(symDir, 'lifecycle-0.jsonl'));
+    fileSymlinkCreated = true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (!(process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES'))) {
+      throw error;
+    }
+  }
+  if (fileSymlinkCreated) {
+    const symLog = new CollectorDebugLog(symDir, true, { filePrefix: 'lifecycle', maxFiles: 2, maxFileBytes: 1024 });
+    await symLog.prepare();
+    symLog.append({ timeMs: NOW, event: 'should-not-write' });
+    await symLog.close();
+    assert.equal(await readFile(outsideTarget, 'utf8'), 'untouched');
+  }
+
+  // Symlinked log directory itself must fail closed without creating files in the target directory.
+  const outsideDir = join(base, 'outside-dir');
+  await mkdir(outsideDir, { recursive: true, mode: 0o700 });
+  const symlinkedLogDir = join(base, 'symlinked-debug-log');
+  await symlink(outsideDir, symlinkedLogDir, dirLinkType);
+  const symDirLog = new CollectorDebugLog(symlinkedLogDir, true, { filePrefix: 'lifecycle', maxFiles: 2, maxFileBytes: 1024 });
+  await symDirLog.prepare();
+  symDirLog.append({ timeMs: NOW, event: 'should-not-write-dir' });
+  await symDirLog.close();
+  assert.deepEqual(await readdir(outsideDir), []);
+});
+
+test('HistoryService logs storage-tail-healed and storage-opened into dedicated lifecycle log when debugTrace=true', async (t) => {
+  const base = await makeTempDir(t);
+  const dataRoot = join(base, 'healed-service');
+  const keyProvider = new MemoryKeyProvider();
+  await keyProvider.getOrCreateKey();
+
+  const recentNow = Date.now();
+  const seeded = await SegmentStore.open({ root: dataRoot, keyProvider, clock: () => recentNow });
+  await seeded.append(makeCorrelatedObservation('surface', 1, recentNow));
+  await seeded.close();
+
+  // Append a 17-byte partial frame (valid 4-byte length header > remaining bytes) simulating crash mid-write.
+  const partial17 = Buffer.alloc(17, 0xcd);
+  partial17.writeUInt32BE(200, 0);
+  await appendFile(join(dataRoot, 'seg-00000001.cah'), partial17);
+
+  // With debugTrace=false, lastRecovery is surfaced via status() without creating debug-log/.
+  const quietSvc = createHistoryService({ dataRoot, deviceId: 'dev-quiet', keyProvider, debugTrace: false });
+  try {
+    const st = await quietSvc.initializeKey();
+    assert.equal(st.storage?.lastRecovery?.action, 'truncated-tail');
+    assert.equal(st.storage?.lastRecovery?.droppedBytes, 17);
+    await assert.rejects(lstat(join(dataRoot, 'debug-log')), { code: 'ENOENT' });
+  } finally {
+    await quietSvc.close();
+  }
+
+  // Append another partial tail write and open with debugTrace=true to verify lifecycle-0.jsonl persistence.
+  const partial19 = Buffer.alloc(19, 0xef);
+  partial19.writeUInt32BE(200, 0);
+  await appendFile(join(dataRoot, 'seg-00000001.cah'), partial19);
+  const tracedSvc = createHistoryService({ dataRoot, deviceId: 'dev-traced', keyProvider, debugTrace: true });
+  try {
+    const st = await tracedSvc.initializeKey();
+    assert.equal(st.storage?.lastRecovery?.action, 'truncated-tail');
+    assert.equal(st.storage?.lastRecovery?.droppedBytes, 19);
+
+    const lifecyclePath = join(dataRoot, 'debug-log', 'lifecycle-0.jsonl');
+    const entries = (await readFile(lifecyclePath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { event: string; detail?: Record<string, unknown> });
+
+    const healedEntry = entries.find((e) => e.event === 'storage-tail-healed');
+    assert.ok(healedEntry);
+    assert.equal(healedEntry.detail?.segmentSeq, 1);
+    assert.equal(healedEntry.detail?.action, 'truncated-tail');
+    assert.equal(healedEntry.detail?.droppedBytes, 19);
+
+    const openedEntry = entries.find((e) => e.event === 'storage-opened');
+    assert.ok(openedEntry);
+    assert.equal(openedEntry.detail?.healed, true);
+    assert.equal(openedEntry.detail?.records, 1);
+  } finally {
+    await tracedSvc.close();
+  }
+
+  // Verify service-close entry queued right before close() was drained and persisted cleanly.
+  const finalEntries = (await readFile(join(dataRoot, 'debug-log', 'lifecycle-0.jsonl'), 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as { event: string; detail?: Record<string, unknown> });
+  assert.ok(finalEntries.some((e) => e.event === 'service-close' && e.detail?.failed === false));
+
+  const dirLinkType = process.platform === 'win32' ? 'junction' : undefined;
+
+  // Security & non-creation invariants when debugTrace=true:
+  // 1) Symlinked dataRoot must fail with unsafe-path and never create debug-log/ in the symlink target.
+  const outsideTargetDir = join(base, 'symlink-target-root');
+  await mkdir(outsideTargetDir, { recursive: true, mode: 0o700 });
+  const symlinkedDataRoot = join(base, 'symlink-data-root');
+  await symlink(outsideTargetDir, symlinkedDataRoot, dirLinkType);
+  const symRootSvc = createHistoryService({
+    dataRoot: symlinkedDataRoot,
+    deviceId: 'dev-sym-root',
+    keyProvider,
+    debugTrace: true,
+  });
+  try {
+    await assert.rejects(symRootSvc.initializeKey(), { message: 'unsafe-path' });
+    assert.deepEqual(await readdir(outsideTargetDir), []);
+  } finally {
+    await symRootSvc.close();
+  }
+
+  // 2) Ancestor symlink with existing 0o700 leaf + existing store.lock + missing key must never write
+  // debug-log/ through the symlink chain (specifically exercising assertExistingSafeDirectory).
+  const ancestorReal = join(base, 'ancestor-real');
+  const ancestorLeaf = join(ancestorReal, 'leaf-data');
+  await mkdir(ancestorLeaf, { recursive: true, mode: 0o700 });
+  await writeFile(join(ancestorLeaf, 'store.lock'), '', { mode: 0o600 });
+  const ancestorLink = join(base, 'ancestor-link');
+  await symlink(ancestorReal, ancestorLink, dirLinkType);
+  const ancestorMissingKeySvc = createHistoryService({
+    dataRoot: join(ancestorLink, 'leaf-data'),
+    deviceId: 'dev-anc-sym',
+    keyProvider: new MemoryKeyProvider(),
+    debugTrace: true,
+  });
+  try {
+    await assert.rejects(ancestorMissingKeySvc.search({}));
+    assert.deepEqual(await readdir(ancestorLeaf), ['store.lock']);
+  } finally {
+    await ancestorMissingKeySvc.close();
+  }
+
+  // 3) Live lock contention (both same-key already-owned and pre-lock missing-key failure)
+  // must never create or write into the active daemon's debug-log/.
+  const ownedRoot = join(base, 'owned-root');
+  const ownerStore = await SegmentStore.open({ root: ownedRoot, keyProvider, clock: () => recentNow });
+  const contenderSvc = createHistoryService({
+    dataRoot: ownedRoot,
+    deviceId: 'dev-contender',
+    keyProvider,
+    debugTrace: true,
+  });
+  const missingKeyContenderSvc = createHistoryService({
+    dataRoot: ownedRoot,
+    deviceId: 'dev-contender-nokey',
+    keyProvider: new MemoryKeyProvider(),
+    debugTrace: true,
+  });
+  try {
+    await assert.rejects(contenderSvc.initializeKey(), { message: 'already-owned' });
+    await assert.rejects(missingKeyContenderSvc.search({}));
+    await assert.rejects(lstat(join(ownedRoot, 'debug-log')), { code: 'ENOENT' });
+  } finally {
+    await contenderSvc.close();
+    await missingKeyContenderSvc.close();
+    await ownerStore.close();
+  }
+
+  // Once the owner releases store.lock, a failed open on the initialized store records
+  // storage-open-failed under an ephemeral lock and releases both lock and FD immediately.
+  const wrongKey = new MemoryKeyProvider();
+  await wrongKey.getOrCreateKey();
+  const wrongKeySvc = createHistoryService({
+    dataRoot: ownedRoot,
+    deviceId: 'dev-wrong-key',
+    keyProvider: wrongKey,
+    debugTrace: true,
+  });
+  try {
+    await assert.rejects(wrongKeySvc.search({}), { message: 'authentication-failed' });
+    const failEntries = (await readFile(join(ownedRoot, 'debug-log', 'lifecycle-0.jsonl'), 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { event: string; detail?: Record<string, unknown> });
+    assert.ok(failEntries.some((e) => e.event === 'storage-open-failed' && e.detail?.reason === 'authentication-failed'));
+
+    // Verify ephemeral lock was released so a valid opener can acquire store.lock immediately.
+    const validReopen = await SegmentStore.open({ root: ownedRoot, keyProvider, clock: () => recentNow });
+    await validReopen.close();
+  } finally {
+    await wrongKeySvc.close();
+  }
+
+  // 4) Failed openStore() when key is missing and dataRoot does not exist must not create dataRoot or debug-log/.
+  const missingRoot = join(base, 'never-created-root');
+  const uninitKeyProvider = new MemoryKeyProvider();
+  const missingKeySvc = createHistoryService({
+    dataRoot: missingRoot,
+    deviceId: 'dev-missing-key',
+    keyProvider: uninitKeyProvider,
+    debugTrace: true,
+  });
+  try {
+    await assert.rejects(missingKeySvc.search({}));
+    await assert.rejects(lstat(missingRoot), { code: 'ENOENT' });
+  } finally {
+    await missingKeySvc.close();
   }
 });

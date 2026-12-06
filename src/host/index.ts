@@ -8,6 +8,7 @@ export type {
 } from './managed-runner.ts';
 export { CollectorAdmission } from './collectors/admission.ts';
 export { CollectorDebugLog } from './collectors/debug-log.ts';
+export type { CollectorDebugLogOptions } from './collectors/debug-log.ts';
 export { CollectorDebugTrace } from './collectors/debug-trace.ts';
 export {
   canRelateEvidence,

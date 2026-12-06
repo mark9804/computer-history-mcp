@@ -6,6 +6,7 @@ import type {
   ServiceStatus,
   StorageInitPhase,
   StorageInitProgress,
+  StorageRecoveryAction,
 } from '../../shared/api-types.ts';
 import { formatBytes, formatDurationDays, formatTime } from '../format.ts';
 import type { MessageKey, Translate } from '../i18n.ts';
@@ -68,6 +69,11 @@ const INIT_PHASE_KEY: Record<StorageInitPhase, MessageKey> = {
   scanning: 'initPhase_scanning',
   loading: 'initPhase_loading',
   evicting: 'initPhase_evicting',
+};
+
+const RECOVERY_ACTION_KEY: Record<StorageRecoveryAction, MessageKey> = {
+  'truncated-tail': 'recoveryAction_truncated_tail',
+  'removed-short-tail': 'recoveryAction_removed_short_tail',
 };
 
 export function OverviewTab({
@@ -301,6 +307,15 @@ export function OverviewTab({
                   : '-'}
               </dd>
             </div>
+            {storage.lastRecovery ? (
+              <div style={{ gridColumn: '1 / -1' }}>
+                <dt>{t('lastRecoveryLabel')}</dt>
+                <dd className="chmcp-mono">
+                  seg #{storage.lastRecovery.segmentSeq}: {t(RECOVERY_ACTION_KEY[storage.lastRecovery.action])} (-
+                  {formatBytes(storage.lastRecovery.droppedBytes)}, {formatTime(storage.lastRecovery.recoveredAtMs)})
+                </dd>
+              </div>
+            ) : null}
           </dl>
         )}
 
