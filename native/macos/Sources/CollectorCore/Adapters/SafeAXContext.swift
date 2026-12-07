@@ -13,8 +13,17 @@ public enum AXBackendInspection {
         windowTitle: String? = nil,
         absoluteRect: SurfaceAbsoluteRect? = nil,
         identifier: String? = nil,
-        label: String? = nil
+        label: String? = nil,
+        title: String? = nil,
+        description: String? = nil
     )
+    case pruned(WeightedSurfaceTraversalReason)
+    case fatal(SurfaceReadFailure)
+}
+
+public enum AXBackendControlValueRead: Equatable {
+    case value(rawValue: AXControlRawValue?, valueDescription: String?)
+    case unavailable
     case pruned(WeightedSurfaceTraversalReason)
     case fatal(SurfaceReadFailure)
 }
@@ -45,6 +54,7 @@ public protocol AXSurfaceBackend: AnyObject {
     func parentBackendNode(of index: Int) -> Int?
     func childrenBackendPage(of index: Int, expectedRole: String, offset: Int, limit: Int) -> WeightedSurfaceChildrenRead<Int>
     func readBackendNodeText(_ index: Int, expectedRole: String, maxUnits: Int, staticTextProbe: StaticTextPolicy) -> AXBackendTextRead
+    func readBackendControlValue(_ index: Int, expectedRole: String, maxUnits: Int) -> AXBackendControlValueRead
     func readBackendNodeBounds(_ index: Int, windowRect: SurfaceAbsoluteRect) -> (SurfaceBounds, Int64)?
     func readBackendWindowRect() -> SurfaceAbsoluteRect?
     func verifyFinalSurfaceBoundary() -> SurfaceReadFailure?
@@ -60,7 +70,7 @@ public extension AXSurfaceBackend {
     func bindSurfaceContext(_ context: SafeAXContext?) {}
     func inspectBackendNodeSecurity(_ index: Int, isRoot: Bool) -> AXBackendSecurityInspection {
         switch inspectBackendNode(index, isRoot: isRoot) {
-        case let .allowed(role, subrole, protectedContent, _, isFocused, _, _, _, _, _, _, _):
+        case let .allowed(role, subrole, protectedContent, _, isFocused, _, _, _, _, _, _, _, _, _):
             return .allowed(
                 role: role,
                 subrole: subrole,
@@ -72,6 +82,9 @@ public extension AXSurfaceBackend {
         case .fatal(let failure):
             return .fatal(failure)
         }
+    }
+    func readBackendControlValue(_ index: Int, expectedRole: String, maxUnits: Int) -> AXBackendControlValueRead {
+        .unavailable
     }
     func resolveRegionParentRoot() -> Int? { nil }
     func classifyStrictNodeSecurity(
@@ -97,6 +110,8 @@ public final class SafeAXContext {
         let absoluteRect: SurfaceAbsoluteRect?
         let identifier: String?
         let label: String?
+        let title: String?
+        let description: String?
     }
 
     private enum NodeGateOutcome {
@@ -145,6 +160,8 @@ public final class SafeAXContext {
     internal private(set) var inspectedNodes: [AXNodeHandle: AXNodeInfo] = [:]
     internal private(set) var sampledBounds: [AXNodeHandle: (SurfaceBounds, Int64)] = [:]
     internal private(set) var chargedDisplayText: [AXNodeHandle: String] = [:]
+    private var maxChargedTextUnits: [AXNodeHandle: Int] = [:]
+    private var controlLabels: [AXNodeHandle: (title: String?, description: String?)] = [:]
     internal var initialWindowRect: SurfaceAbsoluteRect?
 
     public init(
@@ -216,6 +233,8 @@ public final class SafeAXContext {
         inspectedNodes.removeAll()
         sampledBounds.removeAll()
         chargedDisplayText.removeAll()
+        maxChargedTextUnits.removeAll()
+        controlLabels.removeAll()
     }
 
     private func verifyKernelGates() -> Bool {
@@ -241,6 +260,8 @@ public final class SafeAXContext {
         inspectedNodes.removeAll()
         sampledBounds.removeAll()
         chargedDisplayText.removeAll()
+        maxChargedTextUnits.removeAll()
+        controlLabels.removeAll()
     }
 
     internal func withPreparationWindow<T>(maxCalls: Int, maxDurationMs: Int64, _ body: () -> T) -> T {
@@ -295,9 +316,7 @@ public final class SafeAXContext {
                 abort(.securityExcluded)
                 return .aborted
             }
-            if budget.calls == callsBefore, !recordBackendCalls(1) {
-                return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
-            }
+            if budget.calls == callsBefore { _ = recordBackendCalls(1) }
             return .pruned(.securityPruned)
         }
         if case .value(let sub) = subrole, TextSecurityGate.isSensitiveSubrole(sub) {
@@ -305,9 +324,7 @@ public final class SafeAXContext {
                 abort(.securityExcluded)
                 return .aborted
             }
-            if budget.calls == callsBefore, !recordBackendCalls(1) {
-                return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
-            }
+            if budget.calls == callsBefore { _ = recordBackendCalls(1) }
             return .pruned(.securityPruned)
         }
         guard TextSecurityGate.mayTraverse(subrole: subrole, protectedContent: protectedContent) else {
@@ -315,9 +332,7 @@ public final class SafeAXContext {
                 abort(.boundaryUnverified)
                 return .aborted
             }
-            if budget.calls == callsBefore, !recordBackendCalls(1) {
-                return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
-            }
+            if budget.calls == callsBefore { _ = recordBackendCalls(1) }
             return .pruned(.securityPruned)
         }
         if budget.calls == callsBefore, !recordBackendCalls(1) {
@@ -342,11 +357,15 @@ public final class SafeAXContext {
             abort(failure)
             return .aborted
         case .pruned(let reason):
+            if reason == .securityPruned {
+                if budget.calls == before { _ = recordBackendCalls(1) }
+                return .pruned(.securityPruned)
+            }
             if budget.calls == before, !recordBackendCalls(1) {
                 return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
             }
             return .pruned(reason)
-        case let .allowed(role, subrole, protectedContent, childCount, isFocused, observedAtMs, isEnabled, displayText, windowTitle, absoluteRect, identifier, label):
+        case let .allowed(role, subrole, protectedContent, childCount, isFocused, observedAtMs, isEnabled, displayText, windowTitle, absoluteRect, identifier, label, title, description):
             if isRoot,
                BrowserGate.shouldBlockPrivateWindows(applicationId: application.applicationId, spec: spec, isBrowserCandidate: isBrowserCandidate),
                let title = windowTitle,
@@ -390,7 +409,9 @@ public final class SafeAXContext {
                 displayText: displayText,
                 absoluteRect: absoluteRect,
                 identifier: identifier,
-                label: label
+                label: label,
+                title: title,
+                description: description
             ))
         }
     }
@@ -411,6 +432,10 @@ public final class SafeAXContext {
             abort(failure)
             return .aborted
         case .pruned(let reason):
+            if reason == .securityPruned {
+                if budget.calls == before { _ = recordBackendCalls(1) }
+                return .pruned(.securityPruned)
+            }
             if budget.calls == before, !recordBackendCalls(1) {
                 return .pruned(clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget)
             }
@@ -471,6 +496,7 @@ public final class SafeAXContext {
                 if budget.consumeText(sliced.utf16.count, requested: cap) {
                     boundedDisplayText = sliced
                     chargedDisplayText[node] = sliced
+                    maxChargedTextUnits[node] = max(maxChargedTextUnits[node] ?? 0, sliced.utf16.count)
                 }
             } else if cap == 0 {
                 extraReasons.insert("text-budget")
@@ -481,6 +507,10 @@ public final class SafeAXContext {
             description: boundedDisplayText,
             maxUnits: spec.maxNodeTextUnits
         )
+        if SafeAXControlValue.allowedRoles.contains(verified.role),
+           verified.title != nil || verified.description != nil || verified.label != nil {
+            controlLabels[node] = (title: verified.title ?? verified.label, description: verified.description)
+        }
         var relativeBounds: SurfaceBounds?
         if let rect = verified.absoluteRect,
            let windowRect = initialWindowRect,
@@ -726,6 +756,201 @@ public final class SafeAXContext {
         }
     }
 
+    /// Post-privacy-gate control readout for the 7 value-bearing interactive control roles.
+    public func readControlValue(of node: AXNodeHandle, maxUnits: Int? = nil) -> String? {
+        if case .value(let read) = readControlValueForTraversal(of: node, maxUnits: maxUnits) {
+            return read.text
+        }
+        return nil
+    }
+
+    private func purgeSensitiveControlState(for node: AXNodeHandle) {
+        chargedDisplayText.removeValue(forKey: node)
+        controlLabels.removeValue(forKey: node)
+        sampledBounds.removeValue(forKey: node)
+        inspectedNodes.removeValue(forKey: node)
+    }
+
+    /// Post-privacy-gate control readout preserving exact `.pruned` vs `.unavailable` distinctions
+    /// so TOCTOU security flips purge prior `displayText`/`bounds` and never leave stale nodes behind.
+    internal func readControlValueForTraversal(
+        of node: AXNodeHandle,
+        maxUnits: Int? = nil
+    ) -> WeightedSurfaceControlRead {
+        func recordPrunedReason(_ reason: WeightedSurfaceTraversalReason) {
+            switch reason {
+            case .workBudget: extraReasons.insert("tree-call-budget")
+            case .timeBudget: extraReasons.insert("tree-time-budget")
+            case .securityPruned: extraReasons.insert("node-security-excluded")
+            default: extraReasons.insert("node-text-unavailable")
+            }
+        }
+
+        let prior = inspectedNodes[node]
+        let requiresFullInspect = prior == nil || (
+            node == root && BrowserGate.shouldBlockPrivateWindows(
+                applicationId: application.applicationId,
+                spec: spec,
+                isBrowserCandidate: isBrowserCandidate
+            )
+        )
+
+        let verifiedRole: String
+        var fullVerified: VerifiedNode?
+
+        if requiresFullInspect {
+            switch fetchAndGateNode(node, enforceIgnoredFilter: false) {
+            case .aborted:
+                return .pruned(.securityPruned)
+            case .pruned(let reason):
+                recordPrunedReason(reason)
+                if reason == .securityPruned { purgeSensitiveControlState(for: node) }
+                return .pruned(reason)
+            case .allowed(let value):
+                fullVerified = value
+                verifiedRole = value.role
+            }
+        } else {
+            switch fetchAndGateNodeSecurity(node) {
+            case .aborted:
+                return .pruned(.securityPruned)
+            case .pruned(let reason):
+                recordPrunedReason(reason)
+                if reason == .securityPruned { purgeSensitiveControlState(for: node) }
+                return .pruned(reason)
+            case .allowed(let value):
+                verifiedRole = value.role
+            }
+        }
+
+        if let prior, prior.role != verifiedRole {
+            if node == root { abort(.boundaryMismatch) }
+            else {
+                extraReasons.insert("node-role-changed")
+                purgeSensitiveControlState(for: node)
+            }
+            return .pruned(.securityPruned)
+        }
+        guard SafeAXControlValue.allowedRoles.contains(verifiedRole) else {
+            return .unavailable
+        }
+
+        if let verified = fullVerified {
+            let safeLabel = SafeAXDisplayText.label(
+                title: verified.label,
+                description: chargedDisplayText[node],
+                maxUnits: spec.maxNodeTextUnits
+            )
+            if verified.title != nil || verified.description != nil || verified.label != nil {
+                controlLabels[node] = (title: verified.title ?? verified.label, description: verified.description)
+            }
+            inspectedNodes[node] = AXNodeInfo(
+                handle: node,
+                role: verified.role,
+                childCount: verified.childCount,
+                isFocused: verified.isFocused,
+                observedAtMs: verified.observedAtMs,
+                identifier: verified.identifier,
+                subrole: verified.safeSubrole,
+                label: safeLabel
+            )
+            if let windowRect = initialWindowRect,
+               let rect = verified.absoluteRect,
+               let relative = rect.relative(to: windowRect) {
+                sampledBounds[node] = (relative, verified.observedAtMs)
+            }
+        }
+
+        let priorCharged = maxChargedTextUnits[node] ?? 0
+        // If this control already has charged displayText and zero text budget remains, keep it intact
+        // after security verification without wasting a value IPC or truncating the existing label.
+        if priorCharged > 0, budget.remainingTextUnits == 0 {
+            extraReasons.insert("text-budget")
+            return .unavailable
+        }
+        let nodeCap = maxUnits ?? spec.maxNodeTextUnits
+        let effectiveLimit = min(nodeCap, priorCharged + budget.remainingTextUnits)
+        guard effectiveLimit > 0 else {
+            extraReasons.insert("text-budget")
+            return .unavailable
+        }
+
+        var rawValue: AXControlRawValue?
+        var valueDescription: String?
+
+        if SafeAXControlValue.allowsValueRead(role: verifiedRole, policy: policy) {
+            guard verifyKernelGates() else { return .pruned(.securityPruned) }
+            guard canContinue, let backend else {
+                let reason: WeightedSurfaceTraversalReason = clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget
+                recordPrunedReason(reason)
+                return .pruned(reason)
+            }
+            let beforeCalls = budget.calls
+            let result = backend.readBackendControlValue(
+                node.index,
+                expectedRole: verifiedRole,
+                maxUnits: effectiveLimit
+            )
+            switch result {
+            case .fatal(let failure):
+                abort(failure)
+                return .pruned(.securityPruned)
+            case .pruned(let reason):
+                if budget.calls == beforeCalls { _ = recordBackendCalls(1) }
+                recordPrunedReason(reason)
+                if reason == .securityPruned { purgeSensitiveControlState(for: node) }
+                return .pruned(reason)
+            case .unavailable:
+                if budget.calls == beforeCalls, !recordBackendCalls(1) {
+                    let reason: WeightedSurfaceTraversalReason = clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget
+                    recordPrunedReason(reason)
+                    return .pruned(reason)
+                }
+                guard verifyKernelGates() else { return .pruned(.securityPruned) }
+            case let .value(val, desc):
+                if budget.calls == beforeCalls, !recordBackendCalls(1) {
+                    let reason: WeightedSurfaceTraversalReason = clock.monotonicMs >= effectiveDeadlineMs ? .timeBudget : .workBudget
+                    recordPrunedReason(reason)
+                    return .pruned(reason)
+                }
+                guard verifyKernelGates() else { return .pruned(.securityPruned) }
+                rawValue = val
+                valueDescription = desc
+            }
+        }
+
+        let labels = controlLabels[node]
+        let fallbackTitle = labels?.title ?? inspectedNodes[node]?.label
+        let fallbackDescription = labels?.description
+        guard let formatted = SafeAXControlValue.formatReadout(
+            role: verifiedRole,
+            title: fallbackTitle,
+            description: fallbackDescription,
+            rawValue: rawValue,
+            valueDescription: valueDescription,
+            maxUnits: effectiveLimit
+        ) else {
+            return .unavailable
+        }
+
+        let deltaUnits = max(0, formatted.utf16.count - priorCharged)
+        if deltaUnits > 0 {
+            guard budget.consumeText(deltaUnits, requested: effectiveLimit) else {
+                abort(.boundaryUnverified)
+                return .pruned(.securityPruned)
+            }
+        }
+        maxChargedTextUnits[node] = max(priorCharged, formatted.utf16.count)
+        chargedDisplayText[node] = formatted
+        let mappedRole = verifiedRole == "AXComboBox" ? "editable" : "other"
+        return .value(SurfaceNodeRead(
+            id: "sample-\(node.index)",
+            role: mappedRole,
+            text: formatted,
+            observedAtMs: clock.unixMs
+        ))
+    }
+
     /// Returns already-charged display text (such as `AXWebArea` title + URL) or charges
     /// and bounds the node's pre-fetched, security-gated `label` against `ReadBudget`.
     public func displayText(of node: AXNodeHandle, maxUnits: Int? = nil) -> String? {
@@ -746,6 +971,7 @@ public final class SafeAXContext {
             return nil
         }
         chargedDisplayText[node] = sliced
+        maxChargedTextUnits[node] = max(maxChargedTextUnits[node] ?? 0, sliced.utf16.count)
         return sliced
     }
 

@@ -1251,9 +1251,18 @@ final class AXFieldProvider: TextFieldProvider {
             initialRoleFailure: initialRoleEvidence.failure
         )
         activeSurfaceSession = session
+        var reconciledSampleText = false
         defer {
             let spent = max(session.totalUsedCalls, session.activeSurfaceContext?.budget.calls ?? 0)
             activeBudget?.recordExternalCalls(spent)
+            if !reconciledSampleText {
+                let spentText = max(session.totalUsedTextUnits, session.activeSurfaceContext?.budget.textUnits ?? 0)
+                let alreadyAccounted = max(0, sampleTextBudget.textUnits - beforeSurfaceSampleUnits)
+                let unaccounted = max(0, spentText - alreadyAccounted)
+                if unaccounted > 0 {
+                    _ = sampleTextBudget.consumeText(unaccounted)
+                }
+            }
         }
         let focusIndex = (scope == "window" ? focusedAnchor : nil).flatMap { session.internHandle($0) }
 
@@ -1280,10 +1289,15 @@ final class AXFieldProvider: TextFieldProvider {
                 return nil
             }
             surfaceReadUnits = captured.nodes.reduce(0) { $0 + ($1.text?.utf16.count ?? 0) }
+            let totalSurfaceTextUnits = max(surfaceReadUnits, session.totalUsedTextUnits)
             let alreadyAccounted = max(0, sampleTextBudget.textUnits - beforeSurfaceSampleUnits)
-            let displayOnlyUnits = max(0, surfaceReadUnits - alreadyAccounted)
-            if displayOnlyUnits > 0 {
-                _ = sampleTextBudget.consumeText(displayOnlyUnits)
+            let unaccountedUnits = max(0, totalSurfaceTextUnits - alreadyAccounted)
+            reconciledSampleText = true
+            if unaccountedUnits > 0 {
+                guard sampleTextBudget.consumeText(unaccountedUnits) else {
+                    noteSurfaceFailure(.boundaryUnverified)
+                    return nil
+                }
             }
             surfaceFailures = SurfaceReadDiagnostics()
             guard let references = session.resolveReferences(captured.handles, expectedCount: captured.nodes.count) else {

@@ -152,6 +152,10 @@ public enum SurfaceCaptureRunner {
             }
             if let failure = context.abortFailure { return .failure(failure) }
 
+            let windowViewport = context.initialWindowRect.flatMap { rect -> SurfaceBounds? in
+                let bounds = SurfaceBounds(x: 0, y: 0, width: rect.width, height: rect.height)
+                return bounds.hasPositiveArea ? bounds : nil
+            }
             let walked = WeightedSurfaceTraversal.run(
                 root: context.root,
                 limits: limits,
@@ -161,6 +165,7 @@ public enum SurfaceCaptureRunner {
                 collapseEmptyContainers: adapter.spec.collapseEmptyContainers,
                 paneHeaderBand: adapter.spec.paneHeaderBand,
                 extraRolePolicies: adapter.spec.extraRolePolicies,
+                windowViewport: windowViewport,
                 preparationWork: prepWork,
                 preparationProbes: prepProbes,
                 focusAnchors: anchorPlan,
@@ -176,6 +181,9 @@ public enum SurfaceCaptureRunner {
                         text: read.text,
                         observedAtMs: clock.unixMs
                     )
+                },
+                controlValue: { handle in
+                    context.readControlValueForTraversal(of: handle)
                 },
                 shouldContinue: { context.canContinue },
                 shouldContinueAfterWork: { !context.isAborted && !context.budget.textViolated && clock.monotonicMs < context.effectiveDeadlineMs }
@@ -269,11 +277,19 @@ public enum SurfaceCaptureRunner {
                     wireRole = textRead.role
                 } else if sample.metadata.role == "AXStaticText" || sample.metadata.role == "AXHeading" {
                     wireRole = "text"
-                } else if WeightedSurfaceTraversal.rolePolicy(
+                } else if sample.metadata.role == "AXComboBox" {
+                    wireRole = "editable"
+                } else if let rolePolicy = WeightedSurfaceTraversal.rolePolicy(
                     for: sample.metadata.role,
                     extraRolePolicies: extraRolePolicies
-                )?.readsText == true {
-                    wireRole = "editable"
+                ) {
+                    if rolePolicy.readsText {
+                        wireRole = "editable"
+                    } else if rolePolicy.readsControlValue {
+                        wireRole = "other"
+                    } else {
+                        wireRole = "container"
+                    }
                 } else {
                     wireRole = "container"
                 }

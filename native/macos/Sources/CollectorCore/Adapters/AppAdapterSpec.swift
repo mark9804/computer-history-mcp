@@ -154,6 +154,7 @@ public struct AppAdapterSpec: Equatable, Sendable {
         for (role, policy) in raw {
             guard !role.isEmpty,
                   policy != .text,
+                  policy != .control,
                   WeightedSurfaceTraversal.rolePolicy(for: role) == nil,
                   !WeightedSurfaceTraversal.isForbiddenExtraRole(role) else {
                 continue
@@ -254,6 +255,10 @@ public enum SafeAXDisplayText {
     )
 
     private static func clean(_ value: String?) -> String? {
+        cleanText(value)
+    }
+
+    internal static func cleanText(_ value: String?) -> String? {
         guard let value else { return nil }
         let stripped = String(value.unicodeScalars.filter { !invisibleNoiseCharacters.contains($0) })
         let trimmed = stripped.trimmingCharacters(in: edgeTrimCharacters)

@@ -61,6 +61,7 @@ enum NativeAttribute: Int64, CaseIterable, Sendable {
     case selectedChildren = 26
     case menuMetadataBatch = 27
     case securityMetadataBatch = 28
+    case controlValueBatch = 29
 }
 
 /// Closed diagnostic codes for worker execution stages recorded in shared memory
@@ -115,7 +116,7 @@ enum NativeOperation {
         case "AXParent": return .parent
         case "AXNumberOfCharacters": return .numberOfCharacters
         case "AXStringForRange": return .stringForRange
-        case "AXValue": return .value
+        case "AXValue", "AXValueDescription": return .value
         case "AXPosition": return .position
         case "AXSize": return .size
         case "AXEditable": return .editable
