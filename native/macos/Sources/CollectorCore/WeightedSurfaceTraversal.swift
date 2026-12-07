@@ -13,19 +13,23 @@ public enum WeightedSurfaceTraversalReason: String, CaseIterable, Equatable, Sen
     case unsupportedRole = "tree-role-unsupported"
     case securityPruned = "tree-security-pruned"
     case anchorParentUnconfirmed = "tree-anchor-parent-unconfirmed"
+    case viewportClipped = "tree-viewport-clipped"
 }
 
 public enum WeightedSurfaceRolePolicy: Equatable, Sendable {
     case text
+    case control
     case wrapper
     case semantic
     case composite
 
     public var readsText: Bool { self == .text }
+    public var readsControlValue: Bool { self == .control }
 
     public func inspectionCost(childCount: Int) -> Int {
         switch self {
         case .text: return 2
+        case .control: return childCount <= 1 ? 2 : 3
         case .wrapper: return childCount <= 1 ? 1 : 3
         case .semantic: return childCount <= 1 ? 2 : 3
         case .composite: return 4
@@ -90,6 +94,12 @@ public enum WeightedSurfaceChildrenRead<Handle: Hashable> {
     case unavailable(WeightedSurfaceTraversalReason)
 }
 
+public enum WeightedSurfaceControlRead: Equatable {
+    case value(SurfaceNodeRead)
+    case unavailable
+    case pruned(WeightedSurfaceTraversalReason)
+}
+
 public struct WeightedSurfaceTraversalLimits: Equatable {
     public let maxOutputNodes: Int
     public let maxWork: Int
@@ -130,6 +140,8 @@ public struct WeightedSurfaceTraversalCounters: Equatable {
     public fileprivate(set) var work = 0
     public fileprivate(set) var probes = 0
     public fileprivate(set) var textReads = 0
+    public fileprivate(set) var controlValueReads = 0
+    public fileprivate(set) var viewportClipped = 0
     public fileprivate(set) var childPages = 0
     public fileprivate(set) var peakPending = 0
     public fileprivate(set) var sampledNodes = 0
@@ -153,12 +165,19 @@ public enum SurfaceTextCoverage {
         return 8_000 + min(64, max(0, depth)) * 30 + fallback / 10 - min(64, max(0, compositeAncestors)) * 500
     }
 
-    public static func outputRank(_ value: String?, focused: Bool, header: Bool = false) -> Int {
+    public static func outputRank(
+        _ value: String?,
+        focused: Bool,
+        header: Bool = false,
+        policy: WeightedSurfaceRolePolicy? = nil
+    ) -> Int {
         if focused { return 0 }
         if value?.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) == true {
-            return header ? 1 : 2
+            if header { return 1 }
+            // Value-bearing controls, text leaves, and semantic readouts outrank static chrome buttons.
+            return policy == .composite ? 3 : 2
         }
-        return value == nil ? 4 : 3
+        return value == nil ? 5 : 4
     }
 }
 
@@ -195,6 +214,7 @@ public struct SurfaceChildFrontier {
 private enum WeightedSurfaceWork<Handle: Hashable> {
     case inspect(Handle, parent: Handle?, depth: Int, headerCandidate: Bool = false)
     case text(Int)
+    case controlValue(Int)
     case children(Int, offset: Int)
 }
 
@@ -231,6 +251,8 @@ private struct WeightedSurfaceObservation<Handle: Hashable> {
     let focusContext: Int
     let compositeAncestors: Int
     let inHeaderBand: Bool
+    var countedHeaderTextHit: Bool = false
+    var securityPruned: Bool = false
     var textRead: SurfaceNodeRead?
 }
 
@@ -256,15 +278,25 @@ public enum WeightedSurfaceTraversal {
             || normalized.contains("protected")
     }
 
+    /// Scrollable / virtualized list containers whose positive bounds clip offscreen descendants.
+    public static let scrollableContainerRoles: Set<String> = [
+        "AXScrollArea",
+        "AXList",
+        "AXTable",
+        "AXOutline",
+    ]
+
     public static func rolePolicy(for role: String) -> WeightedSurfaceRolePolicy? {
         switch role {
         case "AXTextField", "AXTextArea", "AXStaticText":
             return .text
+        case "AXSlider", "AXValueIndicator", "AXPopUpButton", "AXComboBox", "AXCheckBox", "AXRadioButton", "AXIncrementor":
+            return .control
         case "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXSheet", "AXLayoutArea":
             return .wrapper
         case "AXWebArea", "AXDocument", "AXList", "AXTable", "AXColumn", "AXRow", "AXCell", "AXOutline", "AXHeading":
             return .semantic
-        case "AXButton", "AXToolbar", "AXPopUpButton", "AXComboBox", "AXCheckBox", "AXLink", "AXTabGroup", "AXTabButton", "AXRadioGroup", "AXRadioButton":
+        case "AXButton", "AXToolbar", "AXLink", "AXTabGroup", "AXTabButton", "AXRadioGroup":
             return .composite
         default:
             return nil
@@ -272,7 +304,7 @@ public enum WeightedSurfaceTraversal {
     }
 
     /// Resolves built-in role policies first, then optional non-text adapter
-    /// extensions. Adapters can never override built-in roles, grant `.text`,
+    /// extensions. Adapters can never override built-in roles, grant `.text` or `.control`,
     /// or allow password/protected/secure roles.
     public static func rolePolicy(
         for role: String,
@@ -282,7 +314,8 @@ public enum WeightedSurfaceTraversal {
         guard !extraRolePolicies.isEmpty,
               !isForbiddenExtraRole(role),
               let extra = extraRolePolicies[role],
-              extra != .text else {
+              extra != .text,
+              extra != .control else {
             return nil
         }
         return extra
@@ -297,12 +330,14 @@ public enum WeightedSurfaceTraversal {
         collapseEmptyContainers: Bool = false,
         paneHeaderBand: PaneHeaderBandPolicy? = nil,
         extraRolePolicies: [String: WeightedSurfaceRolePolicy] = [:],
+        windowViewport: SurfaceBounds? = nil,
         preparationWork: Int = 0,
         preparationProbes: Int = 0,
         focusAnchors: SurfaceFocusAnchorPlan<Handle>? = nil,
         inspect: (Handle) -> WeightedSurfaceInspection,
         children: (Handle, Int, Int) -> WeightedSurfaceChildrenRead<Handle>,
         text: (Handle) -> SurfaceNodeRead?,
+        controlValue: ((Handle) -> WeightedSurfaceControlRead)? = nil,
         shouldContinue: () -> Bool = { true },
         shouldContinueAfterWork: (() -> Bool)? = nil
     ) -> WeightedSurfaceTraversalResult<Handle> {
@@ -326,6 +361,8 @@ public enum WeightedSurfaceTraversal {
             collapseEmptyContainers: collapseEmptyContainers,
             paneHeaderBandPolicy: paneHeaderBand,
             extraRolePolicies: extraRolePolicies,
+            windowViewport: windowViewport.flatMap { $0.hasPositiveArea ? $0 : nil },
+            hasControlValueReader: controlValue != nil,
             preparationWork: preparationWork,
             preparationProbes: preparationProbes,
             focusAnchors: focusAnchors
@@ -335,6 +372,7 @@ public enum WeightedSurfaceTraversal {
             inspect: inspect,
             children: children,
             text: text,
+            controlValue: controlValue,
             shouldContinue: shouldContinue,
             acceptsCompletedWork: { shouldContinueAfterWork?() ?? shouldContinue() }
         )
@@ -353,6 +391,7 @@ private struct TraversalSession<Handle: Hashable> {
     let collapseEmptyContainers: Bool
     let paneHeaderBandPolicy: PaneHeaderBandPolicy?
     let extraRolePolicies: [String: WeightedSurfaceRolePolicy]
+    let hasControlValueReader: Bool
     let anchors: SurfaceFocusAnchorPlan<Handle>?
     let contentFirst: Bool
 
@@ -369,6 +408,8 @@ private struct TraversalSession<Handle: Hashable> {
     var contexts: [Handle: Int] = [:]
     var frontiers: [Int: SurfaceChildFrontier] = [:]
     var headerBand: PaneHeaderBand?
+    var windowViewport: SurfaceBounds?
+    var clipViewports: [Handle: SurfaceBounds] = [:]
 
     init(
         root: Handle,
@@ -379,6 +420,8 @@ private struct TraversalSession<Handle: Hashable> {
         collapseEmptyContainers: Bool,
         paneHeaderBandPolicy: PaneHeaderBandPolicy?,
         extraRolePolicies: [String: WeightedSurfaceRolePolicy],
+        windowViewport: SurfaceBounds?,
+        hasControlValueReader: Bool,
         preparationWork: Int,
         preparationProbes: Int,
         focusAnchors: SurfaceFocusAnchorPlan<Handle>?
@@ -391,6 +434,8 @@ private struct TraversalSession<Handle: Hashable> {
         self.collapseEmptyContainers = collapseEmptyContainers
         self.paneHeaderBandPolicy = paneHeaderBandPolicy
         self.extraRolePolicies = extraRolePolicies
+        self.windowViewport = windowViewport
+        self.hasControlValueReader = hasControlValueReader
         self.anchors = focusAnchors.flatMap { plan in
             plan.root == root && plan.nodes.first?.handle == root && plan.nodes.last?.handle == plan.focus &&
                 plan.nodes.count <= limits.maxDepth + 1 && plan.nodes.count <= limits.maxPending &&
@@ -418,8 +463,15 @@ private struct TraversalSession<Handle: Hashable> {
             return
         }
         for (depth, anchor) in anchors.nodes.enumerated() {
+            if depth == 0,
+               windowViewport == nil,
+               anchor.metadata.role == "AXWindow",
+               let bounds = anchor.metadata.bounds,
+               bounds.hasPositiveArea {
+                windowViewport = bounds
+            }
             let index = observations.count
-            observations.append(.init(
+            let observation = WeightedSurfaceObservation(
                 handle: anchor.handle,
                 parent: nil,
                 metadata: anchor.metadata,
@@ -427,13 +479,18 @@ private struct TraversalSession<Handle: Hashable> {
                 focusContext: anchors.nodes.count,
                 compositeAncestors: 0,
                 inHeaderBand: false
-            ))
+            )
+            observations.append(observation)
             observationsByHandle[anchor.handle] = index
             seeded.insert(anchor.handle)
             discovered.insert(anchor.handle)
             counters.maxDepth = max(counters.maxDepth, depth)
             counters.maxFanout = max(counters.maxFanout, anchor.metadata.childCount)
             counters.inspectedChildren += anchor.metadata.childCount
+            if depth + 1 < anchors.nodes.count,
+               let nextViewport = childClipViewport(for: observation) {
+                clipViewports[anchors.nodes[depth + 1].handle] = nextViewport
+            }
         }
         if let policy = paneHeaderBandPolicy {
             detectPaneHeaderBand(using: policy)
@@ -441,15 +498,21 @@ private struct TraversalSession<Handle: Hashable> {
         counters.sampledNodes = observations.count
         for index in observations.indices.reversed() {
             let observation = observations[index]
-            if resolveRolePolicy(for: observation.metadata.role)?.readsText == true {
+            let policy = resolveRolePolicy(for: observation.metadata.role)
+            if policy?.readsText == true {
                 _ = enqueue(.text(index), priority: observation.metadata.isFocused ? 13_000 : 12_000)
                 if observation.metadata.childCount > 0 { note(.inconsistentChildren) }
-            } else if observation.metadata.childCount > 0 {
-                if observation.depth == limits.maxDepth {
-                    note(.depthBudget)
-                } else {
-                    let priority = headerBand?.parentIndex == index ? 11_600 : childPagePriority(observation)
-                    _ = enqueue(.children(index, offset: 0), priority: priority)
+            } else {
+                if policy?.readsControlValue == true, hasControlValueReader {
+                    _ = enqueue(.controlValue(index), priority: observation.metadata.isFocused ? 13_000 : 11_800)
+                }
+                if observation.metadata.childCount > 0 {
+                    if observation.depth == limits.maxDepth {
+                        note(.depthBudget)
+                    } else {
+                        let priority = headerBand?.parentIndex == index ? 11_600 : childPagePriority(observation)
+                        _ = enqueue(.children(index, offset: 0), priority: priority)
+                    }
                 }
             }
         }
@@ -486,6 +549,7 @@ private struct TraversalSession<Handle: Hashable> {
         inspect: (Handle) -> WeightedSurfaceInspection,
         children: (Handle, Int, Int) -> WeightedSurfaceChildrenRead<Handle>,
         text: (Handle) -> SurfaceNodeRead?,
+        controlValue: ((Handle) -> WeightedSurfaceControlRead)?,
         shouldContinue: () -> Bool,
         acceptsCompletedWork: () -> Bool
     ) {
@@ -504,6 +568,10 @@ private struct TraversalSession<Handle: Hashable> {
                 )
             case let .text(index):
                 stepText(index: index, text: text, acceptsCompletedWork: acceptsCompletedWork)
+            case let .controlValue(index):
+                if let controlValue {
+                    stepControlValue(index: index, controlValue: controlValue, acceptsCompletedWork: acceptsCompletedWork)
+                }
             case let .children(index, offset):
                 stepChildren(index: index, offset: offset, children: children, acceptsCompletedWork: acceptsCompletedWork)
             }
@@ -537,16 +605,52 @@ private struct TraversalSession<Handle: Hashable> {
         inspect: (Handle) -> WeightedSurfaceInspection,
         acceptsCompletedWork: () -> Bool
     ) {
+        guard !hasSecurityPrunedAncestor(parent) else { return }
         guard depth <= limits.maxDepth else { note(.depthBudget); return }
         guard counters.probes < limits.maxProbes else { note(.probeBudget); return }
         guard spend(1) else { return }
         counters.probes += 1
         let inspection = inspect(handle)
+        if case .pruned(.securityPruned) = inspection {
+            note(.securityPruned)
+            if !acceptsCompletedWork() { note(.timeBudget) }
+            return
+        }
         guard acceptsCompletedWork() else { note(.timeBudget); return }
         let metadata: WeightedSurfaceMetadata
         switch inspection {
         case let .pruned(reason): note(reason); return
         case let .allowed(value): metadata = value
+        }
+        if depth == 0,
+           windowViewport == nil,
+           metadata.role == "AXWindow",
+           let bounds = metadata.bounds,
+           bounds.hasPositiveArea {
+            windowViewport = bounds
+        }
+        if depth > 0, !metadata.isFocused,
+           ignoredRoles.contains(metadata.role)
+            || (metadata.subrole.map { ignoredSubroles.contains($0) } ?? false) {
+            note(.unsupportedRole)
+            return
+        }
+        guard let policy = resolveRolePolicy(for: metadata.role) else { note(.unsupportedRole); return }
+        guard (0...1_000_000).contains(metadata.childCount) else { note(.invalidChildCount); return }
+        // Viewport clipping inside scrollable/list containers: fail-open when either viewport
+        // or child bounds is unavailable, or for zero-area non-empty wrapper containers (common
+        // for CSS positioning anchors / React portals in Electron/Web). Never clip focused or
+        // seeded focus-anchor nodes.
+        if depth > 0,
+           !metadata.isFocused,
+           !seeded.contains(handle),
+           let viewport = clipViewports[handle],
+           let childBounds = metadata.bounds,
+           (childBounds.hasPositiveArea || policy != .wrapper || metadata.childCount == 0),
+           !childBounds.intersects(viewport) {
+            counters.viewportClipped += 1
+            note(.viewportClipped)
+            return
         }
         let insideHeader: Bool
         if headerCandidate,
@@ -560,24 +664,18 @@ private struct TraversalSession<Handle: Hashable> {
         } else {
             insideHeader = false
         }
-        if depth > 0, !metadata.isFocused,
-           ignoredRoles.contains(metadata.role)
-            || (metadata.subrole.map { ignoredSubroles.contains($0) } ?? false) {
-            note(.unsupportedRole)
-            return
-        }
-        guard let policy = resolveRolePolicy(for: metadata.role) else { note(.unsupportedRole); return }
-        guard (0...1_000_000).contains(metadata.childCount) else { note(.invalidChildCount); return }
         if depth > 0, !metadata.isFocused, metadata.isEnabled == false, metadata.childCount == 0,
-           !policy.readsText, metadata.displayText?.isEmpty != false {
+           !policy.readsText, !policy.readsControlValue, metadata.displayText?.isEmpty != false {
             return
         }
         guard spend(policy.inspectionCost(childCount: metadata.childCount) - 1) else { return }
+        var countedHeaderHit = false
         if insideHeader,
            let displayText = metadata.displayText,
            !isPrivateUseOnlyText(displayText),
            displayText.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) {
             headerBand?.textHits += 1
+            countedHeaderHit = true
         }
         let index = observations.count
         observations.append(WeightedSurfaceObservation(
@@ -587,7 +685,8 @@ private struct TraversalSession<Handle: Hashable> {
             depth: depth,
             focusContext: contexts[handle] ?? 0,
             compositeAncestors: compositeDepth[handle] ?? 0,
-            inHeaderBand: insideHeader
+            inHeaderBand: insideHeader,
+            countedHeaderTextHit: countedHeaderHit
         ))
         observationsByHandle[handle] = index
         counters.sampledNodes = observations.count
@@ -604,6 +703,16 @@ private struct TraversalSession<Handle: Hashable> {
             }
             _ = enqueue(.text(index), priority: textPriority)
             if metadata.childCount > 0 { note(.inconsistentChildren) }
+        }
+        if policy.readsControlValue, hasControlValueReader {
+            let boost = roleBoost(metadata.role)
+            let controlPriority: Int
+            if insideHeader {
+                controlPriority = 12_400
+            } else {
+                controlPriority = (contentFirst ? (metadata.isFocused ? 13_000 : 11_800) : (metadata.isFocused ? 130 : 118)) + boost
+            }
+            _ = enqueue(.controlValue(index), priority: controlPriority)
         }
         if !policy.readsText && metadata.childCount > 0 {
             if depth == limits.maxDepth {
@@ -625,6 +734,7 @@ private struct TraversalSession<Handle: Hashable> {
         text: (Handle) -> SurfaceNodeRead?,
         acceptsCompletedWork: () -> Bool
     ) {
+        guard !isSecurityPrunedOrDescendant(index) else { return }
         guard spend(2) else { return }
         counters.textReads += 1
         let value = text(observations[index].handle)
@@ -632,10 +742,54 @@ private struct TraversalSession<Handle: Hashable> {
         guard let value, value.text != nil else { note(.providerRefused); return }
         observations[index].textRead = value
         if observations[index].inHeaderBand,
+           !observations[index].countedHeaderTextHit,
            let readText = value.text,
            !isPrivateUseOnlyText(readText),
            readText.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) {
             headerBand?.textHits += 1
+            observations[index].countedHeaderTextHit = true
+        }
+    }
+
+    private mutating func stepControlValue(
+        index: Int,
+        controlValue: (Handle) -> WeightedSurfaceControlRead,
+        acceptsCompletedWork: () -> Bool
+    ) {
+        guard !isSecurityPrunedOrDescendant(index) else { return }
+        guard spend(1) else { return }
+        counters.controlValueReads += 1
+        let outcome = controlValue(observations[index].handle)
+        if case .pruned(.securityPruned) = outcome {
+            note(.securityPruned)
+            observations[index].securityPruned = true
+            observations[index].textRead = nil
+            if !acceptsCompletedWork() { note(.timeBudget) }
+            return
+        }
+        guard acceptsCompletedWork() else { note(.timeBudget); return }
+        switch outcome {
+        case .value(let value):
+            guard value.text != nil else { return }
+            observations[index].textRead = value
+            if observations[index].inHeaderBand,
+               !observations[index].countedHeaderTextHit,
+               let readText = value.text,
+               !isPrivateUseOnlyText(readText),
+               readText.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) {
+                headerBand?.textHits += 1
+                observations[index].countedHeaderTextHit = true
+            }
+        case .unavailable:
+            // Harmless absence (e.g. AXErrorNoValue or strict AXComboBox policy)
+            // must not poison coverage as providerRefused; retain any metadata displayText fallback.
+            return
+        case .pruned(let reason):
+            note(reason)
+            if reason == .securityPruned {
+                observations[index].securityPruned = true
+                observations[index].textRead = nil
+            }
         }
     }
 
@@ -645,6 +799,7 @@ private struct TraversalSession<Handle: Hashable> {
         children: (Handle, Int, Int) -> WeightedSurfaceChildrenRead<Handle>,
         acceptsCompletedWork: () -> Bool
     ) {
+        guard !isSecurityPrunedOrDescendant(index) else { return }
         guard counters.probes < limits.maxProbes else { note(.probeBudget); return }
         let observation = observations[index]
         let remaining = observation.metadata.childCount - offset
@@ -684,6 +839,7 @@ private struct TraversalSession<Handle: Hashable> {
         } else {
             emitHeaderCandidate = false
         }
+        let childViewport = childClipViewport(for: observation)
         for (childPos, handle) in orderedHandles.enumerated() {
             if discovered.contains(handle) {
                 if seeded.contains(handle), let seededIndex = observationsByHandle[handle],
@@ -710,6 +866,9 @@ private struct TraversalSession<Handle: Hashable> {
                 discovered.insert(handle)
                 contexts[handle] = context
                 compositeDepth[handle] = compositeAncestors
+                if let childViewport {
+                    clipViewports[handle] = childViewport
+                }
             }
         }
         let nextOffset = offset + handles.count
@@ -722,7 +881,9 @@ private struct TraversalSession<Handle: Hashable> {
     // MARK: - Stage 3: Output Selection and Pruning
 
     mutating func selectAndPruneOutput() -> WeightedSurfaceTraversalResult<Handle> {
-        let eligibleIndices = observations.indices.filter { !isExcludedLeaf(observations[$0]) }
+        let eligibleIndices = observations.indices.filter {
+            !isSecurityPrunedOrDescendant($0) && !isExcludedLeaf(observations[$0])
+        }
         let outputEligibleIndices = collapseEmptyContainers
             ? eligibleIndices.filter { !isCollapsibleEmptyWrapper(observations[$0]) }
             : eligibleIndices
@@ -733,8 +894,18 @@ private struct TraversalSession<Handle: Hashable> {
         }.sorted {
             let leftText = observations[$0].textRead?.text ?? observations[$0].metadata.displayText
             let rightText = observations[$1].textRead?.text ?? observations[$1].metadata.displayText
-            let left = SurfaceTextCoverage.outputRank(leftText, focused: observations[$0].metadata.isFocused, header: observations[$0].inHeaderBand)
-            let right = SurfaceTextCoverage.outputRank(rightText, focused: observations[$1].metadata.isFocused, header: observations[$1].inHeaderBand)
+            let left = SurfaceTextCoverage.outputRank(
+                leftText,
+                focused: observations[$0].metadata.isFocused,
+                header: observations[$0].inHeaderBand,
+                policy: resolveRolePolicy(for: observations[$0].metadata.role)
+            )
+            let right = SurfaceTextCoverage.outputRank(
+                rightText,
+                focused: observations[$1].metadata.isFocused,
+                header: observations[$1].inHeaderBand,
+                policy: resolveRolePolicy(for: observations[$1].metadata.role)
+            )
             return left == right ? $0 < $1 : left < right
         }
         for index in textIndices where retained.count < limits.maxOutputNodes {
@@ -746,7 +917,7 @@ private struct TraversalSession<Handle: Hashable> {
             var next: [Handle] = []
             for handle in ancestors where retained.count < limits.maxOutputNodes {
                 guard examinedAncestors.insert(handle).inserted, let index = byHandle[handle] else { continue }
-                if !isCollapsibleEmptyWrapper(observations[index]) {
+                if !observations[index].securityPruned && !isCollapsibleEmptyWrapper(observations[index]) {
                     retained.insert(handle)
                 }
                 if let parent = observations[index].parent { next.append(parent) }
@@ -808,6 +979,33 @@ private struct TraversalSession<Handle: Hashable> {
         WeightedSurfaceTraversal.rolePolicy(for: role, extraRolePolicies: extraRolePolicies)
     }
 
+    private func childClipViewport(for parent: WeightedSurfaceObservation<Handle>) -> SurfaceBounds? {
+        // Focused non-scrollable containers (e.g. an offscreen keyboard-focused AXRow)
+        // clear the inherited scroll viewport so their descendant cells/labels remain readable.
+        if parent.metadata.isFocused,
+           !WeightedSurfaceTraversal.scrollableContainerRoles.contains(parent.metadata.role) {
+            return nil
+        }
+        let inherited = clipViewports[parent.handle]
+        guard WeightedSurfaceTraversal.scrollableContainerRoles.contains(parent.metadata.role) else {
+            return inherited
+        }
+        let own = parent.metadata.bounds.flatMap { $0.hasPositiveArea ? $0 : nil }
+        if let inherited {
+            if let own, let narrowed = inherited.intersection(own) {
+                return narrowed
+            }
+            return inherited
+        }
+        if let own {
+            if let win = windowViewport {
+                return own.intersection(win) ?? win
+            }
+            return own
+        }
+        return windowViewport
+    }
+
     private func roleBoost(_ role: String) -> Int {
         preferredRoles.contains(role) ? 40 : 0
     }
@@ -845,7 +1043,32 @@ private struct TraversalSession<Handle: Hashable> {
         return job.priority
     }
 
+    private func isSecurityPrunedOrDescendant(_ index: Int) -> Bool {
+        var currentIndex: Int? = index
+        var remaining = observations.count
+        while let idx = currentIndex, remaining > 0 {
+            if observations[idx].securityPruned { return true }
+            if let parent = observations[idx].parent {
+                currentIndex = observationsByHandle[parent]
+            } else if let anchors, idx > 0, idx < anchors.nodes.count {
+                // Seeded focus anchors start with parent == nil until stepChildren confirms each edge;
+                // step to the immediate anchor-chain parent so descendants of pruned anchors are excluded.
+                currentIndex = idx - 1
+            } else {
+                return false
+            }
+            remaining -= 1
+        }
+        return false
+    }
+
+    private func hasSecurityPrunedAncestor(_ parent: Handle?) -> Bool {
+        guard let parent, let idx = observationsByHandle[parent] else { return false }
+        return isSecurityPrunedOrDescendant(idx)
+    }
+
     private func isExcludedLeaf(_ observation: WeightedSurfaceObservation<Handle>) -> Bool {
+        if observation.securityPruned { return true }
         guard observation.depth > 0, !observation.metadata.isFocused else { return false }
         if observation.metadata.role == "AXStaticText",
            let readText = observation.textRead?.text,

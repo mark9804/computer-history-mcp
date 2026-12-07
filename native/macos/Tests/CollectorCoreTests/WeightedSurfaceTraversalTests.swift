@@ -121,7 +121,7 @@ final class WeightedSurfaceTraversalTests: XCTestCase {
     }
 
     func testReviewedCompositesTraverseButNeverReadValues() {
-        for role in ["AXButton", "AXToolbar", "AXPopUpButton", "AXCheckBox", "AXLink", "AXTabGroup", "AXRadioGroup"] {
+        for role in ["AXButton", "AXToolbar", "AXLink", "AXTabGroup", "AXTabButton", "AXRadioGroup"] {
             let provider = Provider([0: Node(role: role, children: [1], value: "composite value forbidden"),
                                      1: Node(role: "AXStaticText", value: "permitted child")])
             let result = provider.run()

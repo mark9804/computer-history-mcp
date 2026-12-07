@@ -1628,14 +1628,15 @@ final class AppAdapterTests: XCTestCase {
     }
 
     func testExtraRolePoliciesExtendNonTextControlsWithoutAffectingGenericOrSecurityGates() {
-        // Custom adapter opts into AXSlider traversal while also trying forbidden overrides.
+        // Custom adapter opts into non-built-in AXColorWell traversal while also trying forbidden overrides.
         let customAdapter = DeclarativeAdapter(spec: AppAdapterSpec(
-            id: "audio-mixer",
-            displayName: "Audio Mixer",
+            id: "color-mixer",
+            displayName: "Color Mixer",
             matchBundleIds: ["org.example.mixer"],
             extraRolePolicies: [
-                "AXSlider": .composite,
-                "AXValueIndicator": .text, // must be stripped (never grant .text via extraRolePolicies)
+                "AXColorWell": .composite,
+                "AXLevelIndicator": .text, // must be stripped (never grant .text via extraRolePolicies)
+                "AXColorSwatch": .control, // must be stripped (never grant .control via extraRolePolicies)
                 "AXSecureTextField": .composite, // must be stripped (forbidden sensitive role)
                 "AXPasswordField": .wrapper, // must be stripped (forbidden sensitive role)
                 "AXApplication": .wrapper, // must be stripped (forbidden structural role)
@@ -1645,6 +1646,7 @@ final class AppAdapterTests: XCTestCase {
                 "AXMenu": .composite, // must be stripped (forbidden menu role)
                 "AXMenuItem": .composite, // must be stripped (forbidden menu role)
                 "AXButton": .wrapper, // must be stripped (cannot override built-in role)
+                "AXSlider": .composite, // must be stripped (cannot override built-in .control role)
             ],
             extraObservedNotifications: [
                 ObservedAXNotification(scope: .window, name: "AXLayoutChanged"),
@@ -1657,7 +1659,7 @@ final class AppAdapterTests: XCTestCase {
             ]
         ))
 
-        XCTAssertEqual(customAdapter.spec.extraRolePolicies, ["AXSlider": .composite])
+        XCTAssertEqual(customAdapter.spec.extraRolePolicies, ["AXColorWell": .composite])
         XCTAssertEqual(customAdapter.spec.extraObservedNotifications, [
             ObservedAXNotification(scope: .window, name: "AXLayoutChanged"),
             ObservedAXNotification(scope: .window, name: "AXTitleChanged"),
@@ -1673,9 +1675,9 @@ final class AppAdapterTests: XCTestCase {
         XCTAssertEqual(overCapSpec.extraObservedNotifications.first?.name, "AXCustomNote1")
         XCTAssertEqual(overCapSpec.extraObservedNotifications.last?.name, "AXCustomNote8")
 
-        XCTAssertNil(WeightedSurfaceTraversal.rolePolicy(for: "AXSlider"))
+        XCTAssertNil(WeightedSurfaceTraversal.rolePolicy(for: "AXColorWell"))
         XCTAssertEqual(
-            WeightedSurfaceTraversal.rolePolicy(for: "AXSlider", extraRolePolicies: customAdapter.spec.extraRolePolicies),
+            WeightedSurfaceTraversal.rolePolicy(for: "AXColorWell", extraRolePolicies: customAdapter.spec.extraRolePolicies),
             .composite
         )
         // Direct bypass attempts to WeightedSurfaceTraversal.rolePolicy(for:extraRolePolicies:) must also fail closed.
@@ -1686,20 +1688,24 @@ final class AppAdapterTests: XCTestCase {
             ), "\(forbidden) must be forbidden in extraRolePolicies")
         }
         XCTAssertNil(WeightedSurfaceTraversal.rolePolicy(
-            for: "AXSlider",
-            extraRolePolicies: ["AXSlider": .text]
+            for: "AXColorWell",
+            extraRolePolicies: ["AXColorWell": .text]
+        ))
+        XCTAssertNil(WeightedSurfaceTraversal.rolePolicy(
+            for: "AXColorWell",
+            extraRolePolicies: ["AXColorWell": .control]
         ))
 
         let graph: [Int: MockNode] = [
             0: MockNode(role: "AXWindow", children: [1, 3]),
-            1: MockNode(role: "AXSlider", children: [2], parent: 0, label: "Master Gain"),
-            2: MockNode(role: "AXStaticText", parent: 1, text: "-3.5 dB"),
+            1: MockNode(role: "AXColorWell", children: [2], parent: 0, label: "Primary Swatch"),
+            2: MockNode(role: "AXStaticText", parent: 1, text: "#FF8800"),
             3: MockNode(role: "AXSecureTextField", parent: 0, text: "must-never-read"),
         ]
         let app = ApplicationIdentity(applicationId: "org.example.mixer", processId: 910, processStartTime: "birth")
         let policy = CapturePolicy(allowedApplicationIds: ["org.example.mixer"], captureScope: "window", fieldSecurity: "denylist")
 
-        // GenericAdapter rejects AXSlider without traversing its child.
+        // GenericAdapter rejects AXColorWell without traversing its child.
         let genericBackend = MockAXBackend(graph)
         let genericOutcome = SurfaceCaptureRunner.run(
             adapter: DeclarativeAdapter.generic,
@@ -1715,11 +1721,11 @@ final class AppAdapterTests: XCTestCase {
         guard case .success(let genericTree) = genericOutcome else {
             return XCTFail("Expected generic capture to succeed, got \(genericOutcome)")
         }
-        XCTAssertFalse(genericTree.nodes.contains { $0.axRole == "AXSlider" })
-        XCTAssertFalse(genericTree.nodes.contains { $0.text == "-3.5 dB" })
+        XCTAssertFalse(genericTree.nodes.contains { $0.axRole == "AXColorWell" })
+        XCTAssertFalse(genericTree.nodes.contains { $0.text == "#FF8800" })
         XCTAssertFalse(genericBackend.textReads.contains(3))
 
-        // Custom adapter traverses AXSlider -> AXStaticText while still blocking AXSecureTextField.
+        // Custom adapter traverses AXColorWell -> AXStaticText while still blocking AXSecureTextField.
         let customBackend = MockAXBackend(graph)
         let customOutcome = SurfaceCaptureRunner.run(
             adapter: customAdapter,
@@ -1733,14 +1739,14 @@ final class AppAdapterTests: XCTestCase {
             backend: customBackend
         )
         guard case .success(let customTree) = customOutcome else {
-            return XCTFail("Expected custom slider capture to succeed, got \(customOutcome)")
+            return XCTFail("Expected custom capture to succeed, got \(customOutcome)")
         }
-        XCTAssertTrue(customTree.nodes.contains { $0.axRole == "AXSlider" })
-        XCTAssertTrue(customTree.nodes.contains { $0.text == "-3.5 dB" })
+        XCTAssertTrue(customTree.nodes.contains { $0.axRole == "AXColorWell" })
+        XCTAssertTrue(customTree.nodes.contains { $0.text == "#FF8800" })
         XCTAssertFalse(customBackend.textReads.contains(1), "Extra composite role must never read AXValue text directly")
         XCTAssertFalse(customBackend.textReads.contains(3), "Protected field must stay blocked even with extraRolePolicies")
 
-        // Verify SurfaceFocusAnchors.collect honors extraRolePolicies when focus sits inside or on AXSlider.
+        // Verify SurfaceFocusAnchors.collect honors extraRolePolicies when focus sits inside or on AXColorWell.
         for focusedIndex in [1, 2] {
             let anchorResult = SurfaceFocusAnchors.collect(
                 root: 0,
@@ -1764,12 +1770,12 @@ final class AppAdapterTests: XCTestCase {
         }
 
         // End-to-end focused capture through SurfaceCaptureRunner must seed and prioritize the focused
-        // AXSlider branch via SurfaceFocusAnchors even behind 40 decoy siblings under a tight call budget
+        // AXColorWell branch via SurfaceFocusAnchors even behind 40 decoy siblings under a tight call budget
         // (64 total - 32 validation reserve = 32 exploration calls, insufficient for linear scan past 40 decoys).
         var wideGraph: [Int: MockNode] = [
             0: MockNode(role: "AXWindow", children: Array(10..<50) + [1]),
-            1: MockNode(role: "AXSlider", children: [2], parent: 0, label: "Master Gain"),
-            2: MockNode(role: "AXStaticText", parent: 1, text: "-3.5 dB", isFocused: true),
+            1: MockNode(role: "AXColorWell", children: [2], parent: 0, label: "Primary Swatch"),
+            2: MockNode(role: "AXStaticText", parent: 1, text: "#FF8800", isFocused: true),
         ]
         for idx in 10..<50 {
             wideGraph[idx] = MockNode(role: "AXGroup", parent: 0)
@@ -1787,10 +1793,10 @@ final class AppAdapterTests: XCTestCase {
             backend: focusedBackend
         )
         guard case .success(let focusedTree) = focusedOutcome else {
-            return XCTFail("Expected focused slider capture to succeed, got \(focusedOutcome)")
+            return XCTFail("Expected focused color-well capture to succeed, got \(focusedOutcome)")
         }
-        XCTAssertTrue(focusedTree.nodes.contains { $0.axRole == "AXSlider" })
-        XCTAssertTrue(focusedTree.nodes.contains { $0.text == "-3.5 dB" && $0.focused == true })
+        XCTAssertTrue(focusedTree.nodes.contains { $0.axRole == "AXColorWell" })
+        XCTAssertTrue(focusedTree.nodes.contains { $0.text == "#FF8800" && $0.focused == true })
     }
 
     func testSafeAXContextDetachBackendReleasesBackendAndFailsClosed() {

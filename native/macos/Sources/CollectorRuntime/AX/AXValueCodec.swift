@@ -44,6 +44,24 @@ enum AXValueCodec {
         return number.intValue
     }
 
+    static func finiteDouble(_ value: CFTypeRef?) -> Double? {
+        guard let value, CFGetTypeID(value) == CFNumberGetTypeID(),
+              let number = value as? NSNumber,
+              number.doubleValue.isFinite else {
+            return nil
+        }
+        return number.doubleValue
+    }
+
+    /// Type-checked decoder for post-gate `AXValue` on value-bearing controls.
+    /// Checks `CFBoolean` before `CFNumber` because booleans bridge to `NSNumber`.
+    static func controlValue(_ value: CFTypeRef?) -> AXControlRawValue? {
+        if let flag = bool(value) { return .bool(flag) }
+        if let number = finiteDouble(value) { return .number(number) }
+        if let text = string(value) { return .string(text) }
+        return nil
+    }
+
     static func axValue(_ value: CFTypeRef?) -> AXValue? {
         guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         return (value as! AXValue)

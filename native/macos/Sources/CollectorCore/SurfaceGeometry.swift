@@ -14,6 +14,28 @@ public struct SurfaceBounds: Codable, Equatable, Sendable {
         x.isFinite && y.isFinite && abs(x) <= 1_000_000 && abs(y) <= 1_000_000 &&
             SurfaceWindowSize(width: width, height: height).isValid
     }
+    public var hasPositiveArea: Bool {
+        isValid && width > 0 && height > 0
+    }
+    /// True when both rectangles have positive area and strictly overlap in 2D space.
+    public func intersects(_ other: SurfaceBounds) -> Bool {
+        guard hasPositiveArea, other.hasPositiveArea else { return false }
+        return x < other.x + other.width
+            && other.x < x + width
+            && y < other.y + other.height
+            && other.y < y + height
+    }
+    /// Returns the positive-area overlap rectangle, or `nil` when disjoint or zero-sized.
+    public func intersection(_ other: SurfaceBounds) -> SurfaceBounds? {
+        guard hasPositiveArea, other.hasPositiveArea else { return nil }
+        let minX = max(x, other.x)
+        let minY = max(y, other.y)
+        let maxX = min(x + width, other.x + other.width)
+        let maxY = min(y + height, other.y + other.height)
+        guard maxX > minX, maxY > minY else { return nil }
+        let clipped = SurfaceBounds(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        return clipped.hasPositiveArea ? clipped : nil
+    }
     public var json: JSONValue {
         .object(["x": .number(x), "y": .number(y), "width": .number(width), "height": .number(height)])
     }
