@@ -70,11 +70,24 @@ function terminalNotice(message: State): CollectorFaultReason | undefined {
 const addCount = (value: number, count: number): number =>
   value + Math.min(Number.MAX_SAFE_INTEGER - value, count);
 
+const HEARTBEAT_ERROR_CODES: ReadonlySet<string> = new Set([
+  'helper-unavailable',
+  'helper-response-timeout',
+  'helper-input-backpressure',
+  'helper-write-failed',
+  'state-stale',
+  'wrong-control-response',
+]);
+
+const heartbeatErrorCode = (error: unknown): string =>
+  error instanceof Error && HEARTBEAT_ERROR_CODES.has(error.message) ? error.message : 'unknown';
+
 interface PendingReply {
   expected: WireMessage['type'];
   resolve(message: WireMessage): void;
   reject(error: Error): void;
   timer: ReturnType<typeof setTimeout>;
+  grace?: ReturnType<typeof setImmediate> | undefined;
 }
 
 interface PendingObservation {
@@ -128,6 +141,8 @@ export class CollectorSupervisor {
     | { resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
     | undefined;
   private heartbeat: ReturnType<typeof setInterval> | undefined;
+  private heartbeatInFlight: ManagedProcess | undefined;
+  private lastStdoutAtMs: number | undefined;
   private streamDecoder = new FrameDecoder();
   private work: Promise<void> | undefined;
   private waiting: PendingObservation[] = [];
@@ -174,7 +189,12 @@ export class CollectorSupervisor {
   }
 
   private get lease(): number {
-    return this.options.leaseDurationMs ?? 6000;
+    return this.options.leaseDurationMs ?? 12000;
+  }
+
+  private get heartbeatTimeout(): number {
+    if (this.options.requestTimeoutMs !== undefined) return this.timeout;
+    return Math.max(this.timeout, Math.floor(this.lease / 2));
   }
 
   status(): SupervisorStatus {
@@ -280,6 +300,8 @@ export class CollectorSupervisor {
     this.configuredRequestId = undefined;
     this.controlBusy = false;
     this.readRecovery = undefined;
+    this.heartbeatInFlight = undefined;
+    this.lastStdoutAtMs = undefined;
 
     const launchControlEpoch = this.controlEpoch;
     let activation: NonNullable<CollectorSupervisor['activation']> | undefined;
@@ -327,6 +349,7 @@ export class CollectorSupervisor {
 
       child.stdout.on('data', (chunk: Buffer) => {
         if (this.process !== child || this.state === 'failed') return;
+        this.lastStdoutAtMs = performance.now();
         try {
           for (const message of this.streamDecoder.push(chunk)) {
             if (this.process !== child) break;
@@ -446,15 +469,51 @@ export class CollectorSupervisor {
         this.readRecovery = undefined;
       }
 
-      this.heartbeat = setInterval(() => {
-        if (!this.controlBusy && this.process === child && this.state !== 'stopped' && this.state !== 'failed') {
-          void this.command('heartbeat').catch(() => {
-            if (this.process === child && this.state !== 'stopped') {
-              this.fail('heartbeat-failed');
-            }
-          });
+      const interval = Math.max(1, Math.floor(this.lease / 3));
+      const sendHeartbeat = () => {
+        if (
+          !this.heartbeat ||
+          this.controlBusy ||
+          this.heartbeatInFlight === child ||
+          this.process !== child ||
+          this.state === 'stopped' ||
+          this.state === 'failed'
+        ) {
+          return;
         }
-      }, Math.floor(this.lease / 3));
+        this.heartbeatInFlight = child;
+        const sentAt = performance.now();
+        void this.command('heartbeat', this.heartbeatTimeout).then(
+          () => {
+            if (this.heartbeatInFlight === child) {
+              this.heartbeatInFlight = undefined;
+            }
+            // If this heartbeat spanned at least one full interval (e.g., an OS swap or
+            // event-loop pause delayed reading the reply), immediately refresh the collector
+            // lease rather than waiting another full interval tick.
+            if (this.process === child && performance.now() - sentAt >= interval) {
+              sendHeartbeat();
+            }
+          },
+          (error: unknown) => {
+            if (this.heartbeatInFlight === child) {
+              this.heartbeatInFlight = undefined;
+            }
+            if (this.process === child && this.state !== 'stopped' && this.state !== 'failed') {
+              const lastStdoutAgeMs =
+                this.lastStdoutAtMs === undefined
+                  ? null
+                  : Math.max(0, Math.round(performance.now() - this.lastStdoutAtMs));
+              this.fail('heartbeat-failed', {
+                cause: heartbeatErrorCode(error),
+                pendingMs: Math.max(0, Math.round(performance.now() - sentAt)),
+                lastStdoutAgeMs,
+              });
+            }
+          },
+        );
+      };
+      this.heartbeat = setInterval(sendHeartbeat, interval);
 
       return this.status();
     } catch {
@@ -661,7 +720,7 @@ export class CollectorSupervisor {
       const pending = this.requests.get(message.requestId);
       if (pending && pending.expected === message.type) {
         this.requests.delete(message.requestId);
-        clearTimeout(pending.timer);
+        this.clearPending(pending);
         if (message.type === 'state') {
           if (message.stamp.policyRevision !== this.revision || !this.advance(message.stamp)) {
             pending.reject(new Error('state-stale'));
@@ -1064,27 +1123,54 @@ export class CollectorSupervisor {
     return true;
   }
 
-  private request(message: WireMessage & { requestId: string }, expected: WireMessage['type']): Promise<WireMessage> {
+  private clearPending(pending: PendingReply): void {
+    clearTimeout(pending.timer);
+    if (pending.grace) {
+      clearImmediate(pending.grace);
+      pending.grace = undefined;
+    }
+  }
+
+  private request(
+    message: WireMessage & { requestId: string },
+    expected: WireMessage['type'],
+    timeoutMs = this.timeout,
+  ): Promise<WireMessage> {
     const child = this.process;
     if (!child?.stdin || child.stdin.destroyed) {
       return Promise.reject(new Error('helper-unavailable'));
     }
+    let frame: Uint8Array;
+    try {
+      frame = encodeFrame(message);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (child.stdin.writableLength + frame.byteLength > 131072) {
+      return Promise.reject(new Error('helper-input-backpressure'));
+    }
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.requests.delete(message.requestId);
-        reject(new Error('helper-response-timeout'));
-      }, this.timeout);
-      this.requests.set(message.requestId, { expected, resolve, reject, timer });
-      const frame = encodeFrame(message);
-      if (child.stdin!.writableLength + frame.byteLength > 131072) {
-        clearTimeout(timer);
-        this.requests.delete(message.requestId);
-        reject(new Error('helper-input-backpressure'));
-        return;
-      }
+      const pending: PendingReply = {
+        expected,
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          if (this.requests.get(message.requestId) !== pending) return;
+          // Yield past libuv's I/O poll phase (`setImmediate` runs in the check phase after
+          // poll) so a reply already buffered in child.stdout during an event-loop stall
+          // (e.g., swap/GC) is read and resolved before declaring a timeout.
+          pending.grace = setImmediate(() => {
+            pending.grace = undefined;
+            if (this.requests.get(message.requestId) !== pending) return;
+            this.requests.delete(message.requestId);
+            reject(new Error('helper-response-timeout'));
+          });
+        }, timeoutMs),
+      };
+      this.requests.set(message.requestId, pending);
       child.stdin!.write(frame, (error) => {
-        if (error) {
-          clearTimeout(timer);
+        if (error && this.requests.get(message.requestId) === pending) {
+          this.clearPending(pending);
           this.requests.delete(message.requestId);
           reject(new Error('helper-write-failed'));
         }
@@ -1092,7 +1178,10 @@ export class CollectorSupervisor {
     });
   }
 
-  private async command(command: 'start' | 'pause' | 'resume' | 'stop' | 'heartbeat'): Promise<State> {
+  private async command(
+    command: 'start' | 'pause' | 'resume' | 'stop' | 'heartbeat',
+    timeoutMs = this.timeout,
+  ): Promise<State> {
     if (!this.instanceId) throw new Error('helper-unavailable');
     const requestId = randomUUID();
     if ((command === 'start' || command === 'resume') && this.activation) {
@@ -1110,6 +1199,7 @@ export class CollectorSupervisor {
         leaseDurationMs: this.lease,
       },
       'state',
+      timeoutMs,
     );
     if (response.type !== 'state') throw new Error('wrong-control-response');
     return response;
@@ -1185,7 +1275,10 @@ export class CollectorSupervisor {
     }
   }
 
-  private fail(reason: CollectorFaultReason): void {
+  private fail(
+    reason: CollectorFaultReason,
+    detail?: Record<string, string | number | boolean | null>,
+  ): void {
     const phase = this.state;
     if (phase === 'failed') return;
     if (this.activation) this.activation.cleared = false;
@@ -1197,6 +1290,7 @@ export class CollectorSupervisor {
     this.state = 'failed';
     this.admission?.revoke();
     this.captureDiagnostics = null;
+    this.heartbeatInFlight = undefined;
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = undefined;
     if (this.hello) {
@@ -1205,12 +1299,12 @@ export class CollectorSupervisor {
       this.hello = undefined;
     }
     for (const pending of this.requests.values()) {
-      clearTimeout(pending.timer);
+      this.clearPending(pending);
       pending.reject(new Error(reason));
     }
     this.requests.clear();
     if (this.instanceId) {
-      this.logLifecycle('collector-fault', { phase, reason }, this.instanceId);
+      this.logLifecycle('collector-fault', { ...detail, phase, reason }, this.instanceId);
       const target = this.options.lifecycleLog ?? this.options.debugLog;
       if (this.options.debugTrace && target) {
         void target.flush();
@@ -1258,13 +1352,14 @@ export class CollectorSupervisor {
     this.controlEpoch++;
     this.admission?.revoke();
     this.captureDiagnostics = null;
+    this.heartbeatInFlight = undefined;
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = undefined;
     if (!failed) this.state = 'stopped';
     this.controlBusy = true;
 
     for (const pending of this.requests.values()) {
-      clearTimeout(pending.timer);
+      this.clearPending(pending);
       pending.reject(new Error('stopped'));
     }
     this.requests.clear();
@@ -1330,7 +1425,7 @@ export class CollectorSupervisor {
     }
 
     for (const pending of this.requests.values()) {
-      clearTimeout(pending.timer);
+      this.clearPending(pending);
       pending.reject(new Error('stopped'));
     }
     this.requests.clear();
