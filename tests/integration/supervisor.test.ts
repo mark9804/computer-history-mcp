@@ -6,6 +6,7 @@ import { chmod, mkdtemp, realpath, readFile, readdir, writeFile, rm } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CollectorSupervisor } from '../../src/host/collectors/supervisor.ts';
+import { spawnLocal } from '../../src/host/collectors/local-process.ts';
 import { minimalChildEnv } from '../../src/shared/child-env.ts';
 import type { SpawnManaged, SpawnSpec, ManagedProcess } from '../../src/host/collectors/process.ts';
 import { FrameDecoder, encodeFrame } from '../../src/shared/protocol/validate.ts';
@@ -24,7 +25,7 @@ import { CollectorDebugLog } from '../../src/host/collectors/debug-log.ts';
 import type { DebugLogEntry } from '../../src/shared/ipc-types.ts';
 
 const policy: CapturePolicy = { enabled: true, allowedApplicationIds: [target.applicationId], maxTextCodeUnits: 4096, maxPending: 4, debounceMs: 10, maxWaitMs: 30, readTimeoutMs: 50 };
-async function setup(t: TestContext, options: {debugTrace?:boolean;onObservation?:(m:Observation,valid:()=>boolean)=>Promise<void>;wrongAck?:boolean;noHello?:boolean;unconfirmedExit?:boolean;exitOnStop?:boolean;allowFixture?:boolean;visibleCapability?:Capability['support']|false;visibleDirection?:Capability['direction'];multiSource?:boolean;diagnostics?:boolean;blockedCommand?:Control['command'];startReason?:string;pauseRunning?:boolean;pauseAfterCommand?:'start'|'resume';terminalAfterStartReply?:boolean;secureClearAfterCommand?:'start'|'resume';secureBlockAfterCommand?:'start'|'resume'; recoveryInStartBatch?: 'waiting' | 'resumed'} = {}) {
+async function setup(t: TestContext, options: {debugTrace?:boolean;onObservation?:(m:Observation,valid:()=>boolean)=>Promise<void>;wrongAck?:boolean;noHello?:boolean;unconfirmedExit?:boolean;exitOnStop?:boolean;allowFixture?:boolean;visibleCapability?:Capability['support']|false;visibleDirection?:Capability['direction'];multiSource?:boolean;diagnostics?:boolean;blockedCommand?:Control['command'];startReason?:string;pauseRunning?:boolean;pauseAfterCommand?:'start'|'resume';terminalAfterStartReply?:boolean;secureClearAfterCommand?:'start'|'resume';secureBlockAfterCommand?:'start'|'resume'; recoveryInStartBatch?: 'waiting' | 'resumed'; requestTimeoutMs?: number | null; leaseDurationMs?: number | null} = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'dsh-supervisor-')));
   t.after(async () => { assert.ok(dir.startsWith(join(await realpath(tmpdir()), 'dsh-supervisor-'))); await rm(dir, { recursive: true, force: true }); });
   const binary = join(dir, 'fake-helper'); const content = 'synthetic managed process fixture'; await writeFile(binary, content, { mode: 0o700 }); await chmod(binary, 0o700);
@@ -32,7 +33,7 @@ async function setup(t: TestContext, options: {debugTrace?:boolean;onObservation
   let instance = ''; let owner = ''; let revision = 1; let seq = 0; let terminated = 0; let stamp: Stamp = { captureEpoch: 1, foregroundGeneration: 1, focusGeneration: 1, policyRevision: revision };
   const send = (m:WireMessage) => output.write(encodeFrame(m));
   let state: 'ready'|'running'|'paused'|'stopped' = 'ready';
-  const commands: Control['command'][] = []; const blockedReplies: WireMessage[] = []; const spawnSpecs: SpawnSpec[] = [];
+  const commands: Control['command'][] = []; const leases: number[] = []; const blockedReplies: WireMessage[] = []; const spawnSpecs: SpawnSpec[] = [];
   let resolveCurrentDone: (v:{exitCode:number|null;signal:NodeJS.Signals|null})=>void = () => {};
   const makeStdin = () => new Writable({write(chunk,_encoding,callback) {
     for (const message of decoder.push(chunk)) {
@@ -41,6 +42,7 @@ async function setup(t: TestContext, options: {debugTrace?:boolean;onObservation
         send({protocolVersion:1,type:'configured',requestId:message.requestId,ownerId:options.wrongAck ? 'wrong' : owner,instanceId:instance,policyRevision:revision});
       } else if (message.type === 'control') {
         commands.push(message.command);
+        leases.push(message.leaseDurationMs);
         if (message.command === 'start'||message.command==='resume') { state='running'; stamp={...stamp,captureEpoch:stamp.captureEpoch+1}; }
         if (message.command === 'start' && options.startReason || message.command === options.secureClearAfterCommand) state='paused';
         if (message.command === 'pause') { state=options.pauseRunning?'running':'paused'; stamp={...stamp,captureEpoch:stamp.captureEpoch+1}; }
@@ -118,11 +120,11 @@ async function setup(t: TestContext, options: {debugTrace?:boolean;onObservation
   const debugLog = options.debugTrace ? new CollectorDebugLog(join(dir, 'synthetic-store'), true) : undefined;
   await debugLog?.prepare();
   t.after(() => debugLog?.close());
-  const supervisor = new CollectorSupervisor({helperPath:binary,helperSha256:createHash('sha256').update(content).digest('hex'),cwd:dir,deviceId:target.deviceId,spawn,allowFixture:options.allowFixture??true,requestTimeoutMs:80,leaseDurationMs:150,debugTrace:options.debugTrace===true,...(debugLog?{debugLog}:{}),onObservation:options.onObservation??(async m=>{accepted.push(m);})});
+  const supervisor = new CollectorSupervisor({helperPath:binary,helperSha256:createHash('sha256').update(content).digest('hex'),cwd:dir,deviceId:target.deviceId,spawn,allowFixture:options.allowFixture??true,...(options.requestTimeoutMs===null?{}:{requestTimeoutMs:options.requestTimeoutMs??80}),...(options.leaseDurationMs===null?{}:{leaseDurationMs:options.leaseDurationMs??150}),debugTrace:options.debugTrace===true,...(debugLog?{debugLog}:{}),onObservation:options.onObservation??(async m=>{accepted.push(m);})});
   t.after(()=>supervisor.stop());
   function context() { stamp={...stamp,focusGeneration:stamp.focusGeneration+1};send({...observation(),instanceId:instance,eventId:`${instance}:${++seq}`,seq,stamp:{...stamp},payload:{kind:'context.changed',reason:'focus'}}); }
   function text(extra:Partial<Observation>={}) { const m:Observation={...observation(),instanceId:instance,eventId:`${instance}:${++seq}`,seq,stamp:{...stamp},...extra}; send(m); return m; }
-  return {supervisor,accepted,context,text,send,commands,spawnSpecs,stderr,debugLog,releaseReplies(){for(const reply of blockedReplies.splice(0))send(reply);},get blockedReplies(){return blockedReplies.length;},get terminated(){return terminated;},get instance(){return instance;},get stamp(){return {...stamp};},activity(extra:Partial<Observation>={}){const value={...activityObservation(++seq,{...stamp},instance),...extra};send(value);return value;}};
+  return {supervisor,accepted,context,text,send,commands,leases,spawnSpecs,stderr,debugLog,releaseReplies(){for(const reply of blockedReplies.splice(0))send(reply);},get blockedReplies(){return blockedReplies.length;},get terminated(){return terminated;},get instance(){return instance;},get stamp(){return {...stamp};},activity(extra:Partial<Observation>={}){const value={...activityObservation(++seq,{...stamp},instance),...extra};send(value);return value;}};
 }
 const turn = () => new Promise<void>(resolve=>setImmediate(resolve));
 
@@ -907,4 +909,209 @@ test('retiring-read failure notices via input requestId and deferred secure-inpu
     assert.equal(h.supervisor.status().accepted.gaps, 1);
     assert.equal(h.terminated, 0);
   }
+});
+
+test('heartbeat is single-flight, uses 12s default lease with 6s heartbeat timeout, and records structured diagnostics on genuine timeout', async t => {
+  // 1. Default lease is 12_000 ms (4s heartbeat interval, 6s heartbeat timeout > 3s interactive RPC timeout).
+  {
+    t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+    try {
+      const defaults = await setup(t, { blockedCommand: 'heartbeat', requestTimeoutMs: null, leaseDurationMs: null });
+      await defaults.supervisor.start(policy);
+      assert.equal(defaults.leases[0], 12_000);
+      t.mock.timers.tick(3_999);
+      assert.equal(defaults.blockedReplies, 0);
+      t.mock.timers.tick(1);
+      assert.equal(defaults.blockedReplies, 1, 'First default heartbeat fires at 4_000ms (lease / 3)');
+      t.mock.timers.tick(4_500);
+      await turn();
+      assert.equal(defaults.supervisor.status().state, 'running', 'Default heartbeat survives past 3s interactive timeout');
+      assert.equal(defaults.blockedReplies, 1, 'In-flight heartbeat does not overlap at 8s tick');
+      t.mock.timers.tick(1_500);
+      await turn();
+      assert.equal(defaults.supervisor.status().state, 'failed', 'Default heartbeat times out at 6_000ms (lease / 2)');
+      assert.equal(defaults.supervisor.status().reason, 'heartbeat-failed');
+      await defaults.supervisor.stop();
+    } finally {
+      t.mock.timers.reset();
+    }
+  }
+
+  // 2. Overlapping interval ticks must NOT stack duplicate heartbeats while one is in flight.
+  {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    try {
+      const h = await setup(t, { blockedCommand: 'heartbeat', requestTimeoutMs: 2_000, leaseDurationMs: 1_500 });
+      await h.supervisor.start(policy);
+      t.mock.timers.tick(500);
+      assert.equal(h.blockedReplies, 1);
+      t.mock.timers.tick(500);
+      t.mock.timers.tick(500);
+      assert.equal(h.blockedReplies, 1, 'In-flight heartbeat must prevent stacking duplicate heartbeats');
+      h.releaseReplies();
+      await turn();
+      assert.equal(h.supervisor.status().state, 'running');
+      t.mock.timers.tick(500);
+      assert.equal(h.blockedReplies, 1, 'Next heartbeat fires cleanly after prior heartbeat settles');
+      h.releaseReplies();
+      await h.supervisor.stop();
+    } finally {
+      t.mock.timers.reset();
+    }
+  }
+
+  // 3. A genuinely unresponsive helper still fails closed with structured allowlisted cause/timings.
+  {
+    const h = await setup(t, { debugTrace: true, blockedCommand: 'heartbeat', requestTimeoutMs: 50, leaseDurationMs: 150 });
+    await h.supervisor.start(policy);
+    const deadline = Date.now() + 2000;
+    while (h.supervisor.status().state !== 'failed' && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    const status = h.supervisor.status();
+    assert.equal(status.state, 'failed');
+    assert.equal(status.reason, 'heartbeat-failed');
+    assert.equal(h.terminated, 1);
+    await h.debugLog!.flush();
+    const files = (await readdir(h.debugLog!.directory)).filter((name) => name.endsWith('.jsonl'));
+    const jsonl = (await Promise.all(files.map((name) => readFile(join(h.debugLog!.directory, name), 'utf8')))).join('');
+    const fault = jsonl
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as DebugLogEntry)
+      .find((entry) => entry.event === 'collector-fault');
+    assert.ok(fault, 'Expected collector-fault entry in lifecycle log');
+    assert.equal(fault.detail?.phase, 'running');
+    assert.equal(fault.detail?.reason, 'heartbeat-failed');
+    assert.equal(fault.detail?.cause, 'helper-response-timeout');
+    assert.equal(typeof fault.detail?.pendingMs, 'number');
+    assert.ok((fault.detail?.pendingMs as number) >= 40);
+    assert.equal(typeof fault.detail?.lastStdoutAgeMs, 'number');
+    assert.ok((fault.detail?.lastStdoutAgeMs as number) >= 0);
+  }
+});
+
+test('buffered OS pipe reply survives a Node event-loop stall past requestTimeoutMs without false heartbeat-failed', async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'dsh-supervisor-stall-')));
+  let supervisor: CollectorSupervisor | undefined;
+  // Single cleanup hook guarantees child teardown completes before removing cwd (avoids Windows EBUSY).
+  t.after(async () => {
+    await supervisor?.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const helperScript = join(dir, 'helper.mjs');
+  const scriptBody = `
+const args = process.argv.slice(2);
+const ownerId = args[args.indexOf('--owner-id') + 1];
+const instanceId = args[args.indexOf('--instance-id') + 1];
+const writeFrame = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+writeFrame({
+  protocolVersion: 1,
+  type: 'hello',
+  instanceId,
+  maxFrameBytes: 65536,
+  capabilities: [
+    { name: 'text.snapshot', direction: 'observe', scope: 'app-local', support: 'supported', reason: '' },
+    { name: 'input.activity', direction: 'observe', scope: 'authorized-desktop', support: 'supported', reason: '' },
+  ],
+});
+let revision = 1;
+let captureEpoch = 1;
+let state = 'ready';
+let heartbeats = 0;
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  let nl;
+  while ((nl = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === 'configure') {
+      revision = msg.policyRevision;
+      writeFrame({ protocolVersion: 1, type: 'configured', requestId: msg.requestId, ownerId, instanceId, policyRevision: revision });
+    } else if (msg.type === 'control') {
+      if (msg.command === 'start' || msg.command === 'resume') { state = 'running'; captureEpoch++; }
+      else if (msg.command === 'pause') { state = 'paused'; captureEpoch++; }
+      else if (msg.command === 'stop') { state = 'stopped'; }
+      const reply = {
+        protocolVersion: 1,
+        type: 'state',
+        requestId: msg.requestId,
+        instanceId,
+        state,
+        stamp: { captureEpoch, foregroundGeneration: 1, focusGeneration: 1, policyRevision: revision },
+        reason: msg.command === 'heartbeat' ? 'heartbeat' : '',
+      };
+      // Delay the first heartbeat reply by 25ms so Iteration N's poll phase finishes before
+      // the reply lands in the OS pipe while the parent is stalled in Iteration N's check phase.
+      if (msg.command === 'heartbeat' && ++heartbeats === 1) {
+        setTimeout(() => writeFrame(reply), 25);
+      } else {
+        writeFrame(reply);
+      }
+      if (msg.command === 'stop') process.exit(0);
+    }
+  }
+});
+`;
+  await writeFile(helperScript, scriptBody, { mode: 0o700 });
+  const helperSha256 = createHash('sha256').update(scriptBody).digest('hex');
+
+  let heartbeatsWritten = 0;
+  let stalled = false;
+  const stallArray = new Int32Array(new SharedArrayBuffer(4));
+
+  const spawnWithStall: SpawnManaged = (spec) => {
+    const [, ...restArgs] = spec.argv;
+    const proc = spawnLocal({ ...spec, argv: [process.execPath, helperScript, ...restArgs] });
+    const childStdin = proc.stdin!;
+    const origWrite = childStdin.write.bind(childStdin);
+    // Schedule the synchronous stall in Iteration N's check phase (`setImmediate`) so when
+    // Atomics.wait returns 520ms later (> 400ms requestTimeoutMs), libuv enters Iteration N+1
+    // in the timers phase FIRST — firing pending.timer before poll reads the buffered stdout reply.
+    childStdin.write = ((chunk: unknown, ...rest: unknown[]) => {
+      const text =
+        typeof chunk === 'string'
+          ? chunk
+          : Buffer.from(chunk as Uint8Array).toString('utf8');
+      const isHeartbeat = text.includes('"command":"heartbeat"');
+      if (isHeartbeat) heartbeatsWritten++;
+      const res = (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+      if (isHeartbeat && !stalled) {
+        stalled = true;
+        setImmediate(() => {
+          Atomics.wait(stallArray, 0, 0, 520);
+        });
+      }
+      return res;
+    }) as typeof childStdin.write;
+    return proc;
+  };
+
+  supervisor = new CollectorSupervisor({
+    helperPath: helperScript,
+    helperSha256,
+    cwd: dir,
+    deviceId: target.deviceId,
+    spawn: spawnWithStall,
+    allowFixture: true,
+    requestTimeoutMs: 400,
+    leaseDurationMs: 600,
+    onObservation: async () => {},
+  });
+
+  await supervisor.start(policy);
+  // Wait for the first heartbeat (520ms check-phase stall past 400ms timeout) plus immediate post-stall refresh.
+  const deadline = Date.now() + 3000;
+  while (heartbeatsWritten < 2 && supervisor.status().state === 'running' && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(stalled, true, 'Expected check-phase synchronous stall to have fired on first heartbeat');
+  assert.equal(supervisor.status().state, 'running', 'Buffered stdout reply must resolve during Iteration N+1 poll before grace expires');
+  assert.equal(supervisor.status().reason, '');
+  assert.ok(heartbeatsWritten >= 2, 'Overdue heartbeat completion must immediately refresh the collector lease');
+  await supervisor.stop();
 });
