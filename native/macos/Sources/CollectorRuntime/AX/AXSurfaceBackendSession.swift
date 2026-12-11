@@ -336,7 +336,7 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
             role: role,
             title: facts.safeTitle,
             description: facts.safeDescription,
-            url: facts.safeURL,
+            url: role == "AXWindow" ? (facts.safeDocument ?? facts.safeURL) : facts.safeURL,
             maxUnits: provider.adapter.spec.maxNodeTextUnits
         )
         let label = SafeAXDisplayText.label(

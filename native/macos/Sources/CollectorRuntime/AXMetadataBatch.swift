@@ -12,7 +12,7 @@ enum AXMetadataBatch {
     typealias Copy = (AXUIElement, CFArray, AXCopyMultipleAttributeOptions, UnsafeMutablePointer<CFArray?>) -> AXError
 
     static let requestCost = 1
-    static let attributeCount = 10
+    static let attributeCount = 11
     static let attributeNames: [String] = [
         kAXRoleAttribute,
         kAXSubroleAttribute,
@@ -24,6 +24,7 @@ enum AXMetadataBatch {
         kAXPositionAttribute,
         kAXSizeAttribute,
         kAXIdentifierAttribute,
+        kAXDocumentAttribute,
     ]
     // Immutable CFArray of constant CFString attribute names cached once for hot-path AX reads.
     nonisolated(unsafe) static let attributesArray: CFArray = attributeNames as CFArray
@@ -104,6 +105,7 @@ enum AXMetadataBatch {
         private let positionStatus: AttributeRead<CGPoint>
         private let sizeStatus: AttributeRead<CGSize>
         private let identifierStatus: AttributeRead<String>
+        private let documentStatus: AttributeRead<String>
 
         init(
             status: BatchStatus,
@@ -116,7 +118,8 @@ enum AXMetadataBatch {
             urlStatus: AttributeRead<String> = .notRead,
             positionStatus: AttributeRead<CGPoint> = .notRead,
             sizeStatus: AttributeRead<CGSize> = .notRead,
-            identifierStatus: AttributeRead<String> = .notRead
+            identifierStatus: AttributeRead<String> = .notRead,
+            documentStatus: AttributeRead<String> = .notRead
         ) {
             self.status = status
             self.roleStatus = roleStatus
@@ -129,6 +132,7 @@ enum AXMetadataBatch {
             self.positionStatus = positionStatus
             self.sizeStatus = sizeStatus
             self.identifierStatus = identifierStatus
+            self.documentStatus = documentStatus
         }
 
         var debugNumbers: [String: Int64] {
@@ -221,6 +225,10 @@ enum AXMetadataBatch {
             guard canExposeDisplayMetadata, case .value(let value) = identifierStatus, !value.isEmpty else { return nil }
             return value
         }
+        var safeDocument: String? {
+            guard canExposeDisplayMetadata, case .value(let value) = documentStatus, !value.isEmpty else { return nil }
+            return value
+        }
     }
 
     static func read(element: AXUIElement, permit: () -> Bool,
@@ -250,7 +258,8 @@ enum AXMetadataBatch {
                 urlStatus: .malformed,
                 positionStatus: .malformed,
                 sizeStatus: .malformed,
-                identifierStatus: .malformed
+                identifierStatus: .malformed,
+                documentStatus: .malformed
             )
         }
         return Snapshot(
@@ -264,7 +273,8 @@ enum AXMetadataBatch {
             urlStatus: decode(values, index: 6, typed: AXValueCodec.urlString),
             positionStatus: decode(values, index: 7, typed: AXValueCodec.cgPoint),
             sizeStatus: decode(values, index: 8, typed: AXValueCodec.cgSize),
-            identifierStatus: decode(values, index: 9, typed: AXValueCodec.string)
+            identifierStatus: decode(values, index: 9, typed: AXValueCodec.string),
+            documentStatus: decode(values, index: 10, typed: AXValueCodec.urlString)
         )
     }
 

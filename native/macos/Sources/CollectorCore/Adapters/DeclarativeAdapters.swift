@@ -23,12 +23,12 @@ public struct DeclarativeAdapter: AppAdapter, Equatable {
         displayName: GeneratedPolicyCatalog.displayName(forAdapter: "generic", fallback: "Generic Desktop Adapter"),
         matchBundleIds: GeneratedPolicyCatalog.bundleIds(forAdapter: "generic"),
         activation: .none,
-        windowAnchor: .focusedOnly,
+        windowAnchor: .allowUnfocusedWindow,
         staticTextProbe: .standard,
         preferredRoles: ["AXTextArea", "AXTextField", "AXStaticText", "AXWebArea"],
         ignoredRoles: ["AXMenuBar", "AXMenu", "AXScrollBar"],
         pageSize: 16,
-        maxNodeTextUnits: 128
+        maxNodeTextUnits: 256
     ))
 
     public static let vscodeFamily = DeclarativeAdapter(spec: AppAdapterSpec(

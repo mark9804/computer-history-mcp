@@ -696,6 +696,15 @@ final class AXFieldProvider: TextFieldProvider {
             }
             resolvedWindowFacts = windowFacts
         }
+        // When an app reports the AXWindow itself as AXFocusedUIElement (common in
+        // GPU-drawn toolkits such as Blender GHOST, SDL/GLFW, and CAD viewports),
+        // there is no focused child control. Short-circuit cleanly before wasting
+        // ownership IPCs so window-scope reads route straight to the unfocused-window
+        // surface path without attaching an editable input context.
+        if CFEqual(focused, focusedWindow) {
+            failure = (.elementWindow, .noValue, nil)
+            return false
+        }
         guard let route = matchesWindow(focused, focusedWindow, allowTopLevel: allowTopLevel, onFailure: failed(.elementWindow)) else { return false }
         var fieldPID: pid_t = 0
         guard permitCall(on: focused, onFailure: { failure = (.fieldPID, $0 == nil ? .notPermitted : .apiError, $0) }) else { return false }

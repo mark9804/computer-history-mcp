@@ -200,6 +200,7 @@ public enum SafeAXDisplayText {
         "AXRadioButton",
         "AXCell",
         "AXWebArea",
+        "AXWindow",
     ]
 
     public static func compose(
@@ -215,7 +216,7 @@ public enum SafeAXDisplayText {
         let cleanURL = clean(url)
         let raw: String?
         switch role {
-        case "AXWebArea":
+        case "AXWebArea", "AXWindow":
             if let cleanTitle, let cleanURL {
                 raw = cleanTitle.contains(cleanURL) ? cleanTitle : "\(cleanTitle) (\(cleanURL))"
             } else {
