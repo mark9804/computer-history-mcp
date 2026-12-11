@@ -103,7 +103,7 @@ final class AXFieldProvider: TextFieldProvider {
     }
 
     var canFallbackToUnfocusedWindow: Bool {
-        guard !privateWindowBlocked, !sensitiveWindowBlocked, !secureInputObserved, surfaceFailure != .securityExcluded else { return false }
+        guard !windowBoundaryFailed, !privateWindowBlocked, !sensitiveWindowBlocked, !secureInputObserved, surfaceFailure != .securityExcluded else { return false }
         if focusObservation.isExplicitlyAbsent { return true }
         return lastFocusResolveStatus != .notPermitted && !lastFocusResolveDeadlineExceeded
     }
@@ -760,9 +760,7 @@ final class AXFieldProvider: TextFieldProvider {
                 failure = (.elementWindow, .unavailable, nil)
                 return false
             case let .boundaryFailed(status, surfaceFailure, error):
-                windowBoundaryFailed = true
-                noteSurfaceFailure(surfaceFailure)
-                boundaryDiagnostic?.note(surfaceFailure, deadlineExceeded: status == .notPermitted)
+                markWindowBoundaryFailed(surfaceFailure, deadlineExceeded: status == .notPermitted)
                 failure = (.elementWindow, status, error)
                 return false
             }
@@ -858,6 +856,12 @@ final class AXFieldProvider: TextFieldProvider {
         sensitiveWindowBlocked = true
         noteSurfaceFailure(.securityExcluded)
         boundaryDiagnostic?.note(.securityExcluded)
+    }
+
+    func markWindowBoundaryFailed(_ failure: SurfaceReadFailure, deadlineExceeded: Bool = false) {
+        windowBoundaryFailed = true
+        noteSurfaceFailure(failure)
+        boundaryDiagnostic?.note(failure, deadlineExceeded: deadlineExceeded)
     }
 
     func resolveUnfocusedWindow() -> Bool {
