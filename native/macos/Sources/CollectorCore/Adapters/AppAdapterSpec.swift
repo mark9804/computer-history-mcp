@@ -192,6 +192,8 @@ public struct AppAdapterSpec: Equatable, Sendable {
 
 /// Bounded display text extraction from pre-fetched non-sensitive AX metadata.
 public enum SafeAXDisplayText {
+    public static let maxWindowDisplayUnits = 256
+
     public static let allowedRoles: Set<String> = [
         "AXHeading",
         "AXLink",
@@ -210,7 +212,8 @@ public enum SafeAXDisplayText {
         url: String?,
         maxUnits: Int
     ) -> String? {
-        guard allowedRoles.contains(role), maxUnits > 0 else { return nil }
+        let effectiveMaxUnits = role == "AXWindow" ? min(maxUnits, maxWindowDisplayUnits) : maxUnits
+        guard allowedRoles.contains(role), effectiveMaxUnits > 0 else { return nil }
         let cleanTitle = clean(title)
         let cleanDescription = clean(description)
         let cleanURL = clean(url)
@@ -233,7 +236,7 @@ public enum SafeAXDisplayText {
             raw = cleanTitle ?? cleanDescription ?? cleanURL
         }
         guard let raw, !raw.isEmpty else { return nil }
-        let length = min(raw.utf16.count, maxUnits)
+        let length = min(raw.utf16.count, effectiveMaxUnits)
         guard let bounded = boundedUTF16Slice(raw, start: 0, length: length), !bounded.isEmpty else { return nil }
         return bounded
     }

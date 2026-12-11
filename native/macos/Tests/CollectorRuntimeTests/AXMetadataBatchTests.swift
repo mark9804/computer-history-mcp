@@ -258,7 +258,8 @@ final class AXMetadataBatchTests: XCTestCase {
             url: "https://vault.example" as NSString,
             position: point(10, 20),
             size: size(200, 40),
-            identifier: "password_input_id" as NSString
+            identifier: "password_input_id" as NSString,
+            document: "file:///secret/password.txt" as NSString
         ))
         XCTAssertTrue(secureRole.hasSensitiveEvidence)
         XCTAssertNil(secureRole.safeTitle)
@@ -266,6 +267,7 @@ final class AXMetadataBatchTests: XCTestCase {
         XCTAssertNil(secureRole.safeURL)
         XCTAssertNil(secureRole.safeRect)
         XCTAssertNil(secureRole.safeIdentifier)
+        XCTAssertNil(secureRole.safeDocument)
 
         let secureSubrole = read(fullArray(
             role: "AXTextField" as NSString,
@@ -276,7 +278,8 @@ final class AXMetadataBatchTests: XCTestCase {
             url: NSURL(string: "https://bank.example")!,
             position: point(10, 20),
             size: size(200, 40),
-            identifier: "pin_input_id" as NSString
+            identifier: "pin_input_id" as NSString,
+            document: "file:///secret/pin.txt" as NSString
         ))
         XCTAssertTrue(secureSubrole.hasSensitiveEvidence)
         XCTAssertNil(secureSubrole.safeTitle)
@@ -284,6 +287,7 @@ final class AXMetadataBatchTests: XCTestCase {
         XCTAssertNil(secureSubrole.safeURL)
         XCTAssertNil(secureSubrole.safeRect)
         XCTAssertNil(secureSubrole.safeIdentifier)
+        XCTAssertNil(secureSubrole.safeDocument)
     }
 
     func testNilOrWrongLengthSuccessfulArraysRejectTheWholeShapeWithoutRetry() {
@@ -419,5 +423,212 @@ final class AXMetadataBatchTests: XCTestCase {
         })
         XCTAssertEqual(denied.status, .notPermitted)
         XCTAssertFalse(denied.includesDisplayMetadata)
+    }
+
+    func testDocumentSlotMalformedAndErrorValuesStayIsolatedFromOtherMetadataAndTraversal() {
+        let badDocuments: [AnyObject] = [
+            kCFNull!,
+            NSNumber(value: 42),
+            point(1, 2),
+            error(.cannotComplete),
+        ]
+        for badDocument in badDocuments {
+            let snapshot = read(fullArray(
+                role: "AXWindow" as NSString,
+                subrole: "AXStandardWindow" as NSString,
+                protected: kCFBooleanFalse!,
+                enabled: kCFBooleanTrue!,
+                title: "Main Window" as NSString,
+                url: "https://example.com/page" as NSString,
+                position: point(0, 30),
+                size: size(1200, 800),
+                document: badDocument
+            ))
+            XCTAssertEqual(snapshot.status, .success)
+            XCTAssertNil(snapshot.safeDocument)
+            XCTAssertEqual(snapshot.safeTitle, "Main Window")
+            XCTAssertEqual(snapshot.safeURL, "https://example.com/page")
+            XCTAssertEqual(snapshot.safeRect, SurfaceAbsoluteRect(x: 0, y: 30, width: 1200, height: 800))
+            XCTAssertTrue(TextSecurityGate.mayTraverse(subrole: snapshot.subroleRead, protectedContent: snapshot.protectedRead))
+        }
+    }
+
+    func testSelfFocusedWindowDecisionEnforcesPIDAndNonBrowserSecurityFailClosed() {
+        // 1. Pre-verified normal browser window skips redundant security snapshot read.
+        var snapshotCalls = 0
+        let preverified = AXFieldProvider.evaluateSelfFocusedWindow(
+            expectedPID: 42,
+            windowPID: 42,
+            preverifiedBrowserWindow: true,
+            securitySnapshot: {
+                snapshotCalls += 1
+                return self.read(self.fullArray(role: "AXWindow" as NSString, subrole: "" as NSString, protected: kCFBooleanFalse!))
+            }
+        )
+        XCTAssertEqual(preverified, .fallbackToUnfocusedWindow)
+        XCTAssertEqual(snapshotCalls, 0)
+
+        // 2. Non-browser safe AXWindow routes cleanly to unfocused-window fallback.
+        let safeWindow = AXFieldProvider.evaluateSelfFocusedWindow(
+            expectedPID: 42,
+            windowPID: 42,
+            preverifiedBrowserWindow: false,
+            securitySnapshot: {
+                snapshotCalls += 1
+                return self.read(self.fullArray(role: "AXWindow" as NSString, subrole: "AXStandardWindow" as NSString, protected: self.error(.attributeUnsupported)))
+            }
+        )
+        XCTAssertEqual(safeWindow, .fallbackToUnfocusedWindow)
+        XCTAssertEqual(snapshotCalls, 1)
+
+        // 3. Non-browser sensitive AXWindow (AXContainsProtectedContent or sensitive subrole) fails closed.
+        let protectedWindow = AXFieldProvider.evaluateSelfFocusedWindow(
+            expectedPID: 42,
+            windowPID: 42,
+            preverifiedBrowserWindow: false,
+            securitySnapshot: {
+                self.read(self.fullArray(role: "AXWindow" as NSString, subrole: "AXStandardWindow" as NSString, protected: kCFBooleanTrue!))
+            }
+        )
+        XCTAssertEqual(protectedWindow, .sensitiveBlocked)
+
+        let sensitiveSubroleWindow = AXFieldProvider.evaluateSelfFocusedWindow(
+            expectedPID: 42,
+            windowPID: 42,
+            preverifiedBrowserWindow: false,
+            securitySnapshot: {
+                self.read(self.fullArray(role: "AXWindow" as NSString, subrole: "AXProtectedDialog" as NSString, protected: kCFBooleanFalse!))
+            }
+        )
+        XCTAssertEqual(sensitiveSubroleWindow, .sensitiveBlocked)
+
+        // 4. Budget/timeout denial, AX error, malformed security, and wrong role fail with required boundary codes.
+        let notPermitted = AXFieldProvider.evaluateSelfFocusedWindow(
+            expectedPID: 42,
+            windowPID: 42,
+            preverifiedBrowserWindow: false,
+            securitySnapshot: {
+                AXMetadataBatch.Snapshot(status: .notPermitted, roleStatus: .notRead, subroleStatus: .notRead, protectedStatus: .notRead)
+            }
+        )
+        XCTAssertEqual(notPermitted, .boundaryFailed(status: .notPermitted, surfaceFailure: .boundaryIncomplete, error: nil))
+
+        let apiFailed = AXFieldProvider.evaluateSelfFocusedWindow(
+            expectedPID: 42,
+            windowPID: 42,
+            preverifiedBrowserWindow: false,
+            securitySnapshot: {
+                AXMetadataBatch.Snapshot(status: .apiFailure(.cannotComplete), roleStatus: .notRead, subroleStatus: .notRead, protectedStatus: .notRead)
+            }
+        )
+        XCTAssertEqual(apiFailed, .boundaryFailed(status: .unavailable, surfaceFailure: .boundaryUnverified, error: .cannotComplete))
+
+        let wrongRole = AXFieldProvider.evaluateSelfFocusedWindow(
+            expectedPID: 42,
+            windowPID: 42,
+            preverifiedBrowserWindow: false,
+            securitySnapshot: {
+                self.read(self.fullArray(role: "AXGroup" as NSString, subrole: self.error(.noValue), protected: kCFBooleanFalse!))
+            }
+        )
+        XCTAssertEqual(wrongRole, .boundaryFailed(status: .unavailable, surfaceFailure: .boundaryUnverified, error: nil))
+
+        let untraversable = AXFieldProvider.evaluateSelfFocusedWindow(
+            expectedPID: 42,
+            windowPID: 42,
+            preverifiedBrowserWindow: false,
+            securitySnapshot: {
+                self.read(self.fullArray(role: "AXWindow" as NSString, subrole: self.error(.cannotComplete), protected: kCFBooleanFalse!))
+            }
+        )
+        XCTAssertEqual(untraversable, .boundaryFailed(status: .unavailable, surfaceFailure: .boundaryUnverified, error: nil))
+
+        // 5. Missing, mismatched, or malformed PID fails before inspecting window metadata.
+        XCTAssertEqual(
+            AXFieldProvider.evaluateSelfFocusedWindow(expectedPID: 42, windowPID: nil, preverifiedBrowserWindow: false, securitySnapshot: {
+                XCTFail("securitySnapshot must not run when window PID is unavailable")
+                return AXMetadataBatch.Snapshot(status: .notPermitted, roleStatus: .notRead, subroleStatus: .notRead, protectedStatus: .notRead)
+            }),
+            .boundaryFailed(status: .unavailable, surfaceFailure: .boundaryAXFailed, error: nil)
+        )
+        XCTAssertEqual(
+            AXFieldProvider.evaluateSelfFocusedWindow(expectedPID: 42, windowPID: 99, preverifiedBrowserWindow: false, securitySnapshot: {
+                XCTFail("securitySnapshot must not run on PID mismatch")
+                return AXMetadataBatch.Snapshot(status: .notPermitted, roleStatus: .notRead, subroleStatus: .notRead, protectedStatus: .notRead)
+            }),
+            .boundaryFailed(status: .mismatch, surfaceFailure: .boundaryMismatch, error: nil)
+        )
+        XCTAssertEqual(
+            AXFieldProvider.evaluateSelfFocusedWindow(expectedPID: 42, windowPID: 0, preverifiedBrowserWindow: false, securitySnapshot: {
+                XCTFail("securitySnapshot must not run on invalid PID")
+                return AXMetadataBatch.Snapshot(status: .notPermitted, roleStatus: .notRead, subroleStatus: .notRead, protectedStatus: .notRead)
+            }),
+            .boundaryFailed(status: .malformed, surfaceFailure: .boundaryAXFailed, error: nil)
+        )
+    }
+
+    func testAXSurfaceBackendSessionComposesDocumentForAXWindowOnlyAndHonorsCapAndSensitivity() {
+        let windowWithDoc = read(fullArray(
+            role: "AXWindow" as NSString,
+            subrole: "AXStandardWindow" as NSString,
+            protected: kCFBooleanFalse!,
+            title: "Scene — Blender" as NSString,
+            url: "https://fallback.invalid" as NSString,
+            document: "file:///Users/demo/scene.blend" as NSString
+        ))
+        XCTAssertEqual(
+            AXSurfaceBackendSession.composeNodeDisplayText(role: "AXWindow", facts: windowWithDoc, maxUnits: 1024),
+            "Scene — Blender (file:///Users/demo/scene.blend)"
+        )
+
+        // AXWindow display text is strictly capped at SafeAXDisplayText.maxWindowDisplayUnits (256)
+        // even when the adapter allows 1024 units for terminal content leaves.
+        let longPath = "file:///Users/demo/" + String(repeating: "segment/", count: 40) + "scene.blend"
+        let longWindow = read(fullArray(
+            role: "AXWindow" as NSString,
+            subrole: "AXStandardWindow" as NSString,
+            protected: kCFBooleanFalse!,
+            title: "Long Project" as NSString,
+            document: longPath as NSString
+        ))
+        let composedLong = AXSurfaceBackendSession.composeNodeDisplayText(role: "AXWindow", facts: longWindow, maxUnits: 1024)
+        XCTAssertEqual(composedLong?.utf16.count, SafeAXDisplayText.maxWindowDisplayUnits)
+
+        // When AXDocument is absent, AXWindow falls back to safeURL.
+        let windowUrlFallback = read(fullArray(
+            role: "AXWindow" as NSString,
+            subrole: "AXStandardWindow" as NSString,
+            protected: kCFBooleanFalse!,
+            title: "Docs" as NSString,
+            url: "https://docs.example.com" as NSString
+        ))
+        XCTAssertEqual(
+            AXSurfaceBackendSession.composeNodeDisplayText(role: "AXWindow", facts: windowUrlFallback, maxUnits: 256),
+            "Docs (https://docs.example.com)"
+        )
+
+        // Sensitive AXWindow suppresses both title and document.
+        let sensitiveWindow = read(fullArray(
+            role: "AXWindow" as NSString,
+            subrole: "AXStandardWindow" as NSString,
+            protected: kCFBooleanTrue!,
+            title: "Vault" as NSString,
+            document: "file:///secret/vault.kdbx" as NSString
+        ))
+        XCTAssertNil(AXSurfaceBackendSession.composeNodeDisplayText(role: "AXWindow", facts: sensitiveWindow, maxUnits: 256))
+
+        // Non-window roles (AXWebArea / AXLink) ignore AXDocument and use AXURL only.
+        let webArea = read(fullArray(
+            role: "AXWebArea" as NSString,
+            subrole: error(.noValue),
+            protected: kCFBooleanFalse!,
+            title: "Home" as NSString,
+            url: "https://example.com" as NSString,
+            document: "file:///should-not-appear.html" as NSString
+        ))
+        XCTAssertEqual(
+            AXSurfaceBackendSession.composeNodeDisplayText(role: "AXWebArea", facts: webArea, maxUnits: 256),
+            "Home (https://example.com)"
+        )
     }
 }

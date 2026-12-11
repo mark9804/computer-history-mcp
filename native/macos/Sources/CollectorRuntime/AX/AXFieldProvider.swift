@@ -660,6 +660,49 @@ final class AXFieldProvider: TextFieldProvider {
         }
     }
 
+    enum SelfFocusedWindowDecision: Equatable {
+        case fallbackToUnfocusedWindow
+        case sensitiveBlocked
+        case boundaryFailed(status: FocusResolveStatus, surfaceFailure: SurfaceReadFailure, error: AXError?)
+    }
+
+    /// Evaluates whether a window reporting `AXFocusedUIElement == AXFocusedWindow`
+    /// may safely route to unfocused-window capture or must fail closed on a
+    /// sensitive/unverifiable window boundary.
+    static func evaluateSelfFocusedWindow(
+        expectedPID: pid_t,
+        windowPID: pid_t?,
+        preverifiedBrowserWindow: Bool,
+        securitySnapshot: () -> AXMetadataBatch.Snapshot
+    ) -> SelfFocusedWindowDecision {
+        guard let windowPID else {
+            return .boundaryFailed(status: .unavailable, surfaceFailure: .boundaryAXFailed, error: nil)
+        }
+        guard windowPID == expectedPID else {
+            return .boundaryFailed(
+                status: windowPID > 1 ? .mismatch : .malformed,
+                surfaceFailure: windowPID > 1 ? .boundaryMismatch : .boundaryAXFailed,
+                error: nil
+            )
+        }
+        if preverifiedBrowserWindow {
+            return .fallbackToUnfocusedWindow
+        }
+        let facts = securitySnapshot()
+        if facts.hasSensitiveEvidence {
+            return .sensitiveBlocked
+        }
+        if facts.status == .notPermitted {
+            return .boundaryFailed(status: .notPermitted, surfaceFailure: .boundaryIncomplete, error: nil)
+        }
+        guard facts.status == .success,
+              facts.role == "AXWindow",
+              TextSecurityGate.mayTraverse(subrole: facts.subroleRead, protectedContent: facts.protectedRead) else {
+            return .boundaryFailed(status: .unavailable, surfaceFailure: .boundaryUnverified, error: facts.status.axError)
+        }
+        return .fallbackToUnfocusedWindow
+    }
+
     private func resolveFocusedFieldCore() -> Bool {
         anchor = .unresolved
         verifiedNormalBrowserWindows = preverifiedNormalBrowserWindow.map { [$0] } ?? []
@@ -698,12 +741,31 @@ final class AXFieldProvider: TextFieldProvider {
         }
         // When an app reports the AXWindow itself as AXFocusedUIElement (common in
         // GPU-drawn toolkits such as Blender GHOST, SDL/GLFW, and CAD viewports),
-        // there is no focused child control. Short-circuit cleanly before wasting
-        // ownership IPCs so window-scope reads route straight to the unfocused-window
-        // surface path without attaching an editable input context.
+        // there is no focused child control. Verify PID and non-sensitive window
+        // security before short-circuiting so non-window scopes and sensitive
+        // non-browser windows still fail closed, while safe windows route straight
+        // to the unfocused-window surface path without attaching an input context.
         if CFEqual(focused, focusedWindow) {
-            failure = (.elementWindow, .noValue, nil)
-            return false
+            switch Self.evaluateSelfFocusedWindow(
+                expectedPID: expected.processId,
+                windowPID: readBoundaryPID(focusedWindow),
+                preverifiedBrowserWindow: resolvedWindowFacts != nil,
+                securitySnapshot: { self.securityMetadata(focusedWindow) }
+            ) {
+            case .fallbackToUnfocusedWindow:
+                failure = (.elementWindow, .noValue, nil)
+                return false
+            case .sensitiveBlocked:
+                markSensitiveWindowBlocked()
+                failure = (.elementWindow, .unavailable, nil)
+                return false
+            case let .boundaryFailed(status, surfaceFailure, error):
+                windowBoundaryFailed = true
+                noteSurfaceFailure(surfaceFailure)
+                boundaryDiagnostic?.note(surfaceFailure, deadlineExceeded: status == .notPermitted)
+                failure = (.elementWindow, status, error)
+                return false
+            }
         }
         guard let route = matchesWindow(focused, focusedWindow, allowTopLevel: allowTopLevel, onFailure: failed(.elementWindow)) else { return false }
         var fieldPID: pid_t = 0
