@@ -207,6 +207,8 @@ function toWireCapturePolicy(scope: NormalizedCaptureStartOptions): CapturePolic
     textRange: scope.textRange,
     maxTextCodeUnits: scope.maxTextCodeUnits,
     sampleIntervalMs: scope.sampleIntervalMs,
+    visualFallbackApplicationIds: [...scope.visualFallbackApplicationIds],
+    visualOcrLanguages: [...scope.visualOcrLanguages],
     maxPending: 16,
     debounceMs: 150,
     maxWaitMs: 1000,

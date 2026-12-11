@@ -113,6 +113,8 @@ public struct SurfaceReadAnchor: Codable, Equatable {
     public var windowBounds: QuantizedBounds?
     public var focusedBounds: QuantizedBounds?
     public var windowTitleHmac: String?
+    /// Verified CoreGraphics window ID resolved only when visual fallback is authorized.
+    public var cgWindowId: UInt32?
     /// Engine-assigned authorization epoch fence; nil on worker-emitted anchors.
     public var stamp: CaptureStamp?
 
@@ -126,6 +128,7 @@ public struct SurfaceReadAnchor: Codable, Equatable {
         windowBounds: QuantizedBounds? = nil,
         focusedBounds: QuantizedBounds? = nil,
         windowTitleHmac: String? = nil,
+        cgWindowId: UInt32? = nil,
         stamp: CaptureStamp? = nil
     ) {
         self.application = application
@@ -137,6 +140,7 @@ public struct SurfaceReadAnchor: Codable, Equatable {
         self.windowBounds = windowBounds
         self.focusedBounds = focusedBounds
         self.windowTitleHmac = windowTitleHmac
+        self.cgWindowId = cgWindowId
         self.stamp = stamp
     }
 }
@@ -221,11 +225,14 @@ public struct SurfaceReadResponse: Codable {
 
     /// Validates that a returned surface carries no failure/security flags and
     /// matches policy caps, anchor identity, application identity, node
-    /// observation timestamps, and total UTF-16 budget.
+    /// observation timestamps, total UTF-16 budget, and visual OCR provenance gates.
     public func validSurface(
         policy: CapturePolicy,
         expectedApplication: ApplicationIdentity,
-        expectedIdentity: WorkerSurfaceIdentity
+        expectedIdentity: WorkerSurfaceIdentity,
+        expectedFocusAbsent: Bool = false,
+        expectedPrivateState: String = "normal",
+        adapterSpec: AppAdapterSpec? = nil
     ) -> Bool {
         guard surfaceFailure == nil,
               reason == nil,
@@ -236,11 +243,28 @@ public struct SurfaceReadResponse: Codable {
               application == expectedApplication,
               let sessionIdentity, sessionIdentity == expectedIdentity,
               let surface, policy.captureScope == surface.scope,
+              surface.source == "ax.tree" || surface.source == "vision.ocr",
               surface.surfaceId == expectedIdentity.surfaceId,
               captureStartMs >= 0, captureEndMs >= captureStartMs,
               surface.nodes.count <= (policy.maxTreeNodes ?? 64), surface.nodes.count <= 96,
               surface.nodes.allSatisfy({ $0.observedAtMs >= captureStartMs && $0.observedAtMs <= captureEndMs }) else {
             return false
+        }
+        if surface.source == "vision.ocr" {
+            let spec = adapterSpec ?? AppAdapterRegistry.shared.adapter(for: expectedApplication.applicationId).spec
+            guard expectedFocusAbsent,
+                  surface.scope == "window",
+                  expectedPrivateState == "normal",
+                  ApplicationPolicy.allowsVisualFallback(
+                      expectedApplication.applicationId,
+                      privateState: expectedPrivateState,
+                      isBrowserCandidate: expectedPrivateState == "user-authorized",
+                      surfaceMode: spec.surfaceMode,
+                      blockPrivateWindows: spec.blockPrivateWindows,
+                      policy: policy
+                  ) else {
+                return false
+            }
         }
         var remaining = min(8192, max(0, policy.maxTextCodeUnits))
         for node in surface.nodes {

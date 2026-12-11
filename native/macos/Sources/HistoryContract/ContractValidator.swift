@@ -124,13 +124,17 @@ public struct ContractValidator: Sendable {
         guard let maxWait = policy["maxWaitMs"]?.numberValue,
               let debounce = policy["debounceMs"]?.numberValue, maxWait >= debounce,
               let allowed = policy["allowedApplicationIds"]?.arrayValue else { throw ProtocolError.invalidMessage }
-        for values in [allowed, policy["excludedApplicationIds"]?.arrayValue ?? []] {
+        for values in [allowed, policy["excludedApplicationIds"]?.arrayValue ?? [], policy["visualFallbackApplicationIds"]?.arrayValue ?? []] {
             let ids = values.compactMap(\.stringValue)
             guard ids.count == values.count, Set(ids.map { $0.lowercased() }).count == ids.count,
                   ids.allSatisfy({ id in
                       guard let match = id.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$", options: .regularExpression) else { return false }
                       return match == id.startIndex..<id.endIndex
                   }) else { throw ProtocolError.invalidMessage }
+        }
+        if let langs = policy["visualOcrLanguages"]?.arrayValue {
+            let langStrings = langs.compactMap(\.stringValue)
+            guard langStrings.count == langs.count, Set(langStrings).count == langStrings.count else { throw ProtocolError.invalidMessage }
         }
         // Preserve legacy empty lists and deny-wins overlap; authorization remains Host-owned.
     }
@@ -160,6 +164,9 @@ public struct ContractValidator: Sendable {
         guard let start = snapshot["captureStartMs"]?.numberValue,
               let end = snapshot["captureEndMs"]?.numberValue, end >= start,
               let coverage = snapshot["coverage"], let nodes = snapshot["nodes"]?.arrayValue else { throw ProtocolError.invalidMessage }
+        if snapshot["source"] == .string("vision.ocr") && snapshot["scope"] != .string("window") {
+            throw ProtocolError.invalidMessage
+        }
         try validateCoverage(coverage)
         var byID: [[UInt16]: JSONValue] = [:]
         var textUnits = 0

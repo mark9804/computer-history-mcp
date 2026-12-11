@@ -416,6 +416,32 @@ enum GeneratedWireSchema {
           "maximum": 30000,
           "default": 1000
         },
+        "visualFallbackApplicationIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "x-maxUtf16CodeUnits": 256
+          },
+          "minItems": 0,
+          "maxItems": 64
+        },
+        "visualOcrLanguages": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "en-US",
+              "zh-Hans",
+              "zh-Hant",
+              "ja-JP",
+              "ko-KR"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 4
+        },
         "maxTextCodeUnits": {
           "type": "integer",
           "minimum": 1,
@@ -1335,6 +1361,7 @@ enum GeneratedWireSchema {
           "enum": [
             "ax.tree",
             "uia.tree",
+            "vision.ocr",
             "fixture"
           ]
         },

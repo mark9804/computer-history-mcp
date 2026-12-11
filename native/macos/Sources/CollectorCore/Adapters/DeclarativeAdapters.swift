@@ -29,7 +29,8 @@ public struct DeclarativeAdapter: AppAdapter, Equatable {
         ignoredRoles: ["AXMenuBar", "AXMenu", "AXScrollBar"],
         pageSize: 16,
         maxNodeTextUnits: 256,
-        collapseEmptyContainers: true
+        collapseEmptyContainers: true,
+        surfaceMode: .axWithVisualFallback
     ))
 
     public static let vscodeFamily = DeclarativeAdapter(spec: AppAdapterSpec(

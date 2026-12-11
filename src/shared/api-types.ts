@@ -15,6 +15,10 @@ export type {
   HistoryLayoutUnavailable,
 };
 
+export const SUPPORTED_VISUAL_OCR_LANGUAGES = ['en-US', 'zh-Hans', 'zh-Hant', 'ja-JP', 'ko-KR'] as const;
+
+export type VisualOcrLanguage = (typeof SUPPORTED_VISUAL_OCR_LANGUAGES)[number];
+
 export interface NormalizedCaptureStartOptions {
   applicationScope: 'allowlist' | 'denylist';
   allowedApplicationIds: string[];
@@ -32,6 +36,8 @@ export interface NormalizedCaptureStartOptions {
   textRange: 'prefix' | 'visible';
   maxTextCodeUnits: number;
   sampleIntervalMs: number;
+  visualFallbackApplicationIds: string[];
+  visualOcrLanguages: VisualOcrLanguage[];
 }
 
 export type CaptureStartOptions = {

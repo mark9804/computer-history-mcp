@@ -1115,3 +1115,122 @@ process.stdin.on('data', (chunk) => {
   assert.ok(heartbeatsWritten >= 2, 'Overdue heartbeat completion must immediately refresh the collector lease');
   await supervisor.stop();
 });
+
+test('host admission gates vision.ocr surface snapshots by visualFallbackApplicationIds, window scope, and normal privateState', async (t) => {
+  const forbiddenCheck = await setup(t, { multiSource: true, allowFixture: false });
+  await assert.rejects(
+    forbiddenCheck.supervisor.start({
+      ...policy,
+      applicationScope: 'denylist',
+      allowedApplicationIds: [],
+      allowBrowserContent: true,
+      captureScope: 'window',
+      visualFallbackApplicationIds: ['com.google.Chrome'],
+    }),
+    /start-not-available/,
+  );
+
+  const h = await setup(t, { multiSource: true, allowFixture: false });
+  const blenderId = 'org.blenderfoundation.blender';
+  const otherId = 'com.example.unauthorized-app';
+  await h.supervisor.start({
+    ...policy,
+    applicationScope: 'denylist',
+    allowedApplicationIds: [],
+    allowBrowserContent: true,
+    fieldSecurity: 'denylist',
+    captureScope: 'window',
+    visualFallbackApplicationIds: [blenderId],
+    visualOcrLanguages: ['en-US'],
+  });
+
+  const emitVision = (
+    applicationId: string,
+    opts: {
+      scope?: 'window' | 'region';
+      privateState?: 'normal' | 'user-authorized';
+      secure?: 'safe' | 'not-declared-sensitive';
+      revision: number;
+    },
+  ) => {
+    const id = { ...target, applicationId };
+    h.text({
+      target: { kind: 'resolved', identity: id },
+      payload: { kind: 'context.changed', reason: 'focus' },
+    });
+    const ev = surfaceObservation();
+    ev.payload.source = 'vision.ocr';
+    ev.payload.scope = opts.scope ?? 'window';
+    ev.payload.revision = opts.revision;
+    ev.payload.snapshotId = `vision-${opts.revision}`;
+    ev.payload.gate = {
+      secure: opts.secure ?? 'not-declared-sensitive',
+      privateState: opts.privateState ?? 'normal',
+      policyRevision: h.stamp.policyRevision,
+    };
+    h.text({
+      target: { kind: 'resolved', identity: id },
+      eventTimeMs: ev.eventTimeMs,
+      payload: ev.payload,
+    });
+  };
+
+  // 1. Authorized app + window scope + denylist + normal privateState => admitted.
+  emitVision(blenderId, { revision: 1 });
+  await turn();
+  assert.equal(h.supervisor.status().accepted.surface, 1);
+
+  // 2. Unauthorized app (allowed for AX, not opted into visual fallback) => dropped.
+  emitVision(otherId, { revision: 2 });
+  await turn();
+  assert.equal(h.supervisor.status().accepted.surface, 1);
+
+  // 3. Unlisted browser candidate ('user-authorized') even with opted-in bundle ID => dropped.
+  emitVision(blenderId, { privateState: 'user-authorized', revision: 3 });
+  await turn();
+  assert.equal(h.supervisor.status().accepted.surface, 1);
+
+  // 4. Claiming gate.secure = 'safe' on pixel OCR => dropped (must be 'not-declared-sensitive').
+  emitVision(blenderId, { secure: 'safe', revision: 4 });
+  await turn();
+  assert.equal(h.supervisor.status().accepted.surface, 1);
+
+  // 5. Known browser even under allowBrowserContent: true => dropped.
+  emitVision('com.google.Chrome', { revision: 5 });
+  await turn();
+  assert.equal(h.supervisor.status().accepted.surface, 1);
+
+  // 6. Strict fieldSecurity rejects vision.ocr even for opted-in app.
+  const strictHarness = await setup(t, { multiSource: true, allowFixture: false });
+  await strictHarness.supervisor.start({
+    ...policy,
+    applicationScope: 'denylist',
+    allowedApplicationIds: [],
+    fieldSecurity: 'strict',
+    captureScope: 'window',
+    visualFallbackApplicationIds: [blenderId],
+  });
+  const strictEv = surfaceObservation();
+  strictEv.payload.source = 'vision.ocr';
+  strictEv.payload.scope = 'window';
+  strictEv.payload.gate = {
+    secure: 'safe',
+    privateState: 'normal',
+    policyRevision: strictHarness.stamp.policyRevision,
+  };
+  strictHarness.text({
+    target: { kind: 'resolved', identity: { ...target, applicationId: blenderId } },
+    payload: { kind: 'context.changed', reason: 'focus' },
+  });
+  strictHarness.text({
+    target: { kind: 'resolved', identity: { ...target, applicationId: blenderId } },
+    eventTimeMs: strictEv.eventTimeMs,
+    payload: strictEv.payload,
+  });
+  await turn();
+  assert.equal(strictHarness.supervisor.status().accepted.surface, 0);
+
+  const admittedSurfaces = h.accepted.filter((r) => r.payload.kind === 'surface.snapshot');
+  assert.equal(admittedSurfaces.length, 1);
+  assert.equal(admittedSurfaces[0]?.payload.kind === 'surface.snapshot' && admittedSurfaces[0].payload.source, 'vision.ocr');
+});

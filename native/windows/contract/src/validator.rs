@@ -166,6 +166,22 @@ fn validate_policy(policy: &JsonValue) -> Result<(), ProtocolError> {
         validate_app_id_list(excluded_arr)?;
     }
 
+    if let Some(visual_ids) = policy.get("visualFallbackApplicationIds") {
+        let visual_arr = visual_ids.as_array().ok_or(ProtocolError::InvalidMessage)?;
+        validate_app_id_list(visual_arr)?;
+    }
+
+    if let Some(langs) = policy.get("visualOcrLanguages") {
+        let langs_arr = langs.as_array().ok_or(ProtocolError::InvalidMessage)?;
+        let mut seen = HashSet::with_capacity(langs_arr.len());
+        for item in langs_arr {
+            let lang = item.as_str().ok_or(ProtocolError::InvalidMessage)?;
+            if !seen.insert(lang) {
+                return Err(ProtocolError::InvalidMessage);
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -377,6 +393,11 @@ fn validate_surface(snapshot: &JsonValue) -> Result<(), ProtocolError> {
         .and_then(JsonValue::as_u64)
         .ok_or(ProtocolError::InvalidMessage)?;
     if end < start {
+        return Err(ProtocolError::InvalidMessage);
+    }
+    if snapshot.get("source").and_then(JsonValue::as_str) == Some("vision.ocr")
+        && snapshot.get("scope").and_then(JsonValue::as_str) != Some("window")
+    {
         return Err(ProtocolError::InvalidMessage);
     }
 

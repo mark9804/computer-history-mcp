@@ -1,4 +1,9 @@
-import type { CaptureStartOptions, NormalizedCaptureStartOptions } from './api-types.ts';
+import {
+  SUPPORTED_VISUAL_OCR_LANGUAGES,
+  type CaptureStartOptions,
+  type NormalizedCaptureStartOptions,
+  type VisualOcrLanguage,
+} from './api-types.ts';
 import type { CapturePolicy } from './protocol/generated.ts';
 import {
   BROWSER_APPLICATION_FAMILIES,
@@ -19,27 +24,34 @@ export {
   PRIVATE_CHROME_EXACT_LABELS,
   PRIVATE_CHROME_INDICATORS,
   PRIVATE_WINDOW_INDICATORS,
+  SUPPORTED_VISUAL_OCR_LANGUAGES,
   SYSTEM_UI_SKIP_APPLICATION_IDS,
 };
+export type { VisualOcrLanguage };
 
-export const DEFAULT_CAPTURE_START_OPTIONS: Readonly<NormalizedCaptureStartOptions> = Object.freeze({
-  applicationScope: 'denylist',
-  allowedApplicationIds: [],
-  excludedApplicationIds: [...DEFAULT_EXCLUDED_APPLICATION_IDS],
-  allowBrowserContent: true,
-  fieldSecurity: 'denylist',
-  axCompatibility: true,
-  textMarkers: true,
-  captureScope: 'window',
-  maxTreeNodes: 48,
-  inputText: true,
-  selectionCapture: true,
-  inputActivity: true,
-  menuActions: true,
-  textRange: 'prefix',
-  maxTextCodeUnits: 4096,
-  sampleIntervalMs: 1000,
-});
+const VISUAL_OCR_LANGUAGE_SET: ReadonlySet<string> = new Set(SUPPORTED_VISUAL_OCR_LANGUAGES);
+
+export const DEFAULT_CAPTURE_START_OPTIONS: Readonly<NormalizedCaptureStartOptions> =
+  Object.freeze<NormalizedCaptureStartOptions>({
+    applicationScope: 'denylist',
+    allowedApplicationIds: [],
+    excludedApplicationIds: [...DEFAULT_EXCLUDED_APPLICATION_IDS],
+    allowBrowserContent: true,
+    fieldSecurity: 'denylist',
+    axCompatibility: true,
+    textMarkers: true,
+    captureScope: 'window',
+    maxTreeNodes: 48,
+    inputText: true,
+    selectionCapture: true,
+    inputActivity: true,
+    menuActions: true,
+    textRange: 'prefix',
+    maxTextCodeUnits: 4096,
+    sampleIntervalMs: 1000,
+    visualFallbackApplicationIds: [],
+    visualOcrLanguages: ['en-US'],
+  });
 
 function detectRuntimePlatform(): string {
   const proc = (globalThis as { process?: { platform?: unknown } }).process;
@@ -54,6 +66,8 @@ export function defaultCaptureStartOptions(
       ...DEFAULT_CAPTURE_START_OPTIONS,
       allowedApplicationIds: [],
       excludedApplicationIds: [...DEFAULT_EXCLUDED_APPLICATION_IDS],
+      visualFallbackApplicationIds: [],
+      visualOcrLanguages: [...DEFAULT_CAPTURE_START_OPTIONS.visualOcrLanguages],
       textMarkers: false,
       inputText: true,
       inputActivity: true,
@@ -64,6 +78,8 @@ export function defaultCaptureStartOptions(
     ...DEFAULT_CAPTURE_START_OPTIONS,
     allowedApplicationIds: [],
     excludedApplicationIds: [...DEFAULT_EXCLUDED_APPLICATION_IDS],
+    visualFallbackApplicationIds: [],
+    visualOcrLanguages: [...DEFAULT_CAPTURE_START_OPTIONS.visualOcrLanguages],
   });
 }
 
@@ -110,21 +126,79 @@ export function applicationAllowed(
   return policy.allowedApplicationIds.some((allowed) => allowed.toLowerCase() === id.toLowerCase());
 }
 
+export function visualFallbackAllowed(
+  policy: Pick<
+    CapturePolicy,
+    | 'enabled'
+    | 'allowedApplicationIds'
+    | 'applicationScope'
+    | 'excludedApplicationIds'
+    | 'allowBrowserContent'
+    | 'captureScope'
+    | 'fieldSecurity'
+    | 'visualFallbackApplicationIds'
+  >,
+  id: string,
+): boolean {
+  if (
+    policy.captureScope !== 'window' ||
+    policy.fieldSecurity !== 'denylist' ||
+    !applicationAllowed(policy, id) ||
+    mandatoryApplicationDenied(id) ||
+    isSystemUiApplicationId(id) ||
+    isBrowserApplicationId(id)
+  ) {
+    return false;
+  }
+  const lower = id.toLowerCase();
+  return (policy.visualFallbackApplicationIds ?? []).some((allowed) => allowed.toLowerCase() === lower);
+}
+
 export function validApplicationPolicy(
   policy: Pick<
     CapturePolicy,
-    'allowedApplicationIds' | 'applicationScope' | 'excludedApplicationIds' | 'allowBrowserContent'
+    | 'allowedApplicationIds'
+    | 'applicationScope'
+    | 'excludedApplicationIds'
+    | 'allowBrowserContent'
+    | 'visualFallbackApplicationIds'
+    | 'visualOcrLanguages'
   >,
 ): boolean {
   const mode = policy.applicationScope ?? 'allowlist';
   if (mode !== 'allowlist' && mode !== 'denylist') return false;
   if (policy.excludedApplicationIds !== undefined && !Array.isArray(policy.excludedApplicationIds)) return false;
-  for (const list of [policy.allowedApplicationIds, policy.excludedApplicationIds ?? []]) {
+  if (policy.visualFallbackApplicationIds !== undefined && !Array.isArray(policy.visualFallbackApplicationIds)) {
+    return false;
+  }
+  for (const list of [
+    policy.allowedApplicationIds,
+    policy.excludedApplicationIds ?? [],
+    policy.visualFallbackApplicationIds ?? [],
+  ]) {
     if (
       !Array.isArray(list) ||
       list.length > 64 ||
       list.some((id) => !validApplicationId(id)) ||
       new Set(list.map((id) => id.toLowerCase())).size !== list.length
+    ) {
+      return false;
+    }
+  }
+  if (
+    (policy.visualFallbackApplicationIds ?? []).some(
+      (id) => mandatoryApplicationDenied(id) || isSystemUiApplicationId(id) || isBrowserApplicationId(id),
+    )
+  ) {
+    return false;
+  }
+  if (policy.visualOcrLanguages !== undefined) {
+    if (
+      !Array.isArray(policy.visualOcrLanguages) ||
+      policy.visualOcrLanguages.length < 1 ||
+      policy.visualOcrLanguages.length > 4 ||
+      policy.visualOcrLanguages.some((lang) => typeof lang !== 'string' || !VISUAL_OCR_LANGUAGE_SET.has(lang)) ||
+      new Set(policy.visualOcrLanguages).size !== policy.visualOcrLanguages.length
     ) {
       return false;
     }
@@ -152,6 +226,51 @@ function normalizeAppIdList(raw: unknown, fieldName: string): string[] {
       seen.add(lower);
       out.push(item);
     }
+  }
+  return out;
+}
+
+function normalizeVisualFallbackAppIds(raw: unknown): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > 64) {
+    throw new Error('invalid-capture-options');
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (
+      !validApplicationId(item) ||
+      mandatoryApplicationDenied(item) ||
+      isSystemUiApplicationId(item) ||
+      isBrowserApplicationId(item)
+    ) {
+      throw new Error('invalid-capture-options');
+    }
+    const lower = item.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function normalizeVisualOcrLanguages(
+  raw: unknown,
+  fallback: readonly VisualOcrLanguage[],
+): VisualOcrLanguage[] {
+  if (raw === undefined) return [...fallback];
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 4) {
+    throw new Error('invalid-capture-options');
+  }
+  const seen = new Set<string>();
+  const out: VisualOcrLanguage[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !VISUAL_OCR_LANGUAGE_SET.has(item) || seen.has(item)) {
+      throw new Error('invalid-capture-options');
+    }
+    seen.add(item);
+    out.push(item as VisualOcrLanguage);
   }
   return out;
 }
@@ -218,6 +337,9 @@ export function validateCaptureStartOptions(
     throw new Error('text-range-policy-invalid');
   }
 
+  const visualFallbackApplicationIds = normalizeVisualFallbackAppIds(raw.visualFallbackApplicationIds);
+  const visualOcrLanguages = normalizeVisualOcrLanguages(raw.visualOcrLanguages, defaults.visualOcrLanguages);
+
   return {
     applicationScope,
     allowedApplicationIds,
@@ -235,5 +357,7 @@ export function validateCaptureStartOptions(
     textRange,
     maxTextCodeUnits: normalizeInt(raw.maxTextCodeUnits, defaults.maxTextCodeUnits, 1, 8192, 'text-budget-invalid'),
     sampleIntervalMs: normalizeInt(raw.sampleIntervalMs, defaults.sampleIntervalMs, 1000, 30000, 'sample-interval-invalid'),
+    visualFallbackApplicationIds,
+    visualOcrLanguages,
   };
 }

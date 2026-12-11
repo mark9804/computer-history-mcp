@@ -247,6 +247,8 @@ final class AXWorkerSession {
             focusedBounds = fieldFacts.safeRect.map(QuantizedBounds.init)
             resolvedRole = role
         }
+        // Keep Pipe A (<5ms AX + CGEventTap host) free of synchronous WindowServer/SkyLight
+        // IPC; Pipe B resolves the unique SCWindow fail-closed inside ScreenCaptureKit.
         return SurfaceReadAnchor(
             application: application,
             sessionIdentity: identity,
@@ -257,6 +259,7 @@ final class AXWorkerSession {
             windowBounds: windowBounds,
             focusedBounds: focusedBounds,
             windowTitleHmac: titleHmac,
+            cgWindowId: nil,
             stamp: nil
         )
     }

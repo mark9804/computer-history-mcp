@@ -28,7 +28,7 @@ public struct WorkerSurfaceIdentity: Codable, Equatable {
     }
 }
 
-public struct SurfaceNodeRead: Codable, Equatable {
+public struct SurfaceNodeRead: Codable, Equatable, Sendable {
     public var id: String
     public var parentId: String?
     public var role: String
@@ -87,6 +87,61 @@ public struct SurfaceReadResult: Codable {
     public var missingReasons: [String]
     public var complete: Bool
     public var geometry: SurfaceGeometry? = nil
+    public var source: String = "ax.tree"
+
+    public init(
+        surfaceId: String,
+        revision: Int64,
+        scope: String,
+        mode: String,
+        nodes: [SurfaceNodeRead],
+        baseRevision: Int64?,
+        added: [String],
+        updated: [String],
+        removed: [String],
+        truncated: Bool,
+        missingReasons: [String],
+        complete: Bool,
+        geometry: SurfaceGeometry? = nil,
+        source: String = "ax.tree"
+    ) {
+        self.surfaceId = surfaceId
+        self.revision = revision
+        self.scope = scope
+        self.mode = mode
+        self.nodes = nodes
+        self.baseRevision = baseRevision
+        self.added = added
+        self.updated = updated
+        self.removed = removed
+        self.truncated = truncated
+        self.missingReasons = missingReasons
+        self.complete = complete
+        self.geometry = geometry
+        self.source = source
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case surfaceId, revision, scope, mode, nodes, baseRevision, added, updated, removed, truncated, missingReasons, complete, geometry, source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        surfaceId = try c.decode(String.self, forKey: .surfaceId)
+        revision = try c.decode(Int64.self, forKey: .revision)
+        scope = try c.decode(String.self, forKey: .scope)
+        mode = try c.decode(String.self, forKey: .mode)
+        nodes = try c.decode([SurfaceNodeRead].self, forKey: .nodes)
+        baseRevision = try c.decodeIfPresent(Int64.self, forKey: .baseRevision)
+        added = try c.decode([String].self, forKey: .added)
+        updated = try c.decode([String].self, forKey: .updated)
+        removed = try c.decode([String].self, forKey: .removed)
+        truncated = try c.decode(Bool.self, forKey: .truncated)
+        missingReasons = try c.decode([String].self, forKey: .missingReasons)
+        complete = try c.decode(Bool.self, forKey: .complete)
+        geometry = try c.decodeIfPresent(SurfaceGeometry.self, forKey: .geometry)
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "ax.tree"
+    }
 }
 
 public struct SelectionReadResult: Codable {
@@ -111,6 +166,7 @@ public final class SurfaceBaseline {
     private var surfaceId: String?
     private var revision: Int64 = 0
     private var priorGeometry: SurfaceGeometry?
+    private var priorSource: String?
 
     public init() {}
 
@@ -119,6 +175,7 @@ public final class SurfaceBaseline {
         surfaceId = nil
         revision = 0
         priorGeometry = nil
+        priorSource = nil
     }
 
     public func snapshot(
@@ -129,11 +186,18 @@ public final class SurfaceBaseline {
         matchingKnown: Bool,
         truncated: Bool,
         missingReasons: [String],
-        geometry: SurfaceGeometry? = nil
+        geometry: SurfaceGeometry? = nil,
+        source: String = "ax.tree"
     ) -> SurfaceReadResult {
         if self.surfaceId != surfaceId {
             reset()
             self.surfaceId = surfaceId
+        }
+        if let priorSource, priorSource != source {
+            // Preserve monotonically increasing revision on the same surfaceId,
+            // but emit a clean full keyframe whenever capture provenance changes.
+            prior = nil
+            priorGeometry = nil
         }
         let base = revision
         revision += 1
@@ -155,6 +219,7 @@ public final class SurfaceBaseline {
         }
         prior = complete && matchingKnown ? current : nil
         priorGeometry = prior == nil ? nil : geometry
+        priorSource = prior == nil ? nil : source
         return SurfaceReadResult(
             surfaceId: surfaceId,
             revision: revision,
@@ -168,7 +233,8 @@ public final class SurfaceBaseline {
             truncated: truncated,
             missingReasons: missingReasons,
             complete: complete,
-            geometry: geometry
+            geometry: geometry,
+            source: source
         )
     }
 }

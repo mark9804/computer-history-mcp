@@ -2100,7 +2100,13 @@ public final class CollectorEngine {
         }
 
         guard response.captureEndMs <= clock.unixMs,
-              response.validSurface(policy: ticket.policy, expectedApplication: anchor.application, expectedIdentity: anchor.sessionIdentity),
+              response.validSurface(
+                  policy: ticket.policy,
+                  expectedApplication: anchor.application,
+                  expectedIdentity: anchor.sessionIdentity,
+                  expectedFocusAbsent: isUnfocused,
+                  expectedPrivateState: anchor.privateState
+              ),
               let surface = response.surface,
               !isUnfocused || (!surface.nodes.isEmpty && surface.nodes.allSatisfy({ $0.focused != true })) else {
             _ = deduplicator.clearSurfaceChannel()

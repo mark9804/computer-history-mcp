@@ -834,6 +834,8 @@ test('restart-resume.json enforces 0600 permissions, immediate unlink, TTL expir
       textRange: 'prefix' as const,
       maxTextCodeUnits: 4096,
       sampleIntervalMs: 1000,
+      visualFallbackApplicationIds: [],
+      visualOcrLanguages: ['en-US' as const],
     };
 
     // 1. writeRestartResume creates 0600 file; consumeRestartResume reads and immediately unlinks.

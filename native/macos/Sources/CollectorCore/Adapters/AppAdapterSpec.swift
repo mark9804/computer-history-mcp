@@ -25,6 +25,14 @@ public enum StaticTextPolicy: Equatable, Sendable {
     case boundedRangeProbe(maxUnits: Int)
 }
 
+/// Non-authorizing adapter hint describing whether Layer 1 visual OCR fallback
+/// may activate on opaque windows when the user explicitly opts the app in.
+public enum SurfaceCaptureMode: String, Codable, Equatable, Sendable {
+    case axOnly = "ax-only"
+    case axWithVisualFallback = "ax-with-visual-fallback"
+    case visualPreferred = "visual-preferred"
+}
+
 /// Declarative geometry band locating a pane header directly above a primary
 /// content container (such as QQ / Feishu chat headers) from cached bounds.
 public struct PaneHeaderBandPolicy: Equatable, Sendable {
@@ -107,6 +115,7 @@ public struct AppAdapterSpec: Equatable, Sendable {
     public let maxNodeTextUnits: Int
     public let blockPrivateWindows: Bool
     public let collapseEmptyContainers: Bool
+    public let surfaceMode: SurfaceCaptureMode
     public let paneHeaderBand: PaneHeaderBandPolicy?
     public let extraRolePolicies: [String: WeightedSurfaceRolePolicy]
     public let extraObservedNotifications: [ObservedAXNotification]
@@ -125,6 +134,7 @@ public struct AppAdapterSpec: Equatable, Sendable {
         maxNodeTextUnits: Int = 128,
         blockPrivateWindows: Bool = false,
         collapseEmptyContainers: Bool = false,
+        surfaceMode: SurfaceCaptureMode = .axOnly,
         paneHeaderBand: PaneHeaderBandPolicy? = nil,
         extraRolePolicies: [String: WeightedSurfaceRolePolicy] = [:],
         extraObservedNotifications: [ObservedAXNotification] = []
@@ -142,6 +152,7 @@ public struct AppAdapterSpec: Equatable, Sendable {
         self.maxNodeTextUnits = min(8192, max(1, maxNodeTextUnits))
         self.blockPrivateWindows = blockPrivateWindows
         self.collapseEmptyContainers = collapseEmptyContainers
+        self.surfaceMode = surfaceMode
         self.paneHeaderBand = paneHeaderBand
         self.extraRolePolicies = Self.sanitizeExtraRolePolicies(extraRolePolicies)
         self.extraObservedNotifications = Self.sanitizeObservedNotifications(extraObservedNotifications)

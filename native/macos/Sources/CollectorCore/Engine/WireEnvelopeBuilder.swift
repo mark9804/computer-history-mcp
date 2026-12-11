@@ -322,7 +322,7 @@ enum WireEnvelopeBuilder {
             "snapshotId": .string(UUID().uuidString),
             "surfaceId": .string(surface.surfaceId),
             "revision": j(surface.revision),
-            "source": .string(fixture ? "fixture" : "ax.tree"),
+            "source": .string(fixture ? "fixture" : surface.source),
             "scope": .string(surface.scope),
             "mode": .string(effectiveMode),
             "nodes": .array(surface.nodes.map(\.json)),

@@ -363,9 +363,10 @@ function validateGate(gate: ContentGate | undefined, revision: number): void {
 }
 function validatePolicy(policy: CapturePolicy): void {
   if (policy.maxWaitMs < policy.debounceMs) fail();
-  for (const ids of [policy.allowedApplicationIds, policy.excludedApplicationIds ?? []]) {
+  for (const ids of [policy.allowedApplicationIds, policy.excludedApplicationIds ?? [], policy.visualFallbackApplicationIds ?? []]) {
     if (ids.some(id => !APP_ID_PATTERN.test(id)) || new Set(ids.map(id => id.toLowerCase())).size !== ids.length) fail();
   }
+  if (policy.visualOcrLanguages !== undefined && new Set(policy.visualOcrLanguages).size !== policy.visualOcrLanguages.length) fail();
   // Empty legacy lists remain representable. Exclusions win over overlapping allow entries in Host policy.
 }
 function validateRange(range: TextRange): void {
@@ -373,6 +374,7 @@ function validateRange(range: TextRange): void {
 }
 function validateSurface(snapshot: SurfaceSnapshot): void {
   if (snapshot.captureEndMs < snapshot.captureStartMs) fail();
+  if (snapshot.source === 'vision.ocr' && snapshot.scope !== 'window') fail();
   validateCoverage(snapshot.coverage);
   const nodes = new Map<string, SurfaceSnapshot['nodes'][number]>();
   let focusedCount = 0;

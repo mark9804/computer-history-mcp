@@ -52,6 +52,8 @@ function cloneDefaultScope(platform?: string): NormalizedCaptureStartOptions {
     ...defaults,
     allowedApplicationIds: [...defaults.allowedApplicationIds],
     excludedApplicationIds: [...defaults.excludedApplicationIds],
+    visualFallbackApplicationIds: [...defaults.visualFallbackApplicationIds],
+    visualOcrLanguages: [...defaults.visualOcrLanguages],
   };
 }
 
@@ -171,6 +173,8 @@ export function App() {
             ...statusRes.status.activeScope,
             allowedApplicationIds: [...statusRes.status.activeScope.allowedApplicationIds],
             excludedApplicationIds: [...statusRes.status.activeScope.excludedApplicationIds],
+            visualFallbackApplicationIds: [...(statusRes.status.activeScope.visualFallbackApplicationIds ?? [])],
+            visualOcrLanguages: [...(statusRes.status.activeScope.visualOcrLanguages ?? ['en-US'])],
           });
           draftPlatformRef.current = statusRes.status.platform;
         } else if (draftPlatformRef.current !== statusRes.status.platform) {

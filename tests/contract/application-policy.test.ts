@@ -11,10 +11,12 @@ import {
   isSystemUiApplicationId,
   MANDATORY_EXCLUDED_APPLICATION_IDS,
   mandatoryApplicationDenied,
+  SUPPORTED_VISUAL_OCR_LANGUAGES,
   SYSTEM_UI_SKIP_APPLICATION_IDS,
   validApplicationId,
   validateCaptureStartOptions,
   validApplicationPolicy,
+  visualFallbackAllowed,
 } from '../../src/shared/app-policy.ts';
 import type { CapturePolicy } from '../../src/shared/protocol/generated.ts';
 
@@ -420,4 +422,97 @@ test('Windows default capture options enable inputText, inputActivity, and menuA
 
   assert.throws(() => validateCaptureStartOptions({ inputText: 'true' as unknown as boolean }, 'win32'));
   assert.deepEqual(validateCaptureStartOptions({}), defaultCaptureStartOptions(process.platform));
+});
+
+test('visual OCR fallback policy defaults off, requires explicit window opt-in, and rejects browsers, password managers, System UI, and invalid languages', () => {
+  assert.deepEqual(DEFAULT_CAPTURE_START_OPTIONS.visualFallbackApplicationIds, []);
+  assert.deepEqual(DEFAULT_CAPTURE_START_OPTIONS.visualOcrLanguages, ['en-US']);
+  assert.deepEqual(SUPPORTED_VISUAL_OCR_LANGUAGES, ['en-US', 'zh-Hans', 'zh-Hant', 'ja-JP', 'ko-KR']);
+
+  // Omitted visual fields (e.g. legacy restart-resume.json) normalize safely.
+  const legacyNormalized = validateCaptureStartOptions(
+    { applicationScope: 'denylist', captureScope: 'window' },
+    'darwin',
+  );
+  assert.deepEqual(legacyNormalized.visualFallbackApplicationIds, []);
+  assert.deepEqual(legacyNormalized.visualOcrLanguages, ['en-US']);
+
+  // Explicit opt-in with case-insensitive deduplication and multi-language override.
+  const optedIn = validateCaptureStartOptions(
+    {
+      applicationScope: 'denylist',
+      captureScope: 'window',
+      visualFallbackApplicationIds: ['org.blenderfoundation.Blender', 'org.blenderfoundation.blender'],
+      visualOcrLanguages: ['en-US', 'zh-Hans'],
+    },
+    'darwin',
+  );
+  assert.deepEqual(optedIn.visualFallbackApplicationIds, ['org.blenderfoundation.Blender']);
+  assert.deepEqual(optedIn.visualOcrLanguages, ['en-US', 'zh-Hans']);
+
+  // Hard privacy gates reject mandatory excluded, System UI, and known browser IDs in visualFallbackApplicationIds.
+  for (const forbidden of [
+    'com.1password.1password',
+    'com.apple.Safari',
+    'com.google.Chrome',
+    'com.apple.loginwindow',
+    'com.apple.SecurityAgent',
+    'bad/id',
+  ]) {
+    assert.throws(
+      () => validateCaptureStartOptions({ visualFallbackApplicationIds: [forbidden] }, 'darwin'),
+      /invalid-capture-options/,
+      `expected rejection for visual fallback ID ${forbidden}`,
+    );
+    assert.equal(
+      validApplicationPolicy({
+        ...base,
+        applicationScope: 'denylist',
+        allowedApplicationIds: [],
+        visualFallbackApplicationIds: [forbidden],
+      }),
+      false,
+    );
+  }
+
+  // Language validation rejects empty, duplicate, >4, or unsupported tags.
+  for (const badLangs of [[], ['en-US', 'en-US'], ['fr-FR'], ['en-US', 'zh-Hans', 'zh-Hant', 'ja-JP', 'ko-KR']]) {
+    assert.throws(
+      () => validateCaptureStartOptions({ visualOcrLanguages: badLangs as unknown as typeof optedIn.visualOcrLanguages }, 'darwin'),
+      /invalid-capture-options/,
+    );
+    assert.equal(
+      validApplicationPolicy({
+        ...base,
+        visualOcrLanguages: badLangs as unknown as NonNullable<CapturePolicy['visualOcrLanguages']>,
+      }),
+      false,
+    );
+  }
+
+  // Runtime admission helper enforces captureScope === 'window', fieldSecurity === 'denylist',
+  // allowlist/denylist, and non-browser/non-excluded.
+  const windowPolicy: CapturePolicy = {
+    ...base,
+    applicationScope: 'denylist',
+    allowedApplicationIds: [],
+    allowBrowserContent: true,
+    fieldSecurity: 'denylist',
+    captureScope: 'window',
+    visualFallbackApplicationIds: ['org.blenderfoundation.blender', 'com.google.Chrome', 'com.1password.1password'],
+  };
+  assert.equal(visualFallbackAllowed(windowPolicy, 'org.blenderfoundation.blender'), true);
+  assert.equal(visualFallbackAllowed(windowPolicy, 'ORG.BLENDERFOUNDATION.BLENDER'), true);
+  assert.equal(visualFallbackAllowed(windowPolicy, 'org.other.app'), false);
+  assert.equal(visualFallbackAllowed(windowPolicy, 'com.google.Chrome'), false);
+  assert.equal(visualFallbackAllowed(windowPolicy, 'com.1password.1password'), false);
+  assert.equal(visualFallbackAllowed({ ...windowPolicy, captureScope: 'region' }, 'org.blenderfoundation.blender'), false);
+  assert.equal(visualFallbackAllowed({ ...windowPolicy, fieldSecurity: 'strict' }, 'org.blenderfoundation.blender'), false);
+  assert.equal(
+    visualFallbackAllowed(
+      { ...windowPolicy, excludedApplicationIds: ['org.blenderfoundation.blender'] },
+      'org.blenderfoundation.blender',
+    ),
+    false,
+  );
 });

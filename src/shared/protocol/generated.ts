@@ -18,7 +18,7 @@ export type Stamp = { captureEpoch: number; foregroundGeneration: number; focusG
 
 export type Capability = { name: "text.snapshot" | "text.visible-range" | "text.marker" | "field.denylist" | "ax.enablement" | "surface.snapshot" | "selection.snapshot" | "input.text" | "input.activity" | "menu.action" | "text.set" | "pointer.click" | "key.chord" | "scroll" | "gesture.pinch" | "gesture.rotate" | "gesture.pan" | "gesture.swipe" | "contact.touch" | "contact.pen" | "view.zoom"; direction: "observe" | "act" | "verify"; scope: "app-local" | "authorized-desktop"; support: "supported" | "unsupported" | "unknown"; reason: string };
 
-export type CapturePolicy = { enabled: boolean; allowedApplicationIds: Array<string>; applicationScope?: "allowlist" | "denylist"; excludedApplicationIds?: Array<string>; allowBrowserContent?: boolean; fieldSecurity?: "strict" | "denylist"; axCompatibility?: boolean; textMarkers?: boolean; captureScope?: "focused" | "region" | "window"; maxTreeNodes?: number; inputText?: boolean; selectionCapture?: boolean; inputActivity?: boolean; menuActions?: boolean; textRange?: "prefix" | "visible"; sampleIntervalMs?: number; maxTextCodeUnits: number; maxPending: number; debounceMs: number; maxWaitMs: number; readTimeoutMs: number };
+export type CapturePolicy = { enabled: boolean; allowedApplicationIds: Array<string>; applicationScope?: "allowlist" | "denylist"; excludedApplicationIds?: Array<string>; allowBrowserContent?: boolean; fieldSecurity?: "strict" | "denylist"; axCompatibility?: boolean; textMarkers?: boolean; captureScope?: "focused" | "region" | "window"; maxTreeNodes?: number; inputText?: boolean; selectionCapture?: boolean; inputActivity?: boolean; menuActions?: boolean; textRange?: "prefix" | "visible"; sampleIntervalMs?: number; visualFallbackApplicationIds?: Array<string>; visualOcrLanguages?: Array<"en-US" | "zh-Hans" | "zh-Hant" | "ja-JP" | "ko-KR">; maxTextCodeUnits: number; maxPending: number; debounceMs: number; maxWaitMs: number; readTimeoutMs: number };
 
 export type Hello = { protocolVersion: 1; type: "hello"; instanceId: string; capabilities: Array<Capability>; maxFrameBytes: 65536 };
 
@@ -60,7 +60,7 @@ export type SurfaceNode = { id: string; parentId?: string; role: "text" | "edita
 
 export type SurfaceChanges = { added: Array<string>; updated: Array<string>; removed: Array<string> };
 
-export type SurfaceSnapshot = { kind: "surface.snapshot"; snapshotId: string; surfaceId: string; revision: number; source: "ax.tree" | "uia.tree" | "fixture"; scope: "region" | "window"; mode: "full" | "diff"; nodes: Array<SurfaceNode>; changes?: SurfaceChanges; baseRevision?: number; geometry?: SurfaceGeometry; captureStartMs: number; captureEndMs: number; coverage: Coverage; gate: ContentGate; consistency: "non-atomic" };
+export type SurfaceSnapshot = { kind: "surface.snapshot"; snapshotId: string; surfaceId: string; revision: number; source: "ax.tree" | "uia.tree" | "vision.ocr" | "fixture"; scope: "region" | "window"; mode: "full" | "diff"; nodes: Array<SurfaceNode>; changes?: SurfaceChanges; baseRevision?: number; geometry?: SurfaceGeometry; captureStartMs: number; captureEndMs: number; coverage: Coverage; gate: ContentGate; consistency: "non-atomic" };
 
 export type SelectionSnapshot = { kind: "selection.snapshot"; snapshotId: string; surfaceId: string; source: "ax.range" | "ax.marker" | "uia.text" | "fixture"; scope: "selection"; text: string; range: TextRange; captureStartMs: number; captureEndMs: number; coverage: Coverage; gate: ContentGate };
 
