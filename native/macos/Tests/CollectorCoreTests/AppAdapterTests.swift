@@ -330,6 +330,7 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertEqual(fallback.spec.windowAnchor, .allowUnfocusedWindow)
             XCTAssertEqual(fallback.spec.staticTextProbe, .standard)
             XCTAssertEqual(fallback.spec.maxNodeTextUnits, 256)
+            XCTAssertTrue(fallback.spec.collapseEmptyContainers)
             XCTAssertFalse(fallback.spec.blockPrivateWindows)
             XCTAssertNil(fallback.spec.paneHeaderBand)
         }
@@ -2245,20 +2246,36 @@ final class AppAdapterTests: XCTestCase {
             url: "file:///Users/demo/blender-5.3-splash.blend",
             maxUnits: 256
         )
-        let opaqueBackend = MockAXBackend([
+        let opaqueBackendSingleGroup = MockAXBackend([
             0: MockNode(
                 role: "AXWindow",
-                children: [1, 2],
+                children: [1, 2, 3],
                 displayText: windowDisplay,
                 windowTitle: "* blender-5.3-splash.blend — Blender 5.3.1",
                 bounds: SurfaceAbsoluteRect(x: 0, y: 30, width: 1920, height: 1250)
             ),
             1: MockNode(role: "AXButton", subrole: .value("AXCloseButton"), parent: 0),
-            2: MockNode(role: "AXButton", subrole: .value("AXMinimizeButton"), parent: 0),
+            2: MockNode(role: "AXButton", subrole: .value("AXFullScreenButton"), children: [4], parent: 0),
+            3: MockNode(role: "AXButton", subrole: .value("AXMinimizeButton"), parent: 0),
+            4: MockNode(role: "AXGroup", parent: 2),
+        ])
+        let opaqueBackendNestedGroup = MockAXBackend([
+            0: MockNode(
+                role: "AXWindow",
+                children: [1, 2, 3],
+                displayText: windowDisplay,
+                windowTitle: "* blender-5.3-splash.blend — Blender 5.3.1",
+                bounds: SurfaceAbsoluteRect(x: 0, y: 30, width: 1920, height: 1250)
+            ),
+            1: MockNode(role: "AXButton", subrole: .value("AXCloseButton"), parent: 0),
+            2: MockNode(role: "AXButton", subrole: .value("AXFullScreenButton"), children: [4], parent: 0),
+            3: MockNode(role: "AXButton", subrole: .value("AXMinimizeButton"), parent: 0),
+            4: MockNode(role: "AXGroup", children: [5], parent: 2),
+            5: MockNode(role: "AXGroup", parent: 4),
         ])
         let blenderApp = ApplicationIdentity(applicationId: "org.blenderfoundation.blender", processId: 1214, processStartTime: "birth")
         let policy = CapturePolicy(applicationScope: "denylist", captureScope: "window", fieldSecurity: "denylist")
-        let opaqueOutcome = SurfaceCaptureRunner.run(
+        let opaqueOutcomeSingle = SurfaceCaptureRunner.run(
             adapter: DeclarativeAdapter.generic,
             application: blenderApp,
             policy: policy,
@@ -2267,13 +2284,29 @@ final class AppAdapterTests: XCTestCase {
             focus: nil,
             budget: ReadBudget(deadlineMs: 5_000),
             clock: clock,
-            backend: opaqueBackend
+            backend: opaqueBackendSingleGroup
         )
-        guard case .success(let tree) = opaqueOutcome else {
-            return XCTFail("Expected opaque window surface capture to succeed, got \(opaqueOutcome)")
+        let opaqueOutcomeNested = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.generic,
+            application: blenderApp,
+            policy: policy,
+            scope: "window",
+            maxOutputNodes: 32,
+            focus: nil,
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: opaqueBackendNestedGroup
+        )
+        guard case .success(let treeSingle) = opaqueOutcomeSingle,
+              case .success(let treeNested) = opaqueOutcomeNested else {
+            return XCTFail("Expected opaque window surface capture to succeed, got \(opaqueOutcomeSingle) / \(opaqueOutcomeNested)")
         }
-        XCTAssertEqual(tree.nodes.first?.axRole, "AXWindow")
-        XCTAssertEqual(tree.nodes.first?.text, windowDisplay)
+        XCTAssertEqual(treeSingle.nodes.first?.axRole, "AXWindow")
+        XCTAssertEqual(treeSingle.nodes.first?.text, windowDisplay)
+        // Oscillating empty AXGroup wrappers under AXFullScreenButton must collapse identically.
+        XCTAssertFalse(treeSingle.nodes.contains { $0.axRole == "AXGroup" })
+        XCTAssertFalse(treeNested.nodes.contains { $0.axRole == "AXGroup" })
+        XCTAssertEqual(treeSingle.nodes, treeNested.nodes)
 
         // 3. Private browser window carrying title/document still aborts before leaking AXWindow display text.
         let privateBrowserBackend = MockAXBackend([

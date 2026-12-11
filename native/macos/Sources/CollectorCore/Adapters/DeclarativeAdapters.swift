@@ -28,7 +28,8 @@ public struct DeclarativeAdapter: AppAdapter, Equatable {
         preferredRoles: ["AXTextArea", "AXTextField", "AXStaticText", "AXWebArea"],
         ignoredRoles: ["AXMenuBar", "AXMenu", "AXScrollBar"],
         pageSize: 16,
-        maxNodeTextUnits: 256
+        maxNodeTextUnits: 256,
+        collapseEmptyContainers: true
     ))
 
     public static let vscodeFamily = DeclarativeAdapter(spec: AppAdapterSpec(
