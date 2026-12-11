@@ -39,7 +39,8 @@ final class AXMetadataBatchTests: XCTestCase {
         url: AnyObject? = nil,
         position: AnyObject? = nil,
         size: AnyObject? = nil,
-        identifier: AnyObject? = nil
+        identifier: AnyObject? = nil,
+        document: AnyObject? = nil
     ) -> CFArray {
         let missing = error(.noValue)
         return array([
@@ -53,10 +54,11 @@ final class AXMetadataBatchTests: XCTestCase {
             position ?? missing,
             size ?? missing,
             identifier ?? missing,
+            document ?? missing,
         ])
     }
 
-    func testOnePermittedRequestUsesOnlyTheFixedTenMetadataAttributesWithoutValueAndOptionsZero() {
+    func testOnePermittedRequestUsesOnlyTheFixedElevenMetadataAttributesWithoutValueAndOptionsZero() {
         let element = handle()
         var permits = 0, requests = 0
         let snapshot = AXMetadataBatch.read(element: element, permit: { permits += 1; return true }, copy: { receiver, attributes, options, output in
@@ -74,6 +76,7 @@ final class AXMetadataBatchTests: XCTestCase {
                 "AXPosition",
                 "AXSize",
                 "AXIdentifier",
+                "AXDocument",
             ])
             XCTAssertFalse(names?.contains("AXValue") ?? true, "AXValue must never be fetched in metadata batch")
             XCTAssertEqual(options.rawValue, 0)
@@ -87,14 +90,15 @@ final class AXMetadataBatchTests: XCTestCase {
                 url: NSURL(string: "https://example.com/docs")!,
                 position: self.point(120, 240),
                 size: self.size(320, 44),
-                identifier: "chat_message_list" as NSString
+                identifier: "chat_message_list" as NSString,
+                document: "file:///Users/demo/project.blend" as NSString
             )
             return .success
         })
         XCTAssertEqual(permits, 1)
         XCTAssertEqual(requests, AXMetadataBatch.requestCost)
         XCTAssertEqual(AXMetadataBatch.requestCost, 1)
-        XCTAssertEqual(AXMetadataBatch.attributeCount, 10)
+        XCTAssertEqual(AXMetadataBatch.attributeCount, 11)
         XCTAssertEqual(snapshot.status, .success)
         XCTAssertEqual(snapshot.roleStatus, .value("AXLink"))
         XCTAssertEqual(snapshot.subroleRead, .noValue)
@@ -105,23 +109,34 @@ final class AXMetadataBatchTests: XCTestCase {
         XCTAssertEqual(snapshot.safeURL, "https://example.com/docs")
         XCTAssertEqual(snapshot.safeRect, SurfaceAbsoluteRect(x: 120, y: 240, width: 320, height: 44))
         XCTAssertEqual(snapshot.safeIdentifier, "chat_message_list")
+        XCTAssertEqual(snapshot.safeDocument, "file:///Users/demo/project.blend")
         XCTAssertFalse(snapshot.hasSensitiveEvidence)
 
-        // String URLs, empty identifiers, and missing geometry decode cleanly.
+        // String URLs, CFURL AXDocument, empty identifiers/documents, and missing geometry decode cleanly.
         let stringURL = read(fullArray(
-            role: "AXWebArea" as NSString,
+            role: "AXWindow" as NSString,
             subrole: error(.noValue),
             protected: error(.attributeUnsupported),
             enabled: kCFBooleanTrue!,
             title: "Home" as NSString,
             description: error(.noValue),
             url: "https://example.org" as NSString,
-            identifier: "" as NSString
+            identifier: "" as NSString,
+            document: NSURL(string: "file:///Users/demo/scene.c4d")!
         ))
         XCTAssertEqual(stringURL.safeTitle, "Home")
         XCTAssertEqual(stringURL.safeURL, "https://example.org")
         XCTAssertNil(stringURL.safeRect)
         XCTAssertNil(stringURL.safeIdentifier)
+        XCTAssertEqual(stringURL.safeDocument, "file:///Users/demo/scene.c4d")
+
+        let emptyDocument = read(fullArray(
+            role: "AXWindow" as NSString,
+            subrole: error(.noValue),
+            protected: error(.attributeUnsupported),
+            document: "" as NSString
+        ))
+        XCTAssertNil(emptyDocument.safeDocument)
     }
 
     func testBatchSuccessPreservesPerAttributeAbsenceErrorsNullAndMalformed() {
@@ -145,7 +160,8 @@ final class AXMetadataBatchTests: XCTestCase {
             title: "Never exposed" as NSString,
             position: point(10, 20),
             size: size(100, 30),
-            identifier: "never_exposed_id" as NSString
+            identifier: "never_exposed_id" as NSString,
+            document: "file:///never/exposed.blend" as NSString
         ))
         XCTAssertEqual(failed.status, .success)
         XCTAssertEqual(failed.roleStatus, .null)
@@ -158,6 +174,7 @@ final class AXMetadataBatchTests: XCTestCase {
         XCTAssertNil(failed.safeTitle, "Failed/malformed security metadata must suppress display attributes")
         XCTAssertNil(failed.safeRect, "Failed/malformed security metadata must suppress safeRect")
         XCTAssertNil(failed.safeIdentifier, "Failed/malformed security metadata must suppress safeIdentifier")
+        XCTAssertNil(failed.safeDocument, "Failed/malformed security metadata must suppress safeDocument")
         XCTAssertFalse(TextSecurityGate.mayTraverse(subrole: failed.subroleRead, protectedContent: failed.protectedRead))
 
         // Invalid geometry values (negative size, NaN, mismatched AXValue type) return nil safeRect.
@@ -217,7 +234,8 @@ final class AXMetadataBatchTests: XCTestCase {
             url: NSURL(string: "https://secret.example/token")!,
             position: point(10, 20),
             size: size(200, 40),
-            identifier: "secret_protected_id" as NSString
+            identifier: "secret_protected_id" as NSString,
+            document: "file:///secret/vault.key" as NSString
         ))
         XCTAssertEqual(protected.roleStatus, .malformed)
         XCTAssertEqual(protected.protectedStatus, .value(true))
@@ -227,6 +245,7 @@ final class AXMetadataBatchTests: XCTestCase {
         XCTAssertNil(protected.safeURL)
         XCTAssertNil(protected.safeRect)
         XCTAssertNil(protected.safeIdentifier)
+        XCTAssertNil(protected.safeDocument)
         XCTAssertEqual(TextSecurityGate.classifyMetadata(role: protected.role, subrole: protected.subroleRead,
             protectedContent: protected.protectedRead, policy: CapturePolicy(fieldSecurity: "denylist")), .sensitive)
 
@@ -268,11 +287,11 @@ final class AXMetadataBatchTests: XCTestCase {
     }
 
     func testNilOrWrongLengthSuccessfulArraysRejectTheWholeShapeWithoutRetry() {
-        // Fixed positional interpretation is valid only for exactly ten slots.
+        // Fixed positional interpretation is valid only for exactly eleven slots.
         let replies: [CFArray?] = [nil, array([]),
             array(["AXTextArea" as NSString, "" as NSString, kCFBooleanFalse!]),
-            array(["AXTextArea" as NSString, "" as NSString, kCFBooleanFalse!, kCFBooleanTrue!, "T" as NSString, "D" as NSString, "https://example.com" as NSString, kCFNull!, kCFNull!]),
-            array(["AXSecureTextField" as NSString, "" as NSString, kCFBooleanTrue!, kCFNull!, kCFNull!, kCFNull!, kCFNull!, kCFNull!, kCFNull!, kCFNull!, kCFNull!])]
+            array(["AXTextArea" as NSString, "" as NSString, kCFBooleanFalse!, kCFBooleanTrue!, "T" as NSString, "D" as NSString, "https://example.com" as NSString, kCFNull!, kCFNull!, kCFNull!]),
+            array(["AXSecureTextField" as NSString, "" as NSString, kCFBooleanTrue!, kCFNull!, kCFNull!, kCFNull!, kCFNull!, kCFNull!, kCFNull!, kCFNull!, kCFNull!, kCFNull!])]
         for reply in replies {
             var requests = 0
             let snapshot = AXMetadataBatch.read(element: handle(), permit: { true }, copy: { _, _, _, output in
@@ -288,6 +307,7 @@ final class AXMetadataBatchTests: XCTestCase {
             XCTAssertNil(snapshot.safeURL)
             XCTAssertNil(snapshot.safeRect)
             XCTAssertNil(snapshot.safeIdentifier)
+            XCTAssertNil(snapshot.safeDocument)
             XCTAssertFalse(snapshot.hasSensitiveEvidence)
         }
     }

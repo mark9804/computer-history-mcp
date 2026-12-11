@@ -323,12 +323,13 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertTrue(matched.spec.ignoredRoles.contains("AXSlider"))
         }
 
-        for unknown in ["com.apple.Notes", "org.example.editor", "com.openai.codex"] {
+        for unknown in ["com.apple.Notes", "org.example.editor", "com.openai.codex", "org.blenderfoundation.blender"] {
             let fallback = registry.adapter(for: unknown)
             XCTAssertEqual(fallback.spec.id, "generic")
             XCTAssertEqual(fallback.spec.activation, .none)
-            XCTAssertEqual(fallback.spec.windowAnchor, .focusedOnly)
+            XCTAssertEqual(fallback.spec.windowAnchor, .allowUnfocusedWindow)
             XCTAssertEqual(fallback.spec.staticTextProbe, .standard)
+            XCTAssertEqual(fallback.spec.maxNodeTextUnits, 256)
             XCTAssertFalse(fallback.spec.blockPrivateWindows)
             XCTAssertNil(fallback.spec.paneHeaderBand)
         }
@@ -392,8 +393,10 @@ final class AppAdapterTests: XCTestCase {
     }
 
     func testWindowAnchorAndStaticTextPoliciesDriveDeclarativeBehavior() throws {
-        XCTAssertFalse(DeclarativeAdapter.generic.spec.windowAnchor.allowsTopLevelFallback)
-        XCTAssertFalse(DeclarativeAdapter.generic.spec.windowAnchor.allowsUnfocusedWindow)
+        XCTAssertFalse(WindowAnchorPolicy.focusedOnly.allowsTopLevelFallback)
+        XCTAssertFalse(WindowAnchorPolicy.focusedOnly.allowsUnfocusedWindow)
+        XCTAssertTrue(DeclarativeAdapter.generic.spec.windowAnchor.allowsTopLevelFallback)
+        XCTAssertTrue(DeclarativeAdapter.generic.spec.windowAnchor.allowsUnfocusedWindow)
         XCTAssertTrue(DeclarativeAdapter.vscodeFamily.spec.windowAnchor.allowsTopLevelFallback)
         XCTAssertTrue(DeclarativeAdapter.vscodeFamily.spec.windowAnchor.allowsUnfocusedWindow)
         XCTAssertTrue(DeclarativeAdapter.browserFamily.spec.windowAnchor.allowsUnfocusedWindow)
@@ -1365,23 +1368,23 @@ final class AppAdapterTests: XCTestCase {
     }
 
     func testTyporaAdapterExtractsWebKitMarkdownSurfaceAndProvesWindowOwnership() {
-        // 1. WebKit focused elements omitting AXWindow fail under GenericAdapter (.focusedOnly)
+        // 1. WebKit focused elements omitting AXWindow fail under .focusedOnly
         //    but resolve via AXTopLevelUIElement / AXParent chain under TyporaAdapter (.allowUnfocusedWindow).
         let windowHandle = 0
         let webAreaHandle = 1
         let focusedEditorHandle = 2
         let parents: [Int: Int] = [focusedEditorHandle: webAreaHandle, webAreaHandle: windowHandle]
 
-        let genericOwnership = WindowOwnership.match(
+        let focusedOnlyOwnership = WindowOwnership.match(
             expectedWindow: windowHandle,
-            allowTopLevel: DeclarativeAdapter.generic.spec.windowAnchor.allowsTopLevelFallback,
+            allowTopLevel: WindowAnchorPolicy.focusedOnly.allowsTopLevelFallback,
             direct: { .absent },
             topLevel: { .value(windowHandle) },
             same: ==,
             verifyTopLevelWindow: { $0 == windowHandle },
             shouldContinue: { true }
         )
-        XCTAssertNil(genericOwnership, "GenericAdapter (.focusedOnly) must fail when focused WebKit node omits AXWindow")
+        XCTAssertNil(focusedOnlyOwnership, ".focusedOnly must fail when focused WebKit node omits AXWindow")
 
         let typoraTopLevelOwnership = WindowOwnership.match(
             expectedWindow: windowHandle,
@@ -2188,5 +2191,121 @@ final class AppAdapterTests: XCTestCase {
         XCTAssertEqual(browserBackend.fullInspects, [0, 0], "Browser root readText must run full inspectBackendNode")
         XCTAssertTrue(browserBackend.securityInspects.isEmpty)
         XCTAssertEqual(browserContext.abortFailure, .securityExcluded)
+    }
+
+    func testAXWindowDisplayTextComposesTitleAndDocumentWithoutOutrankingContentLeaves() {
+        // 1. SafeAXDisplayText composes title + AXDocument URL for AXWindow without duplicating embedded URLs.
+        XCTAssertEqual(
+            SafeAXDisplayText.compose(
+                role: "AXWindow",
+                title: "* blender-5.3-splash.blend — Blender 5.3.1",
+                description: nil,
+                url: "file:///Users/demo/blender-5.3-splash.blend",
+                maxUnits: 256
+            ),
+            "* blender-5.3-splash.blend — Blender 5.3.1 (file:///Users/demo/blender-5.3-splash.blend)"
+        )
+        XCTAssertEqual(
+            SafeAXDisplayText.compose(
+                role: "AXWindow",
+                title: "Preferences",
+                description: nil,
+                url: nil,
+                maxUnits: 256
+            ),
+            "Preferences"
+        )
+        XCTAssertEqual(
+            SafeAXDisplayText.compose(
+                role: "AXWindow",
+                title: nil,
+                description: nil,
+                url: "file:///Users/demo/borderless.c4d",
+                maxUnits: 256
+            ),
+            "file:///Users/demo/borderless.c4d"
+        )
+        XCTAssertEqual(
+            SafeAXDisplayText.compose(
+                role: "AXWindow",
+                title: "file:///Users/demo/scene.blend",
+                description: nil,
+                url: "file:///Users/demo/scene.blend",
+                maxUnits: 256
+            ),
+            "file:///Users/demo/scene.blend"
+        )
+
+        // 2. Opaque GPU-drawn window (e.g. Blender / borderless CAD) with zero internal AX text
+        //    children still emits a non-empty root AXWindow surface node carrying title + AXDocument.
+        let windowDisplay = SafeAXDisplayText.compose(
+            role: "AXWindow",
+            title: "* blender-5.3-splash.blend — Blender 5.3.1",
+            description: nil,
+            url: "file:///Users/demo/blender-5.3-splash.blend",
+            maxUnits: 256
+        )
+        let opaqueBackend = MockAXBackend([
+            0: MockNode(
+                role: "AXWindow",
+                children: [1, 2],
+                displayText: windowDisplay,
+                windowTitle: "* blender-5.3-splash.blend — Blender 5.3.1",
+                bounds: SurfaceAbsoluteRect(x: 0, y: 30, width: 1920, height: 1250)
+            ),
+            1: MockNode(role: "AXButton", subrole: .value("AXCloseButton"), parent: 0),
+            2: MockNode(role: "AXButton", subrole: .value("AXMinimizeButton"), parent: 0),
+        ])
+        let blenderApp = ApplicationIdentity(applicationId: "org.blenderfoundation.blender", processId: 1214, processStartTime: "birth")
+        let policy = CapturePolicy(applicationScope: "denylist", captureScope: "window", fieldSecurity: "denylist")
+        let opaqueOutcome = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.generic,
+            application: blenderApp,
+            policy: policy,
+            scope: "window",
+            maxOutputNodes: 32,
+            focus: nil,
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: opaqueBackend
+        )
+        guard case .success(let tree) = opaqueOutcome else {
+            return XCTFail("Expected opaque window surface capture to succeed, got \(opaqueOutcome)")
+        }
+        XCTAssertEqual(tree.nodes.first?.axRole, "AXWindow")
+        XCTAssertEqual(tree.nodes.first?.text, windowDisplay)
+
+        // 3. Private browser window carrying title/document still aborts before leaking AXWindow display text.
+        let privateBrowserBackend = MockAXBackend([
+            0: MockNode(
+                role: "AXWindow",
+                children: [1],
+                displayText: "Secret (Incognito) (file:///secret.html)",
+                windowTitle: "Secret (Incognito)",
+                bounds: SurfaceAbsoluteRect(x: 0, y: 0, width: 1200, height: 800)
+            ),
+            1: MockNode(role: "AXStaticText", parent: 0, text: "Private body"),
+        ])
+        let chromeApp = ApplicationIdentity(applicationId: "com.google.Chrome", processId: 404, processStartTime: "birth")
+        let browserPolicy = CapturePolicy(applicationScope: "denylist", allowBrowserContent: true, captureScope: "window", fieldSecurity: "denylist")
+        let privateOutcome = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.browserFamily,
+            application: chromeApp,
+            policy: browserPolicy,
+            scope: "window",
+            maxOutputNodes: 32,
+            focus: nil,
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: privateBrowserBackend,
+            isBrowserCandidate: true
+        )
+        XCTAssertEqual(privateOutcome, .failure(.securityExcluded))
+
+        // 4. Content leaves (.text / .control / .semantic) outrank .wrapper (AXWindow displayText)
+        //    under tight maxOutputNodes budgets.
+        XCTAssertEqual(SurfaceTextCoverage.outputRank("Label", focused: false, policy: .text), 2)
+        XCTAssertEqual(SurfaceTextCoverage.outputRank("0.42", focused: false, policy: .control), 2)
+        XCTAssertEqual(SurfaceTextCoverage.outputRank("Window Title", focused: false, policy: .wrapper), 3)
     }
 }

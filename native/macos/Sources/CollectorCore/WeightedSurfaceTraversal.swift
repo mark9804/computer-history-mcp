@@ -174,8 +174,9 @@ public enum SurfaceTextCoverage {
         if focused { return 0 }
         if value?.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) == true {
             if header { return 1 }
-            // Value-bearing controls, text leaves, and semantic readouts outrank static chrome buttons.
-            return policy == .composite ? 3 : 2
+            // Value-bearing controls, text leaves, and semantic readouts outrank
+            // container wrappers (e.g. AXWindow title/document) and static chrome buttons.
+            return (policy == .composite || policy == .wrapper) ? 3 : 2
         }
         return value == nil ? 5 : 4
     }
