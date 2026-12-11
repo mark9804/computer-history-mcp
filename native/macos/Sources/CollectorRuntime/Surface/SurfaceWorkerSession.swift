@@ -65,6 +65,9 @@ final class SurfaceWorkerSession {
     private var lastFocus: AXUIElement?
     private var nodeMap = AXSurfaceNodeMap<AXUIElement>(equal: { CFEqual($0, $1) })
     private let baseline = SurfaceBaseline()
+    /// Single-slot compact tile-hash grid + coalesced visual text cache bound strictly
+    /// to one `WorkerSurfaceIdentity` (0 retained pixel bytes, cleared on reset or identity drift).
+    private var activeVisualCache: (identity: WorkerSurfaceIdentity, cache: VisualSurfaceCache)?
 
     init(anchorKeyHex: String) {
         self.anchorKeyHex = anchorKeyHex
@@ -76,6 +79,7 @@ final class SurfaceWorkerSession {
         lastFocus = nil
         nodeMap.reset()
         baseline.reset()
+        activeVisualCache = nil
     }
 
     private func desktopReadable() -> (unlocked: Bool, secureInput: Bool) {
@@ -198,6 +202,8 @@ final class SurfaceWorkerSession {
         let targetWindow: AXUIElement
         let focusedAnchor: AXUIElement?
         let focusRole: String?
+        let targetWindowRect: SurfaceAbsoluteRect?
+        let targetWindowTitle: String?
 
         if anchor.focusAbsent {
             guard scope == "window", adapter.spec.windowAnchor.allowsUnfocusedWindow else {
@@ -274,6 +280,8 @@ final class SurfaceWorkerSession {
             targetWindow = window
             focusedAnchor = nil
             focusRole = nil
+            targetWindowRect = windowFacts.safeRect
+            targetWindowTitle = windowFacts.safeTitle
         } else {
             // Resolve focused field & browser privacy check under the hard deadline
             // so a slow normal browser chrome probe cannot falsely hit `optionalDeadline`
@@ -351,6 +359,8 @@ final class SurfaceWorkerSession {
             targetWindow = window
             focusedAnchor = field
             focusRole = observedRole
+            targetWindowRect = windowFacts.safeRect
+            targetWindowTitle = windowFacts.safeTitle
         }
 
         // Traverse the window/region surface within bounded node/text/time budgets.
@@ -371,6 +381,67 @@ final class SurfaceWorkerSession {
         }
         if anchor.focusAbsent && tree.nodes.isEmpty {
             return makeFailure(reason: "read-error", diagnostic: .surfaceProviderUnavailable, surfaceFailure: .providerUnavailable)
+        }
+
+        // Layer 1 visual OCR fallback for explicitly authorized opaque windows.
+        // Executes BEFORE final validation so any focus/security/desktop shift
+        // during screenshot or Vision OCR drops the visual proposal fail-closed.
+        var visualProposal: VisualCaptureProposal?
+        let visualAuthorized = ApplicationPolicy.allowsVisualFallback(
+            observedApp.applicationId,
+            privateState: provider.privateState,
+            isBrowserCandidate: provider.privateState == "user-authorized",
+            surfaceMode: adapter.spec.surfaceMode,
+            blockPrivateWindows: adapter.spec.blockPrivateWindows,
+            policy: ticket.policy
+        )
+        let visualWindowSize: SurfaceWindowSize? = tree.geometry?.windowSize ?? targetWindowRect.map {
+            SurfaceWindowSize(width: $0.width, height: $0.height)
+        }
+        let visualTriggered = visualAuthorized
+            && OpaqueSurfaceClassifier.shouldUseVisualFallback(
+                nodes: tree.nodes,
+                focusAbsent: anchor.focusAbsent,
+                windowSize: visualWindowSize,
+                windowTitle: targetWindowTitle,
+                surfaceMode: adapter.spec.surfaceMode,
+                missingReasons: tree.reasons
+            )
+        if visualTriggered,
+           let winRect = targetWindowRect,
+           let winSize = visualWindowSize {
+            // Preserve AXPhaseBudget's 350ms final-validation cushion on standard 1500ms tickets.
+            let visualReserveMs = min(350, max(200, Int64(ticket.policy.readTimeoutMs) / 4))
+            let visualDeadlineMs = ticket.deadlineMonotonicMs - visualReserveMs
+            let priorCache: VisualSurfaceCache
+            if let existing = activeVisualCache, existing.identity == anchor.sessionIdentity {
+                priorCache = existing.cache
+            } else {
+                priorCache = VisualSurfaceCache()
+            }
+            visualProposal = VisualSurfaceCapture.capture(
+                expectedPID: observedApp.processId,
+                expectedBundleId: observedApp.applicationId,
+                expectedWindowId: anchor.cgWindowId,
+                windowBounds: QuantizedBounds(winRect),
+                windowSize: winSize,
+                windowTitle: targetWindowTitle,
+                languages: ticket.policy.resolvedVisualOcrLanguages,
+                priorCache: priorCache,
+                visualDeadlineMs: visualDeadlineMs,
+                clock: clock,
+                canProceed: { [self] in
+                    let status = desktopReadable()
+                    guard status.unlocked && !status.secureInput && !IsSecureEventInputEnabled() && !secureTriggered && AXIsProcessTrusted() else {
+                        return false
+                    }
+                    guard let frontmost = NSWorkspace.shared.frontmostApplication,
+                          case .success(let frontIdentity) = AppIdentityGate.identityObservation(frontmost) else {
+                        return false
+                    }
+                    return frontIdentity == observedApp
+                }
+            )
         }
 
         // Transition into reserved hard final validation phase.
@@ -447,6 +518,7 @@ final class SurfaceWorkerSession {
         if lastSessionIdentity != anchor.sessionIdentity {
             nodeMap.reset()
             baseline.reset()
+            activeVisualCache = nil
         }
         var proposed = nodeMap
         let pin: (AXUIElement, String)? = focusedAnchor.map { ($0, anchor.sessionIdentity.nodeId) }
@@ -463,23 +535,58 @@ final class SurfaceWorkerSession {
         lastWindow = targetWindow
         lastFocus = focusedAnchor
 
-        let snapshot = baseline.snapshot(
-            surfaceId: anchor.sessionIdentity.surfaceId,
-            scope: scope,
-            nodes: nodes,
-            complete: tree.complete,
-            matchingKnown: true,
-            truncated: tree.truncated,
-            missingReasons: tree.reasons,
-            geometry: tree.geometry
-        )
+        // Sample wall clock once so node/geometry timestamps never exceed captureEndMs on NTP step-back.
+        let ended = max(started, clock.unixMs)
+        let snapshot: SurfaceReadResult
+        if let visualProposal,
+           let winSize = visualWindowSize,
+           let rootNode = nodes.first(where: { $0.parentId == nil && $0.axRole == "AXWindow" }) ?? nodes.first {
+            let visualObservedAtMs = max(started, min(ended, visualProposal.observedAtMs))
+            let materialized = visualProposal.updatedCache.materialize(
+                rootNode: rootNode,
+                windowSize: winSize,
+                maxNodes: maxNodes,
+                maxTextUnits: maxText,
+                observedAtMs: visualObservedAtMs,
+                prioritizeCurrentGeneration: visualProposal.prioritizeCurrentGeneration
+            )
+            // Keep O(1) visual cache strictly bound to the current WorkerSurfaceIdentity.
+            activeVisualCache = (anchor.sessionIdentity, visualProposal.updatedCache)
+            let visualGeometry = SurfaceGeometry(windowSize: winSize, observedAtMs: visualObservedAtMs)
+            snapshot = baseline.snapshot(
+                surfaceId: anchor.sessionIdentity.surfaceId,
+                scope: scope,
+                nodes: materialized.nodes,
+                complete: materialized.complete,
+                matchingKnown: true,
+                truncated: materialized.truncated,
+                missingReasons: materialized.missingReasons,
+                geometry: visualGeometry,
+                source: "vision.ocr"
+            )
+        } else {
+            if !visualTriggered {
+                activeVisualCache = nil
+            }
+            snapshot = baseline.snapshot(
+                surfaceId: anchor.sessionIdentity.surfaceId,
+                scope: scope,
+                nodes: nodes,
+                complete: tree.complete,
+                matchingKnown: true,
+                truncated: tree.truncated,
+                missingReasons: tree.reasons,
+                geometry: tree.geometry,
+                source: "ax.tree"
+            )
+        }
         return SurfaceReadResponse(
             token: ticket.token,
             application: anchor.application,
             sessionIdentity: anchor.sessionIdentity,
             surface: snapshot,
             captureStartMs: started,
-            captureEndMs: max(started, clock.unixMs)
+            captureEndMs: ended
         )
     }
 }

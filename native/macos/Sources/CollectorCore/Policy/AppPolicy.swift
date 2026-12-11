@@ -53,6 +53,33 @@ public enum ApplicationPolicy {
         }
         return .allowed
     }
+
+    /// Two-key static authorization gate for Layer 1 visual OCR fallback.
+    /// Permanently blocks mandatory excluded families, System UI, known browsers,
+    /// unlisted browser candidates (`user-authorized`), `.axOnly` adapters, and
+    /// `fieldSecurity: "strict"` (pixel OCR cannot prove field-level `.safe`).
+    public static func allowsVisualFallback(
+        _ id: String,
+        privateState: String = "normal",
+        isBrowserCandidate: Bool = false,
+        surfaceMode: SurfaceCaptureMode = .axWithVisualFallback,
+        blockPrivateWindows: Bool = false,
+        policy: CapturePolicy
+    ) -> Bool {
+        guard policy.enabled,
+              policy.captureScope == "window",
+              policy.fieldSecuritySetting == .denylist,
+              privateState == "normal",
+              !isBrowserCandidate,
+              surfaceMode != .axOnly,
+              !blockPrivateWindows,
+              allows(id, policy: policy),
+              !BrowserGate.isKnownBrowser(id) else {
+            return false
+        }
+        let lower = id.lowercased()
+        return (policy.visualFallbackApplicationIds ?? []).contains { $0.lowercased() == lower }
+    }
 }
 
 public enum BrowserGate {

@@ -556,6 +556,7 @@ function surfaceDeltaTargetKey(record: Observation, snap: SurfaceSnapshot): stri
     id.windowGeneration,
     snap.surfaceId,
     snap.scope,
+    snap.source,
   ]);
 }
 

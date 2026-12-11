@@ -36,7 +36,11 @@ let package = Package(
         ),
         .target(
             name: "CollectorRuntime",
-            dependencies: ["CollectorCore", "CCollectorSupport", "HistoryContract"]
+            dependencies: ["CollectorCore", "CCollectorSupport", "HistoryContract"],
+            linkerSettings: [
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("Vision"),
+            ]
         ),
         .executableTarget(
             name: "ComputerHistoryCollector",

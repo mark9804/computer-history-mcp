@@ -7,6 +7,7 @@ import test from 'node:test';
 import { LIMITS } from '../../src/shared/protocol/generated.ts';
 import type { Observation, SurfaceNode, SurfaceSnapshot } from '../../src/shared/protocol/generated.ts';
 import { validateMessage } from '../../src/shared/protocol/validate.ts';
+import { normalizeHistoryLayoutRequest, projectHistoryLayout } from '../../src/host/service/history-layout.ts';
 import {
   applySurfaceNodesPatch,
   computeSurfaceNodesPatch,
@@ -179,6 +180,7 @@ function makeSurfaceObservation(
     windowId?: string;
     windowGeneration?: number;
     scope?: 'window' | 'region';
+    source?: SurfaceSnapshot['source'];
     mode?: 'full' | 'diff';
     revision?: number;
     baseRevision?: number;
@@ -199,7 +201,7 @@ function makeSurfaceObservation(
     snapshotId: `surface-snap-${seq}`,
     surfaceId: options.surfaceId ?? 'surface-main',
     revision: options.revision ?? seq,
-    source: 'ax.tree',
+    source: options.source ?? 'ax.tree',
     scope: options.scope ?? 'window',
     mode,
     nodes,
@@ -1665,6 +1667,110 @@ test('SegmentStore.open decodes 200 realistic 48-node v3 surface snapshots quick
     const openMs = performance.now() - t0;
     assert.equal(store.status().records, 200);
     assert.ok(openMs < 2000, `opening 200 v3 48-node frames took ${openMs.toFixed(1)}ms, expected < 2000ms`);
+  } finally {
+    await store.close();
+    await temp.cleanup();
+  }
+});
+
+test('SegmentStore v3 compresses vision.ocr slider updates, isolates ax.tree/vision.ocr baselines, and projects honest history_layout roles', async () => {
+  const temp = await temporary();
+  let now = NOW;
+  let store = await SegmentStore.open({ root: temp.root, keyProvider: temp.provider, clock: () => now });
+
+  const makeVisionNodes = (ts: number, roughness: string): SurfaceNode[] => {
+    const nodes: SurfaceNode[] = [
+      {
+        id: 'node-1',
+        role: 'container',
+        axRole: 'AXWindow',
+        text: 'scene.blend — Blender 5.3.1 (/Users/test/scene.blend)',
+        observedAtMs: ts,
+        bounds: { x: 0, y: 0, width: 1920, height: 1250 },
+        boundsObservedAtMs: ts,
+      },
+    ];
+    for (let i = 0; i < 35; i++) {
+      nodes.push({
+        id: `ocr-r${i * 3}-c80`,
+        parentId: 'node-1',
+        role: 'text',
+        text: i === 12 ? `Roughness ${roughness}` : `Parameter ${i} ${(i * 0.125).toFixed(3)}`,
+        observedAtMs: ts,
+        bounds: { x: 1400, y: 80 + i * 28, width: 220, height: 18 },
+        boundsObservedAtMs: ts,
+      });
+    }
+    return nodes;
+  };
+
+  try {
+    // 1. Layer 0 AX keyframe on same windowId/surfaceId.
+    const axObs = makeSurfaceObservation(
+      1,
+      [
+        {
+          id: 'node-1',
+          role: 'container',
+          axRole: 'AXWindow',
+          text: 'scene.blend — Blender 5.3.1 (/Users/test/scene.blend)',
+          observedAtMs: now,
+          bounds: { x: 0, y: 0, width: 1920, height: 1250 },
+          boundsObservedAtMs: now,
+        },
+      ],
+      { source: 'ax.tree', captureStartMs: now, captureEndMs: now + 5, complete: true },
+    );
+    await store.append(axObs);
+
+    // 2. Transition to vision.ocr keyframe followed by 10 localized slider updates.
+    const visionRecords: Observation[] = [];
+    for (let step = 0; step < 11; step++) {
+      now += 200;
+      const obs = makeSurfaceObservation(
+        step + 2,
+        makeVisionNodes(now, (0.25 + step * 0.05).toFixed(3)),
+        { source: 'vision.ocr', captureStartMs: now, captureEndMs: now + 25, complete: true },
+      );
+      visionRecords.push(obs);
+      await store.append(obs);
+    }
+
+    const segmentFiles = (await readdir(temp.root)).filter((f) => f.startsWith('seg-')).sort();
+    assert.equal(segmentFiles.length, 1);
+    const frames = await decryptSegmentFrames(join(temp.root, segmentFiles[0]!), temp.key, store.storeId, 1);
+    assert.equal(frames.length, 12);
+    // Frame 0: ax.tree v1 keyframe; Frame 1: vision.ocr v1 keyframe (isolated from ax.tree); Frames 2..11: v3 surface-node-patch-v1 deltas.
+    assert.equal(frames[0]?.version, 1);
+    assert.equal(frames[1]?.version, 1);
+    for (let i = 2; i < frames.length; i++) {
+      assert.equal(frames[i]?.version, 3, `expected vision.ocr slider update ${i} to use v3 delta encoding`);
+      assert.equal(frames[i]?.encoding, 'surface-node-patch-v1');
+    }
+
+    // Reopen and verify exact materialization + history_layout projection provenance.
+    await store.close();
+    store = await SegmentStore.open({ root: temp.root, keyProvider: temp.provider, clock: () => now + 100 });
+    const lastExpected = visionRecords[visionRecords.length - 1]!;
+    const loaded = await store.read(lastExpected.eventId);
+    assert.deepEqual(loaded, lastExpected);
+
+    const layoutPage = await store.layout({ eventId: lastExpected.eventId, maxNodes: 48 });
+    assert.equal(layoutPage.found, true);
+    if (layoutPage.found) {
+      assert.equal(layoutPage.evidenceSource, 'vision.ocr');
+      assert.equal(layoutPage.nodes[0]?.role, 'AXWindow');
+      assert.equal(layoutPage.nodes[0]?.roleSource, 'ax');
+      const roughnessNode = layoutPage.nodes.find((n) => n.text?.includes('Roughness 0.750'));
+      assert.ok(roughnessNode, 'expected updated Roughness OCR readout in projected layout');
+      assert.equal(roughnessNode.role, 'text');
+      assert.equal(roughnessNode.roleSource, 'category');
+    }
+    const directProjection = projectHistoryLayout(
+      loaded!,
+      normalizeHistoryLayoutRequest({ eventId: lastExpected.eventId, maxNodes: 48 }),
+    );
+    assert.equal(directProjection.page.evidenceSource, 'vision.ocr');
   } finally {
     await store.close();
     await temp.cleanup();

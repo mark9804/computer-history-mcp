@@ -311,7 +311,7 @@ struct SnapshotDeduplicator {
         motionActive: Bool = false,
         buildExactMessage: (() -> JSONValue)? = nil
     ) -> SurfaceDecision {
-        let source = fixture ? "fixture" : "ax.tree"
+        let source = fixture ? "fixture" : surface.source
         let current: SurfaceFingerprint?
         if Self.isValidSurfaceSnapshot(
             instanceId: instanceId,
@@ -742,8 +742,9 @@ struct SnapshotDeduplicator {
         guard isValidResolvedEnvelope(instanceId: instanceId, nextSeq: nextSeq, target: target, stamp: stamp, captureStartMs: captureStartMs, captureEndMs: captureEndMs, monotonicMs: monotonicMs, gate: gate),
               isValidString(surface.surfaceId),
               isSafeInt(surface.revision, min: 1),
-              ["ax.tree", "uia.tree", "fixture"].contains(source),
+              ["ax.tree", "uia.tree", "vision.ocr", "fixture"].contains(source),
               ["region", "window"].contains(surface.scope),
+              source != "vision.ocr" || surface.scope == "window",
               ["full", "diff"].contains(surface.mode),
               surface.nodes.count <= 96,
               isValidCoverage(complete: surface.complete, truncated: surface.truncated, missingReasons: surface.missingReasons) else {

@@ -10,6 +10,14 @@ public struct CapturePolicy: Codable, Equatable {
     public enum CaptureScopeMode: String, Equatable, Sendable { case focused, region, window }
     public enum FieldSecurityMode: String, Equatable, Sendable { case strict, denylist }
 
+    public static let supportedVisualOcrLanguages: [String] = [
+        "en-US",
+        "zh-Hans",
+        "zh-Hant",
+        "ja-JP",
+        "ko-KR",
+    ]
+
     public var enabled: Bool
     /// Absent in older policies; only an explicit true enables coarse input metrics.
     public var inputActivity: Bool?
@@ -17,6 +25,10 @@ public struct CapturePolicy: Codable, Equatable {
     public var textRange: String?
     /// Delay after a read completes; absent policies retain the native default.
     public var sampleIntervalMs: Int?
+    /// Explicit per-app opt-in for Layer 1 visual OCR fallback; defaults to disabled (`[]`).
+    public var visualFallbackApplicationIds: [String]?
+    /// Ordered recognition languages for visual OCR; defaults to `["en-US"]`.
+    public var visualOcrLanguages: [String]?
     public var allowedApplicationIds: [String]
     public var applicationScope: String?
     public var excludedApplicationIds: [String]?
@@ -40,8 +52,10 @@ public struct CapturePolicy: Codable, Equatable {
     public init(_ json: JSONValue) throws {
         self = try JSONDecoder().decode(Self.self, from: json.canonicalData())
     }
-    public init(enabled: Bool = true, inputActivity: Bool? = false, textRange: String? = nil, sampleIntervalMs: Int? = nil, allowedApplicationIds: [String] = ["test.allowed"], maxTextCodeUnits: Int = 128, maxPending: Int = 8, debounceMs: Int = 10, maxWaitMs: Int = 50, readTimeoutMs: Int = 200, applicationScope: String? = nil, excludedApplicationIds: [String]? = nil, allowBrowserContent: Bool? = nil, axCompatibility: Bool? = nil, textMarkers: Bool? = nil, captureScope: String? = nil, maxTreeNodes: Int? = nil, inputText: Bool? = nil, selectionCapture: Bool? = nil, fieldSecurity: String? = nil, menuActions: Bool? = nil) {
+    public init(enabled: Bool = true, inputActivity: Bool? = false, textRange: String? = nil, sampleIntervalMs: Int? = nil, allowedApplicationIds: [String] = ["test.allowed"], maxTextCodeUnits: Int = 128, maxPending: Int = 8, debounceMs: Int = 10, maxWaitMs: Int = 50, readTimeoutMs: Int = 200, applicationScope: String? = nil, excludedApplicationIds: [String]? = nil, allowBrowserContent: Bool? = nil, axCompatibility: Bool? = nil, textMarkers: Bool? = nil, captureScope: String? = nil, maxTreeNodes: Int? = nil, inputText: Bool? = nil, selectionCapture: Bool? = nil, fieldSecurity: String? = nil, menuActions: Bool? = nil, visualFallbackApplicationIds: [String]? = nil, visualOcrLanguages: [String]? = nil) {
         self.enabled = enabled; self.inputActivity = inputActivity; self.textRange = textRange; self.sampleIntervalMs = sampleIntervalMs
+        self.visualFallbackApplicationIds = visualFallbackApplicationIds
+        self.visualOcrLanguages = visualOcrLanguages
         self.allowedApplicationIds = allowedApplicationIds
         self.applicationScope = applicationScope; self.excludedApplicationIds = excludedApplicationIds
         self.allowBrowserContent = allowBrowserContent; self.axCompatibility = axCompatibility; self.textMarkers = textMarkers
@@ -63,6 +77,28 @@ public struct CapturePolicy: Codable, Equatable {
     public var fieldSecuritySetting: FieldSecurityMode? {
         fieldSecurity.map(FieldSecurityMode.init(rawValue:)) ?? .strict
     }
+    public var resolvedVisualOcrLanguages: [String] {
+        guard let langs = visualOcrLanguages, !langs.isEmpty else { return ["en-US"] }
+        return langs
+    }
+    private static func isValidAppId(_ id: String) -> Bool {
+        guard !id.isEmpty, id.utf16.count <= 256,
+              let match = id.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$", options: .regularExpression) else {
+            return false
+        }
+        return match == id.startIndex..<id.endIndex
+    }
+    private static func isValidAppIdList(_ ids: [String]) -> Bool {
+        ids.count <= 64 &&
+            Set(ids.map { $0.lowercased() }).count == ids.count &&
+            ids.allSatisfy(isValidAppId)
+    }
+    private static func isValidVisualOcrLanguages(_ langs: [String]?) -> Bool {
+        guard let langs else { return true }
+        return (1...4).contains(langs.count) &&
+            Set(langs).count == langs.count &&
+            langs.allSatisfy(supportedVisualOcrLanguages.contains)
+    }
     /// Also checked at the one-shot worker boundary, which decodes its private
     /// ticket rather than the public Configure schema. Unknown scopes never widen.
     public var hasValidTextSettings: Bool {
@@ -77,10 +113,10 @@ public struct CapturePolicy: Codable, Equatable {
             (0...2_000).contains(debounceMs) &&
             (max(1, debounceMs)...5_000).contains(maxWaitMs) &&
             (1...5_000).contains(readTimeoutMs) &&
-            allowedApplicationIds.count <= 64 &&
-            allowedApplicationIds.allSatisfy { !$0.isEmpty && $0.utf16.count <= 256 } &&
-            (excludedApplicationIds ?? []).count <= 64 &&
-            (excludedApplicationIds ?? []).allSatisfy { !$0.isEmpty && $0.utf16.count <= 256 }
+            Self.isValidAppIdList(allowedApplicationIds) &&
+            Self.isValidAppIdList(excludedApplicationIds ?? []) &&
+            Self.isValidAppIdList(visualFallbackApplicationIds ?? []) &&
+            Self.isValidVisualOcrLanguages(visualOcrLanguages)
     }
     public var fieldSecurityMode: String { fieldSecurity ?? "strict" }
     /// Static helper avoiding throwaway `CapturePolicy` allocations in hot paths.
@@ -287,6 +323,7 @@ public struct ReadResult: Codable {
     /// surface emission, so an identity-only reply cannot masquerade as a surface.
     public func validSurface(policy: CapturePolicy) -> Bool {
         guard let sessionIdentity, let surface, policy.captureScope == surface.scope,
+              surface.source == "ax.tree",
               surface.surfaceId == sessionIdentity.surfaceId,
               surface.nodes.count <= (policy.maxTreeNodes ?? 64), surface.nodes.count <= 96,
               surface.nodes.allSatisfy({ $0.observedAtMs >= captureStartMs && $0.observedAtMs <= captureEndMs }) else { return false }

@@ -67,6 +67,8 @@ export function ScopeTab({ status, draft, onChangeDraft, onApplyStart, busy, t }
       ...defaults,
       allowedApplicationIds: [...defaults.allowedApplicationIds],
       excludedApplicationIds: [...defaults.excludedApplicationIds],
+      visualFallbackApplicationIds: [...defaults.visualFallbackApplicationIds],
+      visualOcrLanguages: [...defaults.visualOcrLanguages],
     };
     onChangeDraft(fresh);
     setBundleText(fresh.excludedApplicationIds.join('\n'));

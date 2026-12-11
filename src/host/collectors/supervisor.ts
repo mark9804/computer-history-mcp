@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute } from 'node:path';
 import type { CollectorStatusSummary } from '../../shared/api-types.ts';
-import { applicationAllowed, validApplicationPolicy } from '../../shared/app-policy.ts';
+import { applicationAllowed, validApplicationPolicy, visualFallbackAllowed } from '../../shared/app-policy.ts';
 import { classifyGap } from '../../shared/gap-classification.ts';
 import type { CollectorFaultReason } from '../../shared/ipc-types.ts';
 import type {
@@ -601,6 +601,15 @@ export class CollectorSupervisor {
     const value = message.payload;
 
     if (value.kind === 'surface.snapshot') {
+      if (
+        value.source === 'vision.ocr' &&
+        (value.scope !== 'window' ||
+          value.gate.privateState !== 'normal' ||
+          value.gate.secure !== 'not-declared-sensitive' ||
+          !visualFallbackAllowed(this.policy, message.target.identity.applicationId))
+      ) {
+        return false;
+      }
       return (
         (this.policy.captureScope === 'region' || this.policy.captureScope === 'window') &&
         value.scope === this.policy.captureScope &&
