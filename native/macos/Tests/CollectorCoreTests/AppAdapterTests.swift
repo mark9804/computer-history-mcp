@@ -238,7 +238,7 @@ final class AppAdapterTests: XCTestCase {
             let matched = registry.adapter(for: bundleId)
             XCTAssertEqual(matched.spec.id, "terminal-family", bundleId)
             XCTAssertEqual(matched.spec.activation, .none)
-            XCTAssertEqual(matched.spec.windowAnchor, .allowTopLevelFallback)
+            XCTAssertEqual(matched.spec.windowAnchor, .allowUnfocusedWindow)
             XCTAssertFalse(matched.spec.blockPrivateWindows)
             XCTAssertEqual(matched.spec.pageSize, 16)
             XCTAssertEqual(matched.spec.maxNodeTextUnits, 1024)
@@ -401,8 +401,10 @@ final class AppAdapterTests: XCTestCase {
         XCTAssertTrue(DeclarativeAdapter.vscodeFamily.spec.windowAnchor.allowsTopLevelFallback)
         XCTAssertTrue(DeclarativeAdapter.vscodeFamily.spec.windowAnchor.allowsUnfocusedWindow)
         XCTAssertTrue(DeclarativeAdapter.browserFamily.spec.windowAnchor.allowsUnfocusedWindow)
+        XCTAssertTrue(WindowAnchorPolicy.allowTopLevelFallback.allowsTopLevelFallback)
+        XCTAssertFalse(WindowAnchorPolicy.allowTopLevelFallback.allowsUnfocusedWindow)
         XCTAssertTrue(DeclarativeAdapter.terminalFamily.spec.windowAnchor.allowsTopLevelFallback)
-        XCTAssertFalse(DeclarativeAdapter.terminalFamily.spec.windowAnchor.allowsUnfocusedWindow)
+        XCTAssertTrue(DeclarativeAdapter.terminalFamily.spec.windowAnchor.allowsUnfocusedWindow)
         XCTAssertTrue(DeclarativeAdapter.qq.spec.windowAnchor.allowsTopLevelFallback)
         XCTAssertTrue(DeclarativeAdapter.qq.spec.windowAnchor.allowsUnfocusedWindow)
         XCTAssertTrue(DeclarativeAdapter.feishu.spec.windowAnchor.allowsUnfocusedWindow)
@@ -2335,10 +2337,160 @@ final class AppAdapterTests: XCTestCase {
         )
         XCTAssertEqual(privateOutcome, .failure(.securityExcluded))
 
-        // 4. Content leaves (.text / .control / .semantic) outrank .wrapper (AXWindow displayText)
-        //    under tight maxOutputNodes budgets.
+        // 3b. Unlisted HTTP/HTTPS browser candidate falling back to DeclarativeAdapter.generic
+        //     (.allowUnfocusedWindow) must still abort private windows before leaking AXWindow text.
+        let unlistedBrowserApp = ApplicationIdentity(applicationId: "com.unlisted.superbrowser", processId: 405, processStartTime: "birth")
+        let unlistedPrivateBackend = MockAXBackend([
+            0: MockNode(
+                role: "AXWindow",
+                children: [1],
+                displayText: "Private Browsing — Secret (file:///secret.html)",
+                windowTitle: "Private Browsing — Secret",
+                bounds: SurfaceAbsoluteRect(x: 0, y: 0, width: 1200, height: 800)
+            ),
+            1: MockNode(role: "AXStaticText", parent: 0, text: "Private body"),
+        ])
+        let unlistedPrivateOutcome = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.generic,
+            application: unlistedBrowserApp,
+            policy: browserPolicy,
+            scope: "window",
+            maxOutputNodes: 32,
+            focus: nil,
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: unlistedPrivateBackend,
+            isBrowserCandidate: true
+        )
+        XCTAssertEqual(unlistedPrivateOutcome, .failure(.securityExcluded))
+
+        // 4. End-to-end tight maxOutputNodes proves content leaves outrank AXWindow (.wrapper)
+        //    and evicted AXWindow consumes 0 text units.
         XCTAssertEqual(SurfaceTextCoverage.outputRank("Label", focused: false, policy: .text), 2)
         XCTAssertEqual(SurfaceTextCoverage.outputRank("0.42", focused: false, policy: .control), 2)
         XCTAssertEqual(SurfaceTextCoverage.outputRank("Window Title", focused: false, policy: .wrapper), 3)
+
+        let tightNodesBackend = MockAXBackend([
+            0: MockNode(
+                role: "AXWindow",
+                children: [1, 2, 3],
+                displayText: "Long Window Title (file:///Users/demo/project.blend)",
+                windowTitle: "Long Window Title",
+                bounds: SurfaceAbsoluteRect(x: 0, y: 0, width: 1200, height: 800)
+            ),
+            1: MockNode(role: "AXButton", parent: 0, displayText: "Chrome Button"),
+            2: MockNode(role: "AXStaticText", parent: 0, text: "Primary Line"),
+            3: MockNode(role: "AXStaticText", parent: 0, text: "Secondary Line"),
+        ])
+        let tightNodesBudget = ReadBudget(deadlineMs: 5_000, maxTextUnits: 256)
+        let tightNodesOutcome = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.generic,
+            application: blenderApp,
+            policy: policy,
+            scope: "window",
+            maxOutputNodes: 2,
+            focus: nil,
+            budget: tightNodesBudget,
+            clock: clock,
+            backend: tightNodesBackend
+        )
+        guard case .success(let tightNodesTree) = tightNodesOutcome else {
+            return XCTFail("Expected tight maxOutputNodes run to succeed, got \(tightNodesOutcome)")
+        }
+        XCTAssertEqual(tightNodesTree.nodes.map(\.text), ["Primary Line", "Secondary Line"])
+        XCTAssertFalse(tightNodesTree.nodes.contains { $0.axRole == "AXWindow" })
+
+        // 5. End-to-end tight maxTextUnits proves deferred AXWindow displayText never starves
+        //    child content leaves, and custom adapters (inspect root only) spend 0 text units on AXWindow.
+        let longWindowDisplay = "Scene Title (" + String(repeating: "path/", count: 25) + "hero.blend)"
+        let tightTextBackend = MockAXBackend([
+            0: MockNode(
+                role: "AXWindow",
+                children: [1],
+                displayText: longWindowDisplay,
+                windowTitle: "Scene Title",
+                bounds: SurfaceAbsoluteRect(x: 0, y: 0, width: 1200, height: 800)
+            ),
+            1: MockNode(role: "AXStaticText", parent: 0, text: "AO Factor 0.42"),
+        ])
+        let tightTextOutcome = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.generic,
+            application: blenderApp,
+            policy: policy,
+            scope: "window",
+            maxOutputNodes: 16,
+            focus: nil,
+            budget: ReadBudget(deadlineMs: 5_000, maxTextUnits: 20),
+            clock: clock,
+            backend: tightTextBackend
+        )
+        guard case .success(let tightTextTree) = tightTextOutcome else {
+            return XCTFail("Expected tight maxTextUnits run to succeed, got \(tightTextOutcome)")
+        }
+        let leafNode = tightTextTree.nodes.first { $0.axRole == "AXStaticText" }
+        let rootNode = tightTextTree.nodes.first { $0.axRole == "AXWindow" }
+        XCTAssertEqual(leafNode?.text, "AO Factor 0.42", "Child content leaf must not be starved by root AXWindow displayText")
+        XCTAssertEqual(rootNode?.text?.utf16.count, 6, "AXWindow should consume only remaining text budget after leaves")
+        XCTAssertTrue(tightTextTree.reasons.contains("text-budget"))
+
+        let customInspectContext = SafeAXContext(
+            application: blenderApp,
+            policy: policy,
+            spec: DeclarativeAdapter.generic.spec,
+            scope: "window",
+            budget: ReadBudget(deadlineMs: 5_000, maxTextUnits: 256),
+            clock: clock,
+            backend: tightTextBackend
+        )
+        XCTAssertNotNil(customInspectContext.inspect(AXNodeHandle(index: 0)))
+        XCTAssertEqual(customInspectContext.budget.textUnits, 0, "Inspecting AXWindow root must not eagerly charge text budget")
+
+        // 6. Generic collapseEmptyContainers re-parents grandchildren across nested empty wrappers
+        //    while preserving a focused empty AXGroup.
+        let reparentBackend = MockAXBackend([
+            0: MockNode(role: "AXWindow", children: [1], displayText: "App", windowTitle: "App"),
+            1: MockNode(role: "AXGroup", children: [2], parent: 0),
+            2: MockNode(role: "AXSplitGroup", children: [3], parent: 1),
+            3: MockNode(role: "AXStaticText", parent: 2, text: "Grandchild Text"),
+        ])
+        let reparentOutcome = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.generic,
+            application: blenderApp,
+            policy: policy,
+            scope: "window",
+            maxOutputNodes: 16,
+            focus: nil,
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: reparentBackend
+        )
+        guard case .success(let reparentTree) = reparentOutcome else {
+            return XCTFail("Expected reparent traversal to succeed, got \(reparentOutcome)")
+        }
+        let reparentRoot = reparentTree.nodes.first { $0.axRole == "AXWindow" }
+        let grandchild = reparentTree.nodes.first { $0.text == "Grandchild Text" }
+        XCTAssertFalse(reparentTree.nodes.contains { $0.axRole == "AXGroup" || $0.axRole == "AXSplitGroup" })
+        XCTAssertNotNil(reparentRoot)
+        XCTAssertEqual(grandchild?.parentId, reparentRoot?.id)
+
+        let focusedEmptyBackend = MockAXBackend([
+            0: MockNode(role: "AXWindow", children: [1], displayText: "App", windowTitle: "App"),
+            1: MockNode(role: "AXGroup", parent: 0, isFocused: true),
+        ])
+        let focusedEmptyOutcome = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.generic,
+            application: blenderApp,
+            policy: policy,
+            scope: "window",
+            maxOutputNodes: 16,
+            focus: AXNodeHandle(index: 1),
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: focusedEmptyBackend
+        )
+        guard case .success(let focusedEmptyTree) = focusedEmptyOutcome else {
+            return XCTFail("Expected focused empty group traversal to succeed, got \(focusedEmptyOutcome)")
+        }
+        XCTAssertTrue(focusedEmptyTree.nodes.contains { $0.axRole == "AXGroup" && $0.focused == true })
     }
 }

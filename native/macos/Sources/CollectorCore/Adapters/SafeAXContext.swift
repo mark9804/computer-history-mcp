@@ -160,6 +160,7 @@ public final class SafeAXContext {
     internal private(set) var inspectedNodes: [AXNodeHandle: AXNodeInfo] = [:]
     internal private(set) var sampledBounds: [AXNodeHandle: (SurfaceBounds, Int64)] = [:]
     internal private(set) var chargedDisplayText: [AXNodeHandle: String] = [:]
+    private var deferredWindowDisplayText: [AXNodeHandle: String] = [:]
     private var maxChargedTextUnits: [AXNodeHandle: Int] = [:]
     private var controlLabels: [AXNodeHandle: (title: String?, description: String?)] = [:]
     internal var initialWindowRect: SurfaceAbsoluteRect?
@@ -233,6 +234,7 @@ public final class SafeAXContext {
         inspectedNodes.removeAll()
         sampledBounds.removeAll()
         chargedDisplayText.removeAll()
+        deferredWindowDisplayText.removeAll()
         maxChargedTextUnits.removeAll()
         controlLabels.removeAll()
     }
@@ -260,6 +262,7 @@ public final class SafeAXContext {
         inspectedNodes.removeAll()
         sampledBounds.removeAll()
         chargedDisplayText.removeAll()
+        deferredWindowDisplayText.removeAll()
         maxChargedTextUnits.removeAll()
         controlLabels.removeAll()
     }
@@ -489,17 +492,31 @@ public final class SafeAXContext {
            !raw.isEmpty,
            !isPrivateUseOnlyText(raw),
            SafeAXDisplayText.allowedRoles.contains(verified.role) {
-            let cap = min(spec.maxNodeTextUnits, budget.remainingTextUnits)
-            if cap > 0,
-               let sliced = boundedUTF16Slice(raw, start: 0, length: min(raw.utf16.count, cap)),
-               !sliced.isEmpty {
-                if budget.consumeText(sliced.utf16.count, requested: cap) {
+            if verified.role == "AXWindow" {
+                // Defer AXWindow display-text budget charging until output retention so
+                // depth-0 window metadata never starves higher-priority content leaves
+                // under tight text budgets or wastes budget in custom adapters that emit
+                // nil root text (e.g. WeChatAdapter / FigmaAdapter).
+                let windowCap = min(spec.maxNodeTextUnits, SafeAXDisplayText.maxWindowDisplayUnits)
+                if windowCap > 0,
+                   let sliced = boundedUTF16Slice(raw, start: 0, length: min(raw.utf16.count, windowCap)),
+                   !sliced.isEmpty {
+                    deferredWindowDisplayText[node] = sliced
                     boundedDisplayText = sliced
-                    chargedDisplayText[node] = sliced
-                    maxChargedTextUnits[node] = max(maxChargedTextUnits[node] ?? 0, sliced.utf16.count)
                 }
-            } else if cap == 0 {
-                extraReasons.insert("text-budget")
+            } else {
+                let cap = min(spec.maxNodeTextUnits, budget.remainingTextUnits)
+                if cap > 0,
+                   let sliced = boundedUTF16Slice(raw, start: 0, length: min(raw.utf16.count, cap)),
+                   !sliced.isEmpty {
+                    if budget.consumeText(sliced.utf16.count, requested: cap) {
+                        boundedDisplayText = sliced
+                        chargedDisplayText[node] = sliced
+                        maxChargedTextUnits[node] = max(maxChargedTextUnits[node] ?? 0, sliced.utf16.count)
+                    }
+                } else if cap == 0 {
+                    extraReasons.insert("text-budget")
+                }
             }
         }
         let safeLabel = SafeAXDisplayText.label(
@@ -951,6 +968,54 @@ public final class SafeAXContext {
         ))
     }
 
+    /// Commits deferred `AXWindow` display-text charges strictly for samples retained
+    /// in the final output, bounding against remaining `ReadBudget` after all content
+    /// leaves and controls have already read their text.
+    internal func commitDeferredWindowDisplayText(
+        for samples: [WeightedSurfaceSample<AXNodeHandle>]
+    ) -> [WeightedSurfaceSample<AXNodeHandle>] {
+        guard !deferredWindowDisplayText.isEmpty else { return samples }
+        return samples.map { sample in
+            guard sample.textRead == nil,
+                  chargedDisplayText[sample.handle] == nil,
+                  let deferred = deferredWindowDisplayText.removeValue(forKey: sample.handle) else {
+                return sample
+            }
+            let cap = min(min(spec.maxNodeTextUnits, SafeAXDisplayText.maxWindowDisplayUnits), budget.remainingTextUnits)
+            var finalText: String? = nil
+            if cap > 0,
+               let sliced = boundedUTF16Slice(deferred, start: 0, length: min(deferred.utf16.count, cap)),
+               !sliced.isEmpty {
+                if budget.consumeText(sliced.utf16.count, requested: cap) {
+                    chargedDisplayText[sample.handle] = sliced
+                    maxChargedTextUnits[sample.handle] = max(maxChargedTextUnits[sample.handle] ?? 0, sliced.utf16.count)
+                    finalText = sliced
+                    if sliced.utf16.count < deferred.utf16.count {
+                        extraReasons.insert("text-budget")
+                    }
+                }
+            } else {
+                extraReasons.insert("text-budget")
+            }
+            let updatedMetadata = WeightedSurfaceMetadata(
+                role: sample.metadata.role,
+                childCount: sample.metadata.childCount,
+                isFocused: sample.metadata.isFocused,
+                observedAtMs: sample.metadata.observedAtMs,
+                isEnabled: sample.metadata.isEnabled,
+                displayText: finalText,
+                bounds: sample.metadata.bounds,
+                subrole: sample.metadata.subrole
+            )
+            return WeightedSurfaceSample(
+                handle: sample.handle,
+                parent: sample.parent,
+                metadata: updatedMetadata,
+                textRead: sample.textRead
+            )
+        }
+    }
+
     /// Returns already-charged display text (such as `AXWebArea` title + URL) or charges
     /// and bounds the node's pre-fetched, security-gated `label` against `ReadBudget`.
     public func displayText(of node: AXNodeHandle, maxUnits: Int? = nil) -> String? {
@@ -958,8 +1023,12 @@ public final class SafeAXContext {
         if let existing = chargedDisplayText[node] {
             return existing
         }
-        guard let raw = inspectedNodes[node]?.label, !raw.isEmpty else { return nil }
-        let cap = min(maxUnits ?? spec.maxNodeTextUnits, budget.remainingTextUnits)
+        let deferred = deferredWindowDisplayText[node]
+        guard let raw = deferred ?? inspectedNodes[node]?.label, !raw.isEmpty else { return nil }
+        let roleCap = inspectedNodes[node]?.role == "AXWindow"
+            ? min(maxUnits ?? spec.maxNodeTextUnits, SafeAXDisplayText.maxWindowDisplayUnits)
+            : (maxUnits ?? spec.maxNodeTextUnits)
+        let cap = min(roleCap, budget.remainingTextUnits)
         guard cap > 0 else {
             extraReasons.insert("text-budget")
             return nil
@@ -970,6 +1039,7 @@ public final class SafeAXContext {
             abort(.boundaryUnverified)
             return nil
         }
+        deferredWindowDisplayText.removeValue(forKey: node)
         chargedDisplayText[node] = sliced
         maxChargedTextUnits[node] = max(maxChargedTextUnits[node] ?? 0, sliced.utf16.count)
         return sliced

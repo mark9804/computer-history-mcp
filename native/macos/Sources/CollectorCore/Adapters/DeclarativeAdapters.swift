@@ -78,7 +78,7 @@ public struct DeclarativeAdapter: AppAdapter, Equatable {
         displayName: GeneratedPolicyCatalog.displayName(forAdapter: "terminal-family", fallback: "Terminals & CLI"),
         matchBundleIds: GeneratedPolicyCatalog.bundleIds(forAdapter: "terminal-family"),
         activation: .none,
-        windowAnchor: .allowTopLevelFallback,
+        windowAnchor: .allowUnfocusedWindow,
         staticTextProbe: .standard,
         preferredRoles: ["AXTextArea", "AXScrollArea", "AXStaticText", "AXTextField"],
         ignoredRoles: ["AXMenuBar", "AXMenu", "AXScrollBar"],

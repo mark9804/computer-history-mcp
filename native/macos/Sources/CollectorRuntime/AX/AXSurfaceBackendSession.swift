@@ -288,6 +288,20 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
         return .ready(element: element, isFocused: isFocused, facts: facts, role: role)
     }
 
+    static func composeNodeDisplayText(
+        role: String,
+        facts: AXMetadataBatch.Snapshot,
+        maxUnits: Int
+    ) -> String? {
+        SafeAXDisplayText.compose(
+            role: role,
+            title: facts.safeTitle,
+            description: facts.safeDescription,
+            url: role == "AXWindow" ? (facts.safeDocument ?? facts.safeURL) : facts.safeURL,
+            maxUnits: maxUnits
+        )
+    }
+
     func inspectBackendNode(_ index: Int, isRoot: Bool) -> AXBackendInspection {
         let element: AXUIElement
         let isFocused: Bool
@@ -332,11 +346,9 @@ final class AXSurfaceBackendSession: AXSurfaceBackend {
             rects.removeValue(forKey: index)
         }
         cacheStaticLabels(for: index, facts: facts)
-        let displayText = SafeAXDisplayText.compose(
+        let displayText = Self.composeNodeDisplayText(
             role: role,
-            title: facts.safeTitle,
-            description: facts.safeDescription,
-            url: role == "AXWindow" ? (facts.safeDocument ?? facts.safeURL) : facts.safeURL,
+            facts: facts,
             maxUnits: provider.adapter.spec.maxNodeTextUnits
         )
         let label = SafeAXDisplayText.label(

@@ -191,7 +191,11 @@ public enum SurfaceCaptureRunner {
             if let failure = context.abortFailure { return .failure(failure) }
             guard !context.budget.textViolated else { return .failure(.boundaryUnverified) }
 
-            payload = .standard(walked.nodes, bounds: context.sampledBounds)
+            let settledNodes = context.commitDeferredWindowDisplayText(for: walked.nodes)
+            if let failure = context.abortFailure { return .failure(failure) }
+            guard !context.budget.textViolated else { return .failure(.boundaryUnverified) }
+
+            payload = .standard(settledNodes, bounds: context.sampledBounds)
             extractionComplete = walked.complete
             reasons.formUnion(walked.reasons.map(\.rawValue))
         }
