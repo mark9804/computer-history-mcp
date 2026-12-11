@@ -565,6 +565,21 @@ final class AXMetadataBatchTests: XCTestCase {
             }),
             .boundaryFailed(status: .malformed, surfaceFailure: .boundaryAXFailed, error: nil)
         )
+
+        // 6. Latching window boundary failure or sensitive window immediately blocks unfocused-window fallback
+        //    so rejected cross-PID / boundary-failed windows never enter resolveUnfocusedWindow().
+        let app = ApplicationIdentity(applicationId: "org.blenderfoundation.blender", processId: 42, processStartTime: "birth")
+        let boundaryProvider = AXFieldProvider(expected: app, timeoutMs: 250)
+        XCTAssertTrue(boundaryProvider.canFallbackToUnfocusedWindow)
+        boundaryProvider.markWindowBoundaryFailed(.boundaryMismatch)
+        XCTAssertTrue(boundaryProvider.isWindowBoundaryFailed)
+        XCTAssertFalse(boundaryProvider.canFallbackToUnfocusedWindow)
+        XCTAssertEqual(boundaryProvider.surfaceFailure, .boundaryMismatch)
+
+        let sensitiveProvider = AXFieldProvider(expected: app, timeoutMs: 250)
+        sensitiveProvider.markSensitiveWindowBlocked()
+        XCTAssertFalse(sensitiveProvider.canFallbackToUnfocusedWindow)
+        XCTAssertEqual(sensitiveProvider.surfaceFailure, .securityExcluded)
     }
 
     func testAXSurfaceBackendSessionComposesDocumentForAXWindowOnlyAndHonorsCapAndSensitivity() {
