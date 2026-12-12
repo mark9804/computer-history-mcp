@@ -78,6 +78,7 @@ export function App() {
   const [dataRoot, setDataRoot] = React.useState('');
   const [stdioLauncher, setStdioLauncher] = React.useState<StdioLauncherSpec | undefined>(undefined);
   const [draftScope, setDraftScope] = React.useState<NormalizedCaptureStartOptions>(() => cloneDefaultScope());
+  const [dismissedOpaqueApps, setDismissedOpaqueApps] = React.useState<string[]>([]);
   const draftTouchedRef = React.useRef(false);
   const draftPlatformRef = React.useRef<string | null>(null);
 
@@ -132,6 +133,7 @@ export function App() {
     setInspectedRecord(null);
     setLayoutResult(null);
     setCursorStack([undefined]);
+    setDismissedOpaqueApps([]);
     draftTouchedRef.current = false;
     draftPlatformRef.current = null;
     lastHistoryWatermarkRef.current = null;
@@ -330,6 +332,74 @@ export function App() {
     });
     return () => loop.stop();
   }, [readyForPolling, autoRefreshMs, pollOnce]);
+
+  const pendingOpaqueApps = React.useMemo(() => {
+    const discovered = status?.collector?.opaqueApplicationIds ?? [];
+    if (discovered.length === 0) return [];
+    const activeVisual = new Set(
+      (status?.activeScope?.visualFallbackApplicationIds ?? []).map((id) => id.toLowerCase()),
+    );
+    const draftVisual = new Set(draftScope.visualFallbackApplicationIds.map((id) => id.toLowerCase()));
+    const dismissed = new Set(dismissedOpaqueApps.map((id) => id.toLowerCase()));
+    return discovered.filter((id) => {
+      const lower = id.toLowerCase();
+      return !activeVisual.has(lower) && !draftVisual.has(lower) && !dismissed.has(lower);
+    });
+  }, [status, draftScope.visualFallbackApplicationIds, dismissedOpaqueApps]);
+
+  const handleAddVisualFallbackApp = React.useCallback(
+    (appId: string) => {
+      const lower = appId.toLowerCase();
+      const nextVisual = draftScope.visualFallbackApplicationIds.some((id) => id.toLowerCase() === lower)
+        ? draftScope.visualFallbackApplicationIds
+        : [...draftScope.visualFallbackApplicationIds, appId];
+      const nextAllowed =
+        draftScope.applicationScope === 'allowlist' &&
+        !draftScope.allowedApplicationIds.some((id) => id.toLowerCase() === lower)
+          ? [...draftScope.allowedApplicationIds, appId]
+          : draftScope.allowedApplicationIds;
+      if (nextVisual.length > 64 || (draftScope.applicationScope === 'allowlist' && nextAllowed.length > 64)) {
+        setNotice({
+          text: t('visualAppsLimitError'),
+          tone: 'warn',
+        });
+        return;
+      }
+      const nextExcluded =
+        draftScope.applicationScope === 'denylist'
+          ? draftScope.excludedApplicationIds.filter((id) => id.toLowerCase() !== lower)
+          : draftScope.excludedApplicationIds;
+      draftTouchedRef.current = true;
+      setDraftScope({
+        ...draftScope,
+        allowedApplicationIds: nextAllowed,
+        excludedApplicationIds: nextExcluded,
+        visualFallbackApplicationIds: nextVisual,
+      });
+      setTab('scope');
+      setNotice({
+        text: `${t('opaqueDiscoveryAddedNotice')}: ${appId}`,
+        tone: 'info',
+      });
+    },
+    [draftScope, t],
+  );
+
+  const handleDismissOpaqueApps = React.useCallback(() => {
+    if (pendingOpaqueApps.length === 0) return;
+    setDismissedOpaqueApps((prev) => {
+      const seen = new Set(prev.map((id) => id.toLowerCase()));
+      const merged = [...prev];
+      for (const appId of pendingOpaqueApps) {
+        const lower = appId.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          merged.push(appId);
+        }
+      }
+      return merged;
+    });
+  }, [pendingOpaqueApps]);
 
   const runAction = async (fn: (isCurrentSession: () => boolean) => Promise<void>) => {
     const sessionEpoch = sessionEpochRef.current;
@@ -635,12 +705,16 @@ export function App() {
                   setPermissions(await api.permissionAction(action));
                 })
               }
+              pendingOpaqueApps={pendingOpaqueApps}
+              onAddVisualFallbackApp={handleAddVisualFallbackApp}
+              onDismissOpaqueApps={handleDismissOpaqueApps}
             />
           </Tabs.Panel>
 
           <Tabs.Panel value="scope">
             <ScopeTab
               status={status}
+              permissions={permissions}
               draft={draftScope}
               busy={busy}
               t={t}
@@ -649,9 +723,32 @@ export function App() {
                 setDraftScope(next);
               }}
               onApplyStart={(next) =>
-                void runAction(async () => {
+                void runAction(async (isCurrentSession) => {
+                  const currentStatus = (await api.getStatus({ includePermissions: false })).status;
+                  if (!isCurrentSession()) return;
+                  if (
+                    currentStatus.state === 'running' ||
+                    currentStatus.state === 'paused' ||
+                    currentStatus.state === 'starting'
+                  ) {
+                    const stoppedStatus = await api.stopCapture();
+                    if (!isCurrentSession()) return;
+                    setStatus(stoppedStatus);
+                    setLastUpdatedAtMs(Date.now());
+                  }
                   const nextStatus = await api.startCapture(next);
+                  if (!isCurrentSession()) return;
+                  draftTouchedRef.current = false;
                   setStatus(nextStatus);
+                  if (nextStatus.activeScope) {
+                    setDraftScope({
+                      ...nextStatus.activeScope,
+                      allowedApplicationIds: [...nextStatus.activeScope.allowedApplicationIds],
+                      excludedApplicationIds: [...nextStatus.activeScope.excludedApplicationIds],
+                      visualFallbackApplicationIds: [...nextStatus.activeScope.visualFallbackApplicationIds],
+                      visualOcrLanguages: [...nextStatus.activeScope.visualOcrLanguages],
+                    });
+                  }
                   setLastUpdatedAtMs(Date.now());
                   setTab('overview');
                 })

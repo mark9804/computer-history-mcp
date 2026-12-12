@@ -37,6 +37,7 @@ function makePermissions(): PermissionStatus {
     platform: 'darwin',
     accessibility: 'granted',
     inputMonitoring: 'granted',
+    screenRecording: 'granted',
     desktopStatus: 'unlocked',
     desktopReason: 'ready',
     checkedAtMs: 1_700_000_000_000,

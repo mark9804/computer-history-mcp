@@ -24,12 +24,14 @@ final class DesktopAssessmentTests: XCTestCase {
         XCTAssertEqual(DesktopAssessment(sessionAvailable: false, onConsole: nil, loginDone: nil, screenLocked: nil).reason, "session-unavailable")
         XCTAssertEqual(DesktopAssessment(sessionAvailable: true, onConsole: false, loginDone: true, screenLocked: false).reason, "console-unavailable")
     }
-    func testPermissionActionIsStrictAndCannotRunCollectorOrRequestScreenRecording() {
+    func testPermissionActionIsStrictAndCannotRunCollector() {
         XCTAssertEqual(PermissionAction.parse(["--permissions", "check"]), .check)
         XCTAssertEqual(PermissionAction.parse(["--permissions", "request-accessibility"]), .requestAccessibility)
         XCTAssertEqual(PermissionAction.parse(["--permissions", "open-accessibility-settings"]), .openAccessibilitySettings)
         XCTAssertEqual(PermissionAction.parse(["--permissions", "request-input-monitoring"]), .requestInputMonitoring)
         XCTAssertEqual(PermissionAction.parse(["--permissions", "open-input-monitoring-settings"]), .openInputMonitoringSettings)
+        XCTAssertEqual(PermissionAction.parse(["--permissions", "request-screen-recording"]), .requestScreenRecording)
+        XCTAssertEqual(PermissionAction.parse(["--permissions", "open-screen-recording-settings"]), .openScreenRecordingSettings)
         for args in [[], ["--permissions"], ["--permissions", "start"], ["--permissions", "screen-recording"], ["--permissions", "check", "extra"], ["--serve", "request-accessibility"]] {
             XCTAssertNil(PermissionAction.parse(args))
         }

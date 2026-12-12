@@ -78,6 +78,8 @@ public enum PermissionAction: String, Codable {
     case openAccessibilitySettings = "open-accessibility-settings"
     case requestInputMonitoring = "request-input-monitoring"
     case openInputMonitoringSettings = "open-input-monitoring-settings"
+    case requestScreenRecording = "request-screen-recording"
+    case openScreenRecordingSettings = "open-screen-recording-settings"
     public static func parse(_ args: [String]) -> PermissionAction? {
         guard args.count == 2, args[0] == "--permissions" else { return nil }
         return PermissionAction(rawValue: args[1])

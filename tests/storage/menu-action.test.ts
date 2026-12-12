@@ -712,6 +712,76 @@ test('MCP history_search/history_status and Admin HTTP API expose menu.action en
       finishExit = resolveExit;
     });
     const send = (msg: WireMessage) => stdout.write(encodeFrame(msg));
+    if (spec.argv[1] === '--permissions') {
+      const isWin = process.platform === 'win32';
+      const stdin = new Writable({
+        write(_chunk, _enc, cb) {
+          cb();
+        },
+        final(cb) {
+          stdout.end(
+            JSON.stringify({
+              version: 1,
+              action: spec.argv[2],
+              accessibility: isWin ? 'not-applicable' : 'granted',
+              desktop: isWin
+                ? {
+                    status: 'unlocked',
+                    reason: 'ready',
+                    sessionAvailable: true,
+                    sessionMatchesProcess: true,
+                    sessionStable: true,
+                    signalsValid: true,
+                    lockTransition: false,
+                    screenLocked: false,
+                    lockSource: 'wts-session',
+                  }
+                : {
+                    status: 'unlocked',
+                    reason: 'ready',
+                    sessionAvailable: true,
+                    onConsole: true,
+                    loginDone: true,
+                    screenLocked: false,
+                    sessionMatchesProcess: true,
+                    sessionStable: true,
+                    signalsValid: true,
+                    lockTransition: false,
+                  },
+              screenRecording: isWin
+                ? 'not-required'
+                : { state: 'granted', promptRequested: false, settingsOpened: false },
+              promptRequested: false,
+              settingsOpened: false,
+              captured: false,
+              inputMonitoring: {
+                state: isWin ? 'not-applicable' : 'granted',
+                promptRequested: false,
+                settingsOpened: false,
+              },
+            }),
+          );
+          stderr.end();
+          finishExit({ exitCode: 0, signal: null });
+          cb();
+        },
+      });
+      return {
+        stdin,
+        stdout,
+        stderr,
+        done,
+        terminate() {
+          stdout.end();
+          stderr.end();
+          finishExit({ exitCode: 0, signal: null });
+        },
+        async waitForExit() {
+          await done;
+          return true;
+        },
+      };
+    }
     const currentStamp = (): Stamp => ({
       captureEpoch,
       foregroundGeneration: 1,

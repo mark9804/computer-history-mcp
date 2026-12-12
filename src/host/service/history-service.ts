@@ -499,6 +499,7 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
         platform,
         accessibility: 'not-applicable',
         inputMonitoring: 'not-applicable',
+        screenRecording: 'not-applicable',
         desktopStatus: 'unknown',
         desktopReason: 'lock-state-unavailable',
         promptRequested: false,
@@ -510,6 +511,7 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
       platform,
       accessibility: 'not-applicable',
       inputMonitoring: 'not-applicable',
+      screenRecording: 'not-applicable',
       desktopStatus: 'unlocked',
       desktopReason: 'ready',
       promptRequested: false,
@@ -644,6 +646,8 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
     openAccessibilitySettings: () => exclusive(() => runPermissionAction('open-accessibility-settings')),
     requestInputMonitoring: () => exclusive(() => runPermissionAction('request-input-monitoring')),
     openInputMonitoringSettings: () => exclusive(() => runPermissionAction('open-input-monitoring-settings')),
+    requestScreenRecording: () => exclusive(() => runPermissionAction('request-screen-recording')),
+    openScreenRecordingSettings: () => exclusive(() => runPermissionAction('open-screen-recording-settings')),
 
     start: (input: CaptureStartOptions) => {
       const epoch = controlEpoch;
@@ -792,6 +796,7 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
         }
         const persistence = await openStore();
         const result = await persistence.forget(requested);
+        collector?.clearOpaqueCandidates();
         reason = 'stopped-after-forget';
         return result;
       });

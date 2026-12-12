@@ -200,6 +200,8 @@ test('Admin REST API enforces admin token separation, validates inputs, and serv
       'open-accessibility',
       'request-input-monitoring',
       'open-input-monitoring',
+      'request-screen-recording',
+      'open-screen-recording',
     ]) {
       const pRes = await fetch(`${srv.baseUrl}/api/permissions/${action}`, {
         method: 'POST',
@@ -558,6 +560,7 @@ test('GET /api/status degrades permission-helper-unavailable to honest unknown P
         platform: string;
         accessibility: string;
         inputMonitoring: string;
+        screenRecording: string;
         desktopStatus: string;
         desktopReason: string;
         promptRequested?: boolean;
@@ -570,6 +573,7 @@ test('GET /api/status degrades permission-helper-unavailable to honest unknown P
     assert.equal(winBody.permissions.platform, 'win32');
     assert.equal(winBody.permissions.accessibility, 'not-applicable');
     assert.equal(winBody.permissions.inputMonitoring, 'not-applicable');
+    assert.equal(winBody.permissions.screenRecording, 'not-applicable');
     assert.equal(winBody.permissions.desktopStatus, 'unknown');
     assert.equal(winBody.permissions.desktopReason, 'permission-helper-unavailable');
     assert.equal(winBody.permissions.promptRequested, false);
@@ -591,6 +595,7 @@ test('GET /api/status degrades permission-helper-unavailable to honest unknown P
     assert.equal(macBody.permissions.platform, 'darwin');
     assert.equal(macBody.permissions.accessibility, 'unknown');
     assert.equal(macBody.permissions.inputMonitoring, 'unknown');
+    assert.equal(macBody.permissions.screenRecording, 'unknown');
     assert.equal(macBody.permissions.desktopStatus, 'unknown');
     assert.equal(macBody.permissions.desktopReason, 'permission-helper-unavailable');
     assert.equal(macBody.permissions.promptRequested, false);

@@ -3,7 +3,7 @@ import AppKit
 import ApplicationServices
 import CollectorCore
 
-private struct InputMonitoringPermission: Encodable {
+private struct OptionalGrantPermission: Encodable {
     let state: String
     let promptRequested: Bool
     let settingsOpened: Bool
@@ -13,16 +13,18 @@ private struct PermissionResponse: Encodable {
     let action: PermissionAction
     let accessibility: String
     let desktop: DesktopAssessment
-    let screenRecording = "not-required"
+    let screenRecording: OptionalGrantPermission
     let promptRequested: Bool
     let settingsOpened: Bool
     let captured = false
-    let inputMonitoring: InputMonitoringPermission
+    let inputMonitoring: OptionalGrantPermission
 }
 
 /// Only reached by the dedicated owner-initiated Host endpoint. No monitor,
 /// owner lock, worker, AX value, screenshot or Keychain operation is created.
 func runPermissionAction(_ action: PermissionAction) -> Int32 {
+    // Initialize CoreGraphics WindowServer connection in headless CLI runs before TCC preflight.
+    _ = CGMainDisplayID()
     let prompt = action == .requestAccessibility
     let trusted: Bool
     if prompt {
@@ -44,10 +46,29 @@ func runPermissionAction(_ action: PermissionAction) -> Int32 {
     if action == .openInputMonitoringSettings {
         inputSettingsOpened = NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")!)
     }
-    let input = InputMonitoringPermission(state: CGPreflightListenEventAccess() ? "granted" : "not-granted",
+    let input = OptionalGrantPermission(state: CGPreflightListenEventAccess() ? "granted" : "not-granted",
         promptRequested: inputPrompt, settingsOpened: inputSettingsOpened)
-    let response = PermissionResponse(action: action, accessibility: trusted ? "granted" : "not-granted",
-        desktop: desktopAssessment(), promptRequested: prompt, settingsOpened: opened, inputMonitoring: input)
+    let screenPrompt = action == .requestScreenRecording
+    // Independent Screen Recording grant for opt-in Layer 1 visual OCR. No pixels are captured here.
+    if screenPrompt { _ = CGRequestScreenCaptureAccess() }
+    var screenSettingsOpened = false
+    if action == .openScreenRecordingSettings {
+        screenSettingsOpened = NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+    }
+    let screenRecording = OptionalGrantPermission(
+        state: CGPreflightScreenCaptureAccess() ? "granted" : "not-granted",
+        promptRequested: screenPrompt,
+        settingsOpened: screenSettingsOpened
+    )
+    let response = PermissionResponse(
+        action: action,
+        accessibility: trusted ? "granted" : "not-granted",
+        desktop: desktopAssessment(),
+        screenRecording: screenRecording,
+        promptRequested: prompt,
+        settingsOpened: opened,
+        inputMonitoring: input
+    )
     guard var data = try? JSONEncoder().encode(response), data.count < 4096 else { return 70 }
     data.append(10)
     do {
