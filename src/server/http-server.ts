@@ -470,6 +470,7 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
               platform: status.platform,
               accessibility: status.platform === 'win32' ? 'not-applicable' : 'unknown',
               inputMonitoring: status.platform === 'win32' ? 'not-applicable' : 'unknown',
+              screenRecording: status.platform === 'win32' ? 'not-applicable' : 'unknown',
               desktopStatus: 'unknown',
               desktopReason: 'permission-helper-unavailable',
               promptRequested: false,
@@ -523,6 +524,12 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
           return;
         case 'open-input-monitoring':
           sendJson(res, 200, await service.openInputMonitoringSettings());
+          return;
+        case 'request-screen-recording':
+          sendJson(res, 200, await service.requestScreenRecording());
+          return;
+        case 'open-screen-recording':
+          sendJson(res, 200, await service.openScreenRecordingSettings());
           return;
         default:
           throw new HttpRouteError(404, 'unknown-permission-action');

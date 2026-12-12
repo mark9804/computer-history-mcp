@@ -1009,6 +1009,7 @@ test(
     assert.equal(permStatus.platform, 'win32');
     assert.equal(permStatus.accessibility, 'not-applicable');
     assert.equal(permStatus.inputMonitoring, 'not-applicable');
+    assert.equal(permStatus.screenRecording, 'not-applicable');
     assert.equal(permStatus.desktopStatus, 'unlocked');
     assert.equal(permStatus.desktopReason, 'ready');
     assert.equal(permStatus.promptRequested, false);
@@ -1020,11 +1021,14 @@ test(
       () => service.openAccessibilitySettings(),
       () => service.requestInputMonitoring(),
       () => service.openInputMonitoringSettings(),
+      () => service.requestScreenRecording(),
+      () => service.openScreenRecordingSettings(),
     ]) {
       const res = await action();
       assert.equal(res.platform, 'win32');
       assert.equal(res.accessibility, 'not-applicable');
       assert.equal(res.inputMonitoring, 'not-applicable');
+      assert.equal(res.screenRecording, 'not-applicable');
       assert.equal(res.desktopStatus, 'unknown');
       assert.equal(res.desktopReason, 'lock-state-unavailable');
       assert.equal(res.promptRequested, false);

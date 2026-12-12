@@ -9,7 +9,7 @@ import type { SpawnManaged, SpawnSpec } from '../../src/host/collectors/process.
 import { createPermissionActions, parsePermissionReport, toPermissionStatus } from '../../src/host/service/permissions.ts';
 import type { PermissionAction } from '../../src/host/service/permissions.ts';
 import type { TestContext } from 'node:test';
-const report = (action: PermissionAction) => ({ version: 1, action, accessibility: 'not-granted', desktop: { status: 'unknown', reason: 'lock-state-unavailable', sessionAvailable: true, onConsole: true, loginDone: true }, screenRecording: 'not-required', promptRequested: action === 'request-accessibility', settingsOpened: action === 'open-accessibility-settings', captured: false, inputMonitoring: { state: 'not-granted', promptRequested: action === 'request-input-monitoring', settingsOpened: action === 'open-input-monitoring-settings' } });
+const report = (action: PermissionAction) => ({ version: 1, action, accessibility: 'not-granted', desktop: { status: 'unknown', reason: 'lock-state-unavailable', sessionAvailable: true, onConsole: true, loginDone: true }, screenRecording: { state: 'not-granted', promptRequested: action === 'request-screen-recording', settingsOpened: action === 'open-screen-recording-settings' }, promptRequested: action === 'request-accessibility', settingsOpened: action === 'open-accessibility-settings', captured: false, inputMonitoring: { state: 'not-granted', promptRequested: action === 'request-input-monitoring', settingsOpened: action === 'open-input-monitoring-settings' } });
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value));
 test('permission DTO validation rejects coercible non-string enums',()=>{
   const base=report('check');
@@ -17,6 +17,7 @@ test('permission DTO validation rejects coercible non-string enums',()=>{
     for(const value of [
       {...base,accessibility:['granted']},
       {...base,inputMonitoring:{...base.inputMonitoring,state:['granted']}},
+      {...base,screenRecording:{...base.screenRecording,state:['granted']}},
       {...base,desktop:{...base.desktop,status:['unknown']}},
       {...base,desktop:{...base.desktop,reason:['lock-state-unavailable']}},
       {...base,desktop:{...base.desktop,lockSource:['unknown']}},
@@ -48,6 +49,26 @@ test('Input Monitoring is checked and requested independently from Accessibility
   assert.throws(()=>parsePermissionReport(encode({...value,inputMonitoring:{...value.inputMonitoring,pressedKey:'private'}}),'check','darwin'),/permission-response-invalid/);
   const settings={...value,action:'open-input-monitoring-settings',inputMonitoring:{state:'not-granted',promptRequested:false,settingsOpened:true}};
   assert.equal(parsePermissionReport(encode(settings),'open-input-monitoring-settings','darwin').settingsOpened,false);
+});
+test('Screen Recording is checked and requested independently on macOS without capturing pixels',()=>{
+  const value={...report('check'),screenRecording:{state:'granted',promptRequested:false,settingsOpened:false}};
+  const parsed=parsePermissionReport(encode(value),'check','darwin');
+  assert.deepEqual(parsed.screenRecording,{state:'granted',promptRequested:false,settingsOpened:false});
+  assert.equal(toPermissionStatus({...parsed,checkedAt:42},'darwin').screenRecording,'granted');
+  const request={...report('request-screen-recording'),screenRecording:{state:'not-granted',promptRequested:true,settingsOpened:false}};
+  const parsedReq=parsePermissionReport(encode(request),'request-screen-recording','darwin');
+  assert.equal(parsedReq.promptRequested,false);
+  assert.equal(parsedReq.inputMonitoring?.promptRequested,false);
+  assert.equal(typeof parsedReq.screenRecording==='object' && parsedReq.screenRecording.promptRequested,true);
+  assert.equal(toPermissionStatus({...parsedReq,checkedAt:43},'darwin').promptRequested,true);
+  assert.throws(()=>parsePermissionReport(encode({...request,promptRequested:true}),'request-screen-recording','darwin'),/permission-response-invalid/);
+  assert.throws(()=>parsePermissionReport(encode({...value,screenRecording:'not-required'}),'check','darwin'),/permission-response-invalid/);
+  assert.throws(()=>parsePermissionReport(encode({...value,screenRecording:{state:'not-applicable',promptRequested:false,settingsOpened:false}}),'check','darwin'),/permission-response-invalid/);
+  assert.throws(()=>parsePermissionReport(encode({...value,screenRecording:{state:'granted',promptRequested:false,settingsOpened:false,pixels:'secret'}}),'check','darwin'),/permission-response-invalid/);
+  const settings={...report('open-screen-recording-settings'),screenRecording:{state:'not-granted',promptRequested:false,settingsOpened:true}};
+  const parsedSettings=parsePermissionReport(encode(settings),'open-screen-recording-settings','darwin');
+  assert.equal(parsedSettings.settingsOpened,false);
+  assert.equal(toPermissionStatus({...parsedSettings,checkedAt:44},'darwin').settingsOpened,true);
 });
 test('console compatibility result requires independently verified session and no positive lock or transition', () => {
   const desktop = { status: 'unlocked', reason: 'ready-console-compat', sessionAvailable: true, onConsole: true, loginDone: true, consoleLocked: false, registrySessionMatched: true, sessionMatchesProcess: true, sessionStable: true, signalsValid: true, lockTransition: false, lockSource: 'io-console-compat' };
@@ -109,6 +130,7 @@ test('Windows wts-session and win32-desktop permission DTOs validate unlocked, l
     assert.equal(status.platform, 'win32');
     assert.equal(status.accessibility, 'not-applicable');
     assert.equal(status.inputMonitoring, 'not-applicable');
+    assert.equal(status.screenRecording, 'not-applicable');
     assert.equal(status.desktopStatus, 'unlocked');
     assert.equal(status.desktopReason, 'ready');
 
@@ -175,6 +197,8 @@ test('platform-scoped permission DTO validation rejects cross-platform enums and
   for (const invalidDarwin of [
     { ...macBase, accessibility: 'not-applicable' },
     { ...macBase, inputMonitoring: { ...macBase.inputMonitoring, state: 'not-applicable' } },
+    { ...macBase, screenRecording: 'not-required' },
+    { ...macBase, screenRecording: { ...macBase.screenRecording, state: 'not-applicable' } },
     { ...macBase, desktop: { ...macBase.desktop, lockSource: 'wts-session' } },
     { ...macBase, desktop: { ...macBase.desktop, lockSource: 'win32-desktop' } },
     {
@@ -259,14 +283,22 @@ test('permission actions are inert until perform, fixed argv, no collection and 
   };
   const service = createPermissionActions({ executable: f.executable, spawn, platform: process.platform }); t.after(() => service.close());
   assert.equal(calls.length, 0);
-  for (const action of ['check', 'request-accessibility', 'open-accessibility-settings', 'request-input-monitoring', 'open-input-monitoring-settings'] as const) {
+  for (const action of [
+    'check',
+    'request-accessibility',
+    'open-accessibility-settings',
+    'request-input-monitoring',
+    'open-input-monitoring-settings',
+    'request-screen-recording',
+    'open-screen-recording-settings',
+  ] as const) {
     const result = await service.perform(action, new AbortController().signal);
     assert.equal(result.captured, false); assert.equal(result.helperPath, f.executable);
     assert.deepEqual(calls.at(-1)!.argv, [f.executable, '--permissions', action]);
   }
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 7);
   await assert.rejects(service.perform('check', AbortSignal.abort()), /permission-action-cancelled/);
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 7);
 });
 
 test('createPermissionActions enforces platform-scoped DTO rules for both win32 and darwin', supportedPlatform, async (t) => {

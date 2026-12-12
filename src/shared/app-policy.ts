@@ -4,7 +4,7 @@ import {
   type NormalizedCaptureStartOptions,
   type VisualOcrLanguage,
 } from './api-types.ts';
-import type { CapturePolicy } from './protocol/generated.ts';
+import type { CapturePolicy, Observation } from './protocol/generated.ts';
 import {
   BROWSER_APPLICATION_FAMILIES,
   BUILT_IN_ADAPTERS,
@@ -106,6 +106,122 @@ export function isBrowserApplicationId(id: string): boolean {
 }
 
 export const knownBrowser = isBrowserApplicationId;
+
+export const MAX_OPAQUE_DISCOVERY_APPS = 16;
+
+const OPAQUE_MIN_WINDOW_WIDTH_PT = 200;
+const OPAQUE_MIN_WINDOW_HEIGHT_PT = 150;
+const OPAQUE_MAX_TITLEBAR_TEXT_Y_PT = 44;
+const BENIGN_OPAQUE_MISSING_REASONS: ReadonlySet<string> = new Set([
+  'bounded-ax-tree',
+  'tree-role-unsupported',
+]);
+
+export function hasDedicatedBuiltInAdapter(id: string): boolean {
+  return BUILT_IN_ADAPTERS.some(
+    (adapter) =>
+      adapter.mode !== 'fallback' &&
+      adapter.bundleIds.some((bundleId) => applicationFamilyMatches(id, bundleId)),
+  );
+}
+
+/**
+ * Pure structural & privacy-gate predicate detecting whether an admitted
+ * AX/UIA full-window snapshot comes from an opaque GPU-rendered application
+ * eligible for opt-in Layer 1 visual OCR discovery. Mirrors
+ * `OpaqueSurfaceClassifier` on macOS without extending Wire v1 or touching pixels.
+ */
+export function isOpaqueWindowDiscoveryCandidate(
+  observation: Observation,
+  policy: Pick<
+    CapturePolicy,
+    | 'enabled'
+    | 'allowedApplicationIds'
+    | 'applicationScope'
+    | 'excludedApplicationIds'
+    | 'allowBrowserContent'
+    | 'visualFallbackApplicationIds'
+  >,
+): string | null {
+  if (observation.target.kind !== 'resolved') return null;
+  if (observation.payload.kind !== 'surface.snapshot') return null;
+  const snap = observation.payload;
+  if (
+    (snap.source !== 'ax.tree' && snap.source !== 'uia.tree') ||
+    snap.scope !== 'window' ||
+    snap.mode !== 'full' ||
+    snap.gate.privateState !== 'normal'
+  ) {
+    return null;
+  }
+
+  const appId = observation.target.identity.applicationId;
+  if (
+    !validApplicationId(appId) ||
+    mandatoryApplicationDenied(appId) ||
+    isSystemUiApplicationId(appId) ||
+    isBrowserApplicationId(appId) ||
+    hasDedicatedBuiltInAdapter(appId) ||
+    !applicationAllowed(policy, appId)
+  ) {
+    return null;
+  }
+  const lower = appId.toLowerCase();
+  if ((policy.visualFallbackApplicationIds ?? []).some((id) => id.toLowerCase() === lower)) {
+    return null;
+  }
+
+  const windowSize = snap.geometry?.windowSize;
+  if (
+    !windowSize ||
+    !Number.isFinite(windowSize.width) ||
+    !Number.isFinite(windowSize.height) ||
+    windowSize.width < OPAQUE_MIN_WINDOW_WIDTH_PT ||
+    windowSize.height < OPAQUE_MIN_WINDOW_HEIGHT_PT
+  ) {
+    return null;
+  }
+
+  if (
+    snap.coverage.truncated === true ||
+    !snap.coverage.missingReasons.every((reason) => BENIGN_OPAQUE_MISSING_REASONS.has(reason))
+  ) {
+    return null;
+  }
+
+  const nodes = snap.nodes;
+  if (nodes.length === 0 || nodes.some((node) => node.focused === true)) {
+    return null;
+  }
+  const isWindowNode = (node: (typeof nodes)[number]): boolean =>
+    node.axRole === 'AXWindow';
+  const rootWindow =
+    nodes.find((node) => node.parentId === undefined && isWindowNode(node)) ??
+    (nodes[0] && isWindowNode(nodes[0]) ? nodes[0] : undefined);
+  if (!rootWindow) {
+    return null;
+  }
+  const rootText = rootWindow.text?.trim() ?? '';
+
+  for (const node of nodes) {
+    if (node.id === rootWindow.id) continue;
+    const trimmed = node.text?.trim() ?? '';
+    if (trimmed.length === 0) continue;
+
+    // Exclude standard titlebar duplicate static text mirroring the window title.
+    if (
+      (node.axRole === 'AXStaticText' || (node.axRole === undefined && node.role === 'text')) &&
+      (node.bounds === undefined || node.bounds.y <= OPAQUE_MAX_TITLEBAR_TEXT_Y_PT) &&
+      rootText.length > 0 &&
+      (rootText === trimmed || rootText.startsWith(`${trimmed} (`))
+    ) {
+      continue;
+    }
+    return null;
+  }
+
+  return appId;
+}
 
 export function applicationAllowed(
   policy: Pick<

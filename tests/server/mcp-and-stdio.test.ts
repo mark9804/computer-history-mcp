@@ -166,9 +166,58 @@ test('MCP HTTP endpoint enforces client lease scopes, protocol versions, and imm
     const statusPayload = JSON.parse(statusCall.result.content[0]?.text ?? '{}') as {
       state: string;
       safetyNote: string;
+      permissions?: {
+        accessibility: string;
+        inputMonitoring: string;
+        screenRecording: string;
+        desktopStatus: string;
+      };
     };
     assert.equal(statusPayload.state, 'running');
     assert.equal(statusPayload.safetyNote, UNTRUSTED_EVIDENCE_NOTE);
+    assert.equal(statusPayload.permissions?.screenRecording, 'granted');
+    assert.equal(statusPayload.permissions?.accessibility, 'granted');
+    assert.equal(statusPayload.permissions?.inputMonitoring, 'granted');
+
+    // Second immediate history_status call hits the per-handler TTL cache without re-invoking checkPermissions.
+    const permChecksAfterFirst = mockService.calls.filter((c) => c === 'checkPermissions').length;
+    assert.equal(permChecksAfterFirst, 1);
+    const cachedStatusCall = (await (
+      await mcpPost(srv.mcpUrl, readOnly.token, {
+        jsonrpc: '2.0',
+        id: 201,
+        method: 'tools/call',
+        params: { name: 'history_status', arguments: {} },
+      })
+    ).json()) as { result: { content: Array<{ text: string }> } };
+    const cachedStatusPayload = JSON.parse(cachedStatusCall.result.content[0]?.text ?? '{}') as {
+      permissions?: { screenRecording: string };
+    };
+    assert.equal(cachedStatusPayload.permissions?.screenRecording, 'granted');
+    assert.equal(mockService.calls.filter((c) => c === 'checkPermissions').length, 1);
+
+    // Explicit includePermissions: false omits the permissions block.
+    const noPermStatusCall = (await (
+      await mcpPost(srv.mcpUrl, readOnly.token, {
+        jsonrpc: '2.0',
+        id: 202,
+        method: 'tools/call',
+        params: { name: 'history_status', arguments: { includePermissions: false } },
+      })
+    ).json()) as { result: { content: Array<{ text: string }> } };
+    const noPermPayload = JSON.parse(noPermStatusCall.result.content[0]?.text ?? '{}') as Record<string, unknown>;
+    assert.equal('permissions' in noPermPayload, false);
+
+    // Non-boolean includePermissions must be rejected with JSON-RPC -32602.
+    const badIncludePerm = (await (
+      await mcpPost(srv.mcpUrl, readOnly.token, {
+        jsonrpc: '2.0',
+        id: 203,
+        method: 'tools/call',
+        params: { name: 'history_status', arguments: { includePermissions: 'yes' } },
+      })
+    ).json()) as { error?: { code: number } };
+    assert.equal(badIncludePerm.error?.code, -32602);
 
     const searchCall = (await (
       await mcpPost(srv.mcpUrl, readOnly.token, {
@@ -1080,5 +1129,160 @@ test('CLI serve supervisor respawns worker on exit code 75 and forwards SIGTERM 
       child.kill('SIGKILL');
     }
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('MCP history_status coalesces concurrent permission checks, sanitizes error codes, and never blocks on storageInitProgress', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chmcp-mcp-perm-hardening-'));
+  const authStore = await AuthStore.open({ dataDir: dir });
+  const baseService = createMockHistoryService(dir);
+  await baseService.initializeKey();
+
+  let initializing = false;
+  let permCheckCount = 0;
+  let permBehavior: 'slow-ok' | 'unsafe-code' | 'sync-throw' | 'timeout-code' = 'slow-ok';
+  let releaseSlowCheck: (() => void) | null = null;
+
+  const customService = {
+    ...baseService,
+    async status() {
+      const base = await baseService.status();
+      if (initializing) {
+        return {
+          ...base,
+          storageInitProgress: {
+            phase: 'loading' as const,
+            segmentsLoaded: 1,
+            segmentsTotal: 4,
+            bytesLoaded: 1024,
+            bytesTotal: 4096,
+          },
+        };
+      }
+      return base;
+    },
+    checkPermissions() {
+      permCheckCount += 1;
+      if (permBehavior === 'sync-throw') {
+        const err = new Error('sync boom') as Error & { code?: string };
+        err.code = 'RAW_LEAK:/private/secret';
+        throw err;
+      }
+      if (permBehavior === 'unsafe-code') {
+        const err = new Error('unsafe') as Error & { code?: string };
+        err.code = 'ENOENT:/Users/alice/secret';
+        return Promise.reject(err);
+      }
+      if (permBehavior === 'timeout-code') {
+        const err = new Error('timed out') as Error & { code?: string };
+        err.code = 'permission-action-timeout';
+        return Promise.reject(err);
+      }
+      return new Promise<Awaited<ReturnType<typeof baseService.checkPermissions>>>((resolveCheck) => {
+        releaseSlowCheck = () => {
+          void baseService.checkPermissions().then(resolveCheck);
+        };
+      });
+    },
+  };
+
+  const srv = await startHttpServer({
+    dataDir: dir,
+    port: 0,
+    authStore,
+    service: customService,
+  });
+
+  try {
+    const { token } = await authStore.createLease({ label: 'perm-test', scopes: ['read'], ttlMs: null });
+    const callStatus = async (id: number) => {
+      const res = await mcpPost(srv.mcpUrl, token, {
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'history_status', arguments: {} },
+      });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { result: { content: Array<{ text: string }> } };
+      return JSON.parse(body.result.content[0]?.text ?? '{}') as {
+        permissions?: {
+          accessibility: string;
+          screenRecording: string;
+          desktopStatus: string;
+          desktopReason: string;
+        };
+      };
+    };
+
+    // 1. storageInitProgress active with cold cache returns honest 'storage-initializing' without invoking checkPermissions.
+    initializing = true;
+    const initPayload = await callStatus(1);
+    assert.equal(permCheckCount, 0);
+    assert.equal(initPayload.permissions?.desktopReason, 'storage-initializing');
+    assert.equal(initPayload.permissions?.screenRecording, 'unknown');
+
+    // 2. Concurrent history_status calls coalesce into a single in-flight checkPermissions call.
+    initializing = false;
+    const p1 = callStatus(2);
+    const p2 = callStatus(3);
+    for (let i = 0; i < 20 && !releaseSlowCheck; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(permCheckCount, 1);
+    releaseSlowCheck!();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(permCheckCount, 1);
+    assert.equal(r1.permissions?.screenRecording, 'granted');
+    assert.equal(r2.permissions?.screenRecording, 'granted');
+
+    // 3. Separate handler instance verifies unsafe error.code sanitization and synchronous throws.
+    for (const [behavior, expectedReason] of [
+      ['unsafe-code', 'permission-helper-unavailable'],
+      ['sync-throw', 'permission-helper-unavailable'],
+      ['timeout-code', 'permission-action-timeout'],
+    ] as const) {
+      permBehavior = behavior;
+      const errSrv = await startHttpServer({
+        dataDir: dir,
+        port: 0,
+        authStore,
+        service: customService,
+      });
+      try {
+        const res = await mcpPost(errSrv.mcpUrl, token, {
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'tools/call',
+          params: { name: 'history_status', arguments: {} },
+        });
+        assert.equal(res.status, 200);
+        const body = (await res.json()) as { result: { content: Array<{ text: string }> } };
+        const parsed = JSON.parse(body.result.content[0]?.text ?? '{}') as {
+          permissions?: { desktopReason: string; screenRecording: string };
+        };
+        assert.equal(parsed.permissions?.desktopReason, expectedReason);
+        assert.equal(parsed.permissions?.screenRecording, 'unknown');
+
+        // During storageInitializing, a degraded error cache must NOT be reused instead of 'storage-initializing'.
+        initializing = true;
+        const initRes = await mcpPost(errSrv.mcpUrl, token, {
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/call',
+          params: { name: 'history_status', arguments: {} },
+        });
+        const initBody = (await initRes.json()) as { result: { content: Array<{ text: string }> } };
+        const initParsed = JSON.parse(initBody.result.content[0]?.text ?? '{}') as {
+          permissions?: { desktopReason: string };
+        };
+        assert.equal(initParsed.permissions?.desktopReason, 'storage-initializing');
+        initializing = false;
+      } finally {
+        await errSrv.close();
+      }
+    }
+  } finally {
+    await srv.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });

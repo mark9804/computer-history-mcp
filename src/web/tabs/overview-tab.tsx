@@ -29,8 +29,17 @@ type OverviewTabProps = {
   onReloadCollector: () => void;
   onRecheckPermissions: () => void;
   onPermissionAction: (
-    action: 'request-accessibility' | 'open-accessibility' | 'request-input-monitoring' | 'open-input-monitoring',
+    action:
+      | 'request-accessibility'
+      | 'open-accessibility'
+      | 'request-input-monitoring'
+      | 'open-input-monitoring'
+      | 'request-screen-recording'
+      | 'open-screen-recording',
   ) => void;
+  pendingOpaqueApps?: readonly string[];
+  onAddVisualFallbackApp?: (appId: string) => void;
+  onDismissOpaqueApps?: () => void;
 };
 
 const STATE_KEY: Record<ServiceLifecycleState, MessageKey> = {
@@ -92,10 +101,20 @@ export function OverviewTab({
   onReloadCollector,
   onRecheckPermissions,
   onPermissionAction,
+  pendingOpaqueApps,
+  onAddVisualFallbackApp,
+  onDismissOpaqueApps,
 }: OverviewTabProps) {
   const storage = status.storage;
   const collector = status.collector;
   const isMac = permissions.platform === 'darwin' || status.platform === 'darwin';
+  const hasConfiguredVisualApps = (status.activeScope?.visualFallbackApplicationIds?.length ?? 0) > 0;
+  const screenRecordingTone: 'ok' | 'warn' | 'idle' =
+    permissions.screenRecording === 'granted'
+      ? 'ok'
+      : isMac && permissions.screenRecording !== 'not-applicable' && hasConfiguredVisualApps
+        ? 'warn'
+        : 'idle';
   const activeInitProgress = initializingKey
     ? initProgress ?? INITIAL_KEY_PROGRESS
     : status.storageInitProgress ?? null;
@@ -103,6 +122,29 @@ export function OverviewTab({
 
   return (
     <div>
+      {pendingOpaqueApps && pendingOpaqueApps.length > 0 ? (
+        <div className="chmcp-banner" role="status" data-testid="opaque-discovery-banner">
+          <div>
+            <div>{t('opaqueDiscoveryNotice')}</div>
+            <div className="chmcp-actions" style={{ marginTop: 8 }}>
+              {pendingOpaqueApps.map((appId) => (
+                <Button
+                  key={appId}
+                  disabled={busy}
+                  onClick={() => onAddVisualFallbackApp?.(appId)}
+                >
+                  {t('opaqueDiscoveryAddBtn')}: <span className="chmcp-mono">{appId}</span>
+                </Button>
+              ))}
+            </div>
+          </div>
+          {onDismissOpaqueApps ? (
+            <Button variant="ghost" disabled={busy} onClick={onDismissOpaqueApps}>
+              {t('dismiss')}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
       <div className="chmcp-grid-2">
         <section className="chmcp-card">
           <div className="chmcp-card-header">
@@ -239,6 +281,18 @@ export function OverviewTab({
               </dd>
             </div>
             <div>
+              <dt>{t('permScreenRecording')}</dt>
+              <dd>
+                <span className="chmcp-badge">
+                  <span
+                    className="chmcp-dot"
+                    data-tone={screenRecordingTone}
+                  />
+                  {t(PERM_KEY[permissions.screenRecording])}
+                </span>
+              </dd>
+            </div>
+            <div>
               <dt>{t('desktopStateLabel')}</dt>
               <dd>{t(DESKTOP_KEY[permissions.desktopStatus])}</dd>
             </div>
@@ -257,6 +311,12 @@ export function OverviewTab({
               </Button>
               <Button disabled={busy} onClick={() => onPermissionAction('open-input-monitoring')}>
                 {t('permInputMonitoring')}: {t('openSystemSettings')}
+              </Button>
+              <Button disabled={busy} onClick={() => onPermissionAction('request-screen-recording')}>
+                {t('permScreenRecording')}: {t('requestPermission')}
+              </Button>
+              <Button disabled={busy} onClick={() => onPermissionAction('open-screen-recording')}>
+                {t('permScreenRecording')}: {t('openSystemSettings')}
               </Button>
             </div>
           ) : null}

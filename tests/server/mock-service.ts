@@ -99,6 +99,7 @@ export function createMockHistoryService(dataRoot: string): MockHistoryService {
     platform: 'darwin',
     accessibility: 'granted',
     inputMonitoring: 'granted',
+    screenRecording: 'granted',
     desktopStatus: 'unlocked',
     desktopReason: 'ready',
     checkedAtMs: 1_700_000_000_000,
@@ -201,6 +202,18 @@ export function createMockHistoryService(dataRoot: string): MockHistoryService {
 
     async openInputMonitoringSettings(): Promise<PermissionStatus> {
       calls.push('openInputMonitoringSettings');
+      permissions = { ...permissions, settingsOpened: true };
+      return { ...permissions };
+    },
+
+    async requestScreenRecording(): Promise<PermissionStatus> {
+      calls.push('requestScreenRecording');
+      permissions = { ...permissions, promptRequested: true };
+      return { ...permissions };
+    },
+
+    async openScreenRecordingSettings(): Promise<PermissionStatus> {
+      calls.push('openScreenRecordingSettings');
       permissions = { ...permissions, settingsOpened: true };
       return { ...permissions };
     },

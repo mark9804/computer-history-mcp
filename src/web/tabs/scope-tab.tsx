@@ -1,16 +1,29 @@
 import * as React from 'react';
-import type { AdapterMode, AdapterSummary, NormalizedCaptureStartOptions, ServiceStatus } from '../../shared/api-types.ts';
+import type {
+  AdapterMode,
+  AdapterSummary,
+  NormalizedCaptureStartOptions,
+  PermissionStatus,
+  ServiceStatus,
+  VisualOcrLanguage,
+} from '../../shared/api-types.ts';
 import {
+  applicationAllowed,
   BUILT_IN_ADAPTERS,
   defaultCaptureStartOptions,
+  isBrowserApplicationId,
+  isSystemUiApplicationId,
   MANDATORY_EXCLUDED_APPLICATION_IDS,
+  mandatoryApplicationDenied,
+  SUPPORTED_VISUAL_OCR_LANGUAGES,
   validApplicationId,
 } from '../../shared/app-policy.ts';
 import type { MessageKey, Translate } from '../i18n.ts';
-import { Button, ChoiceCards, CollapsibleSection, Field, Input, Textarea, Toggle } from '../ui.tsx';
+import { Button, Checkbox, ChoiceCards, CollapsibleSection, Field, Input, Textarea, Toggle } from '../ui.tsx';
 
 type ScopeTabProps = {
   status: ServiceStatus;
+  permissions?: PermissionStatus | null;
   draft: NormalizedCaptureStartOptions;
   onChangeDraft: (next: NormalizedCaptureStartOptions) => void;
   onApplyStart: (next: NormalizedCaptureStartOptions) => void;
@@ -24,11 +37,72 @@ const ADAPTER_MODE_KEY: Record<AdapterMode, MessageKey> = {
   fallback: 'adapterMode_fallback',
 };
 
-export function ScopeTab({ status, draft, onChangeDraft, onApplyStart, busy, t }: ScopeTabProps) {
+const OCR_LANG_KEY: Record<VisualOcrLanguage, MessageKey> = {
+  'en-US': 'ocrLang_en_US',
+  'zh-Hans': 'ocrLang_zh_Hans',
+  'zh-Hant': 'ocrLang_zh_Hant',
+  'ja-JP': 'ocrLang_ja_JP',
+  'ko-KR': 'ocrLang_ko_KR',
+};
+
+function dedupeBundleIds(lines: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of lines) {
+    const lower = id.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function parseBundleLines(raw: string): string[] {
+  const lines = raw
+    .split(/[\r\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return dedupeBundleIds(lines);
+}
+
+function sameIdList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function ScopeTab({ status, permissions, draft, onChangeDraft, onApplyStart, busy, t }: ScopeTabProps) {
   const [bundleText, setBundleText] = React.useState<string>(() =>
     (draft.applicationScope === 'allowlist' ? draft.allowedApplicationIds : draft.excludedApplicationIds).join('\n'),
   );
   const [bundleError, setBundleError] = React.useState<string | undefined>(undefined);
+  const [visualText, setVisualText] = React.useState<string>(() => draft.visualFallbackApplicationIds.join('\n'));
+  const [visualError, setVisualError] = React.useState<string | undefined>(undefined);
+
+  const bundleStateRef = React.useRef({ text: bundleText, error: bundleError });
+  bundleStateRef.current = { text: bundleText, error: bundleError };
+  const visualStateRef = React.useRef({ text: visualText, error: visualError });
+  visualStateRef.current = { text: visualText, error: visualError };
+
+  const activeFilterIds =
+    draft.applicationScope === 'allowlist' ? draft.allowedApplicationIds : draft.excludedApplicationIds;
+
+  React.useEffect(() => {
+    const { text, error } = bundleStateRef.current;
+    if (!error && !sameIdList(parseBundleLines(text), activeFilterIds)) {
+      setBundleText(activeFilterIds.join('\n'));
+    }
+  }, [activeFilterIds]);
+
+  React.useEffect(() => {
+    const { text, error } = visualStateRef.current;
+    if (!error && !sameIdList(parseBundleLines(text), draft.visualFallbackApplicationIds)) {
+      setVisualText(draft.visualFallbackApplicationIds.join('\n'));
+    }
+  }, [draft.visualFallbackApplicationIds]);
 
   const syncMode = (mode: 'denylist' | 'allowlist') => {
     const list = mode === 'allowlist' ? draft.allowedApplicationIds : draft.excludedApplicationIds;
@@ -47,17 +121,108 @@ export function ScopeTab({ status, draft, onChangeDraft, onApplyStart, busy, t }
       .split(/[\r\n,]+/)
       .map((s) => s.trim())
       .filter(Boolean);
+    if (lines.length > 64) {
+      setBundleError(t('visualAppsLimitError'));
+      return;
+    }
     const invalid = lines.find((id) => !validApplicationId(id));
     if (invalid) {
       setBundleError(`${t('invalidBundleIdError')}: ${invalid}`);
       return;
     }
     setBundleError(undefined);
-    const deduped = [...new Map(lines.map((id) => [id.toLowerCase(), id])).values()];
+    const deduped = dedupeBundleIds(lines);
     if (draft.applicationScope === 'allowlist') {
       onChangeDraft({ ...draft, allowedApplicationIds: deduped });
     } else {
       onChangeDraft({ ...draft, excludedApplicationIds: deduped });
+    }
+  };
+
+  const handleVisualTextChange = (raw: string) => {
+    setVisualText(raw);
+    const lines = raw
+      .split(/[\r\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (lines.length > 64) {
+      setVisualError(t('visualAppsLimitError'));
+      return;
+    }
+    for (const id of lines) {
+      if (!validApplicationId(id)) {
+        setVisualError(`${t('invalidBundleIdError')}: ${id}`);
+        return;
+      }
+      if (mandatoryApplicationDenied(id)) {
+        setVisualError(`${t('visualAppsForbiddenMandatoryError')}: ${id}`);
+        return;
+      }
+      if (isSystemUiApplicationId(id)) {
+        setVisualError(`${t('visualAppsForbiddenSystemUiError')}: ${id}`);
+        return;
+      }
+      if (isBrowserApplicationId(id)) {
+        setVisualError(`${t('visualAppsForbiddenBrowserError')}: ${id}`);
+        return;
+      }
+    }
+    setVisualError(undefined);
+    const deduped = dedupeBundleIds(lines);
+    onChangeDraft({ ...draft, visualFallbackApplicationIds: deduped });
+  };
+
+  const handleQuickAddVisualApp = (appId: string) => {
+    const lower = appId.toLowerCase();
+    const nextVisual = draft.visualFallbackApplicationIds.some((id) => id.toLowerCase() === lower)
+      ? draft.visualFallbackApplicationIds
+      : [...draft.visualFallbackApplicationIds, appId];
+    if (nextVisual.length > 64) {
+      setVisualError(t('visualAppsLimitError'));
+      return;
+    }
+    const nextAllowed =
+      draft.applicationScope === 'allowlist' &&
+      !draft.allowedApplicationIds.some((id) => id.toLowerCase() === lower)
+        ? [...draft.allowedApplicationIds, appId]
+        : draft.allowedApplicationIds;
+    if (draft.applicationScope === 'allowlist' && nextAllowed.length > 64) {
+      setBundleError(t('visualAppsLimitError'));
+      return;
+    }
+    const nextExcluded =
+      draft.applicationScope === 'denylist'
+        ? draft.excludedApplicationIds.filter((id) => id.toLowerCase() !== lower)
+        : draft.excludedApplicationIds;
+    setVisualError(undefined);
+    setVisualText(nextVisual.join('\n'));
+    if (draft.applicationScope === 'allowlist' && !sameIdList(nextAllowed, draft.allowedApplicationIds)) {
+      setBundleError(undefined);
+      setBundleText(nextAllowed.join('\n'));
+    } else if (draft.applicationScope === 'denylist' && !sameIdList(nextExcluded, draft.excludedApplicationIds)) {
+      setBundleError(undefined);
+      setBundleText(nextExcluded.join('\n'));
+    }
+    onChangeDraft({
+      ...draft,
+      allowedApplicationIds: nextAllowed,
+      excludedApplicationIds: nextExcluded,
+      visualFallbackApplicationIds: nextVisual,
+    });
+  };
+
+  const handleToggleOcrLanguage = (lang: VisualOcrLanguage, checked: boolean) => {
+    const current = new Set<VisualOcrLanguage>(draft.visualOcrLanguages);
+    if (checked) {
+      if (current.size >= 4) return;
+      current.add(lang);
+    } else {
+      if (current.size <= 1) return;
+      current.delete(lang);
+    }
+    const ordered = SUPPORTED_VISUAL_OCR_LANGUAGES.filter((code) => current.has(code));
+    if (ordered.length >= 1 && ordered.length <= 4) {
+      onChangeDraft({ ...draft, visualOcrLanguages: ordered });
     }
   };
 
@@ -73,10 +238,12 @@ export function ScopeTab({ status, draft, onChangeDraft, onApplyStart, busy, t }
     onChangeDraft(fresh);
     setBundleText(fresh.excludedApplicationIds.join('\n'));
     setBundleError(undefined);
+    setVisualText(fresh.visualFallbackApplicationIds.join('\n'));
+    setVisualError(undefined);
   };
 
   const handleSubmit = () => {
-    if (bundleError) return;
+    if (bundleError || visualError) return;
     if (draft.applicationScope === 'allowlist' && draft.allowedApplicationIds.length === 0) {
       setBundleError(t('allowlistEmptyError'));
       return;
@@ -92,7 +259,27 @@ export function ScopeTab({ status, draft, onChangeDraft, onApplyStart, busy, t }
   const adapters: readonly AdapterSummary[] =
     status.adapters.length > 0 ? status.adapters : BUILT_IN_ADAPTERS;
 
-  const isActive = status.state === 'running' || status.state === 'paused';
+  const isActive = status.state === 'running' || status.state === 'paused' || status.state === 'starting';
+  const isMac = permissions?.platform === 'darwin' || status.platform === 'darwin';
+  const hasVisualApps = draft.visualFallbackApplicationIds.length > 0;
+  const discoveredSuggestions = (status.collector?.opaqueApplicationIds ?? []).filter(
+    (id) => !draft.visualFallbackApplicationIds.some((existing) => existing.toLowerCase() === id.toLowerCase()),
+  );
+  const filteredOutVisualApps = hasVisualApps
+    ? draft.visualFallbackApplicationIds.filter(
+        (id) =>
+          !applicationAllowed(
+            {
+              enabled: true,
+              applicationScope: draft.applicationScope,
+              allowedApplicationIds: draft.allowedApplicationIds,
+              excludedApplicationIds: draft.excludedApplicationIds,
+              allowBrowserContent: draft.allowBrowserContent,
+            },
+            id,
+          ),
+      )
+    : [];
 
   return (
     <div>
@@ -108,7 +295,7 @@ export function ScopeTab({ status, draft, onChangeDraft, onApplyStart, busy, t }
             </Button>
             <Button
               variant="primary"
-              disabled={busy || status.state === 'not-initialized' || Boolean(bundleError)}
+              disabled={busy || status.state === 'not-initialized' || Boolean(bundleError) || Boolean(visualError)}
               onClick={handleSubmit}
             >
               {isActive ? t('applyRestartCapture') : t('saveStartScope')}
@@ -278,6 +465,90 @@ export function ScopeTab({ status, draft, onChangeDraft, onApplyStart, busy, t }
               {id}
             </code>
           ))}
+        </div>
+      </section>
+
+      <section className="chmcp-card" data-testid="visual-ocr-card">
+        <h2>{t('visualOcrTitle')}</h2>
+        <p className="chmcp-muted">{t('visualOcrDesc')}</p>
+
+        {discoveredSuggestions.length > 0 ? (
+          <div style={{ marginTop: 12 }}>
+            <div className="chmcp-label">{t('opaqueDiscoveryQuickAddLabel')}</div>
+            <div className="chmcp-actions" style={{ marginTop: 6 }}>
+              {discoveredSuggestions.map((appId) => (
+                <Button
+                  key={appId}
+                  disabled={busy}
+                  onClick={() => handleQuickAddVisualApp(appId)}
+                >
+                  + <span className="chmcp-mono">{appId}</span>
+                </Button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        <Field
+          id="visual-fallback-apps"
+          label={t('visualAppsLabel')}
+          description="org.blenderfoundation.blender, net.maxon.cinema4d, com.adobe.AfterEffects"
+          error={visualError}
+        >
+          <Textarea
+            value={visualText}
+            onChange={(e) => handleVisualTextChange(e.target.value)}
+            placeholder="org.blenderfoundation.blender"
+          />
+        </Field>
+
+        {hasVisualApps && draft.captureScope !== 'window' ? (
+          <div className="chmcp-banner" data-tone="warn" role="status" style={{ marginTop: 12 }}>
+            <span>{t('visualRequiresWindowScopeNotice')}</span>
+          </div>
+        ) : null}
+        {hasVisualApps && draft.fieldSecurity !== 'denylist' ? (
+          <div className="chmcp-banner" data-tone="warn" role="status" style={{ marginTop: 12 }}>
+            <span>{t('visualRequiresDenylistSecurityNotice')}</span>
+          </div>
+        ) : null}
+        {hasVisualApps && isMac && permissions && permissions.screenRecording !== 'granted' ? (
+          <div className="chmcp-banner" data-tone="warn" role="status" style={{ marginTop: 12 }}>
+            <span>{t('visualRequiresScreenRecordingNotice')}</span>
+          </div>
+        ) : null}
+        {filteredOutVisualApps.length > 0 ? (
+          <div className="chmcp-banner" data-tone="warn" role="status" style={{ marginTop: 12 }}>
+            <span>
+              {t('visualAppFilteredOutNotice')}:{' '}
+              <code className="chmcp-mono">{filteredOutVisualApps.join(', ')}</code>
+            </span>
+          </div>
+        ) : null}
+        {status.platform === 'win32' ? (
+          <p className="chmcp-muted" style={{ marginTop: 8 }}>
+            {t('visualPlatformMacOnlyNotice')}
+          </p>
+        ) : null}
+
+        <h3>{t('visualOcrLanguagesLabel')}</h3>
+        <p className="chmcp-muted">{t('visualOcrLanguagesDesc')}</p>
+        <div className="chmcp-grid-2" style={{ marginTop: 10 }}>
+          {SUPPORTED_VISUAL_OCR_LANGUAGES.map((code) => {
+            const checked = draft.visualOcrLanguages.includes(code);
+            const disableUncheck = checked && draft.visualOcrLanguages.length <= 1;
+            const disableCheck = !checked && draft.visualOcrLanguages.length >= 4;
+            return (
+              <Checkbox
+                key={code}
+                id={`visual-ocr-lang-${code.toLowerCase()}`}
+                label={t(OCR_LANG_KEY[code])}
+                checked={checked}
+                disabled={busy || disableUncheck || disableCheck}
+                onChange={(nextChecked) => handleToggleOcrLanguage(code, nextChecked)}
+              />
+            );
+          })}
         </div>
       </section>
 

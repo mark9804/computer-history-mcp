@@ -58,6 +58,7 @@ export interface PermissionStatus {
   platform: string;
   accessibility: PermissionGrantState;
   inputMonitoring: PermissionGrantState;
+  screenRecording: PermissionGrantState;
   desktopStatus: 'unlocked' | 'locked' | 'unknown';
   desktopReason: string;
   promptRequested?: boolean;
@@ -139,6 +140,7 @@ export interface CollectorStatusSummary {
   lastExceptionReason: string | null;
   lastExceptionDiagnostic: GapDiagnostic | null;
   captureDiagnostics: CaptureDiagnostics | null;
+  opaqueApplicationIds?: string[];
 }
 
 export type AdapterMode = 'declarative' | 'custom' | 'fallback';
@@ -297,6 +299,8 @@ export interface HistoryServiceContract {
   openAccessibilitySettings(): Promise<PermissionStatus>;
   requestInputMonitoring(): Promise<PermissionStatus>;
   openInputMonitoringSettings(): Promise<PermissionStatus>;
+  requestScreenRecording(): Promise<PermissionStatus>;
+  openScreenRecordingSettings(): Promise<PermissionStatus>;
   start(options: CaptureStartOptions): Promise<ServiceStatus>;
   pause(): Promise<ServiceStatus>;
   resume(): Promise<ServiceStatus>;

@@ -9,7 +9,9 @@ export type PermissionAction =
   | 'request-accessibility'
   | 'open-accessibility-settings'
   | 'request-input-monitoring'
-  | 'open-input-monitoring-settings';
+  | 'open-input-monitoring-settings'
+  | 'request-screen-recording'
+  | 'open-screen-recording-settings';
 
 export class PermissionActionError extends Error {
   readonly code: string;
@@ -31,6 +33,8 @@ const ACTIONS: readonly PermissionAction[] = [
   'open-accessibility-settings',
   'request-input-monitoring',
   'open-input-monitoring-settings',
+  'request-screen-recording',
+  'open-screen-recording-settings',
 ];
 
 const REASONS = new Set([
@@ -68,7 +72,13 @@ export interface PermissionReport {
     lockTransition?: boolean;
     lockSource?: string;
   };
-  screenRecording: 'not-required';
+  screenRecording:
+    | 'not-required'
+    | {
+        state: 'granted' | 'not-granted' | 'not-applicable';
+        promptRequested: boolean;
+        settingsOpened: boolean;
+      };
   promptRequested: boolean;
   settingsOpened: boolean;
   captured: false;
@@ -117,13 +127,28 @@ export function parsePermissionReport(
       value.version !== 1 ||
       value.action !== action ||
       !validGrantState(value.accessibility) ||
-      value.screenRecording !== 'not-required' ||
       value.captured !== false ||
       value.promptRequested !== (action === 'request-accessibility') ||
       typeof value.settingsOpened !== 'boolean' ||
       (action !== 'open-accessibility-settings' && value.settingsOpened)
     ) {
       refuse('permission-response-invalid');
+    }
+
+    if (isWindows && value.screenRecording === 'not-required') {
+      if (action === 'request-screen-recording' || action === 'open-screen-recording-settings') {
+        refuse('permission-response-invalid');
+      }
+    } else {
+      const screen = checkObjectKeys(value.screenRecording, ['state', 'promptRequested', 'settingsOpened']);
+      if (
+        !validGrantState(screen.state) ||
+        screen.promptRequested !== (action === 'request-screen-recording') ||
+        typeof screen.settingsOpened !== 'boolean' ||
+        (action !== 'open-screen-recording-settings' && screen.settingsOpened)
+      ) {
+        refuse('permission-response-invalid');
+      }
     }
 
     if (value.inputMonitoring !== undefined) {
@@ -258,14 +283,27 @@ export function toPermissionStatus(
   report: PermissionReport & { checkedAt: number },
   platform: string = process.platform,
 ): PermissionStatus {
+  const screenRecording =
+    report.screenRecording === 'not-required'
+      ? platform === 'win32'
+        ? 'not-applicable'
+        : 'unknown'
+      : report.screenRecording.state;
   return {
     platform,
     accessibility: report.accessibility,
     inputMonitoring: report.inputMonitoring?.state ?? 'unknown',
+    screenRecording,
     desktopStatus: report.desktop.status,
     desktopReason: report.desktop.reason,
-    promptRequested: report.promptRequested || report.inputMonitoring?.promptRequested === true,
-    settingsOpened: report.settingsOpened || report.inputMonitoring?.settingsOpened === true,
+    promptRequested:
+      report.promptRequested ||
+      report.inputMonitoring?.promptRequested === true ||
+      (typeof report.screenRecording === 'object' && report.screenRecording.promptRequested === true),
+    settingsOpened:
+      report.settingsOpened ||
+      report.inputMonitoring?.settingsOpened === true ||
+      (typeof report.screenRecording === 'object' && report.screenRecording.settingsOpened === true),
     checkedAtMs: report.checkedAt,
   };
 }

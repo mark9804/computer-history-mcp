@@ -2,7 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute } from 'node:path';
 import type { CollectorStatusSummary } from '../../shared/api-types.ts';
-import { applicationAllowed, validApplicationPolicy, visualFallbackAllowed } from '../../shared/app-policy.ts';
+import {
+  applicationAllowed,
+  isOpaqueWindowDiscoveryCandidate,
+  MAX_OPAQUE_DISCOVERY_APPS,
+  validApplicationPolicy,
+  visualFallbackAllowed,
+} from '../../shared/app-policy.ts';
 import { classifyGap } from '../../shared/gap-classification.ts';
 import type { CollectorFaultReason } from '../../shared/ipc-types.ts';
 import type {
@@ -164,6 +170,8 @@ export class CollectorSupervisor {
   private lastExceptionReason: string | null = null;
   private lastExceptionDiagnostic: GapDiagnostic | null = null;
   private captureDiagnostics: State['captureDiagnostics'] | null = null;
+  private opaqueApplicationIds: string[] = [];
+  private opaqueApplicationIdLower = new Set<string>();
 
   private controlBusy = false;
   private pauseEpoch: number | undefined;
@@ -221,7 +229,13 @@ export class CollectorSupervisor {
       lastExceptionReason: this.lastExceptionReason,
       lastExceptionDiagnostic: this.lastExceptionDiagnostic ? { ...this.lastExceptionDiagnostic } : null,
       captureDiagnostics: this.captureDiagnostics ? { ...this.captureDiagnostics } : null,
+      opaqueApplicationIds: [...this.opaqueApplicationIds],
     };
+  }
+
+  clearOpaqueCandidates(): void {
+    this.opaqueApplicationIds = [];
+    this.opaqueApplicationIdLower.clear();
   }
 
   private async verifyHelperPath(): Promise<string> {
@@ -281,6 +295,7 @@ export class CollectorSupervisor {
     this.lastExceptionReason = null;
     this.lastExceptionDiagnostic = null;
     this.captureDiagnostics = null;
+    this.clearOpaqueCandidates();
 
     const runId = this.instanceId;
     const logDebug = (event: string, detail?: Record<string, string | number | boolean | null>) => {
@@ -998,6 +1013,19 @@ export class CollectorSupervisor {
       }
       if (message.payload.kind === 'surface.snapshot') {
         this.acceptedSurface++;
+        if (this.policy) {
+          const candidate = isOpaqueWindowDiscoveryCandidate(message, this.policy);
+          if (candidate !== null) {
+            const lower = candidate.toLowerCase();
+            if (
+              !this.opaqueApplicationIdLower.has(lower) &&
+              this.opaqueApplicationIds.length < MAX_OPAQUE_DISCOVERY_APPS
+            ) {
+              this.opaqueApplicationIdLower.add(lower);
+              this.opaqueApplicationIds.push(candidate);
+            }
+          }
+        }
       }
       if (message.payload.kind === 'selection.snapshot') {
         this.acceptedSelection++;
@@ -1299,6 +1327,7 @@ export class CollectorSupervisor {
     this.state = 'failed';
     this.admission?.revoke();
     this.captureDiagnostics = null;
+    this.clearOpaqueCandidates();
     this.heartbeatInFlight = undefined;
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = undefined;
@@ -1361,6 +1390,7 @@ export class CollectorSupervisor {
     this.controlEpoch++;
     this.admission?.revoke();
     this.captureDiagnostics = null;
+    this.clearOpaqueCandidates();
     this.heartbeatInFlight = undefined;
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = undefined;
@@ -1445,6 +1475,7 @@ export class CollectorSupervisor {
       this.reason = '';
       this.userPaused = false;
       this.controlBusy = false;
+      this.clearOpaqueCandidates();
     }
     return this.status();
   }

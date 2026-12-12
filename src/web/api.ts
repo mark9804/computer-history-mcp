@@ -74,7 +74,13 @@ export const api = {
   initializeKey: () => request<ServiceStatus | { status: ServiceStatus }>('/api/key/init', 'POST').then(unwrapStatus),
   checkPermissions: () => request<PermissionStatus>('/api/permissions'),
   permissionAction: (
-    action: 'request-accessibility' | 'open-accessibility' | 'request-input-monitoring' | 'open-input-monitoring',
+    action:
+      | 'request-accessibility'
+      | 'open-accessibility'
+      | 'request-input-monitoring'
+      | 'open-input-monitoring'
+      | 'request-screen-recording'
+      | 'open-screen-recording',
   ) => request<PermissionStatus>(`/api/permissions/${action}`, 'POST'),
   startCapture: (options: CaptureStartOptions) =>
     request<ServiceStatus | { status: ServiceStatus }>('/api/capture/start', 'POST', options).then(unwrapStatus),

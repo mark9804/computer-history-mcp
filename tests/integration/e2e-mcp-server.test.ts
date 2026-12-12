@@ -80,6 +80,7 @@ test('E2E HTTP server + MemoryKeyProvider + SegmentStore + Web UI + MCP HTTP & s
     });
 
     if (spec.argv[1] === '--permissions') {
+      const isWin = process.platform === 'win32';
       const stdin = new Writable({
         write(_c, _e, cb) {
           cb();
@@ -89,24 +90,42 @@ test('E2E HTTP server + MemoryKeyProvider + SegmentStore + Web UI + MCP HTTP & s
             JSON.stringify({
               version: 1,
               action: spec.argv[2],
-              accessibility: 'granted',
-              desktop: {
-                status: 'unlocked',
-                reason: 'ready',
-                sessionAvailable: true,
-                onConsole: true,
-                loginDone: true,
-                screenLocked: false,
-                sessionMatchesProcess: true,
-                sessionStable: true,
-                signalsValid: true,
-                lockTransition: false,
-              },
-              screenRecording: 'not-required',
+              accessibility: isWin ? 'not-applicable' : 'granted',
+              desktop: isWin
+                ? {
+                    status: 'unlocked',
+                    reason: 'ready',
+                    sessionAvailable: true,
+                    sessionMatchesProcess: true,
+                    sessionStable: true,
+                    signalsValid: true,
+                    lockTransition: false,
+                    screenLocked: false,
+                    lockSource: 'wts-session',
+                  }
+                : {
+                    status: 'unlocked',
+                    reason: 'ready',
+                    sessionAvailable: true,
+                    onConsole: true,
+                    loginDone: true,
+                    screenLocked: false,
+                    sessionMatchesProcess: true,
+                    sessionStable: true,
+                    signalsValid: true,
+                    lockTransition: false,
+                  },
+              screenRecording: isWin
+                ? 'not-required'
+                : { state: 'granted', promptRequested: false, settingsOpened: false },
               promptRequested: false,
               settingsOpened: false,
               captured: false,
-              inputMonitoring: { state: 'granted', promptRequested: false, settingsOpened: false },
+              inputMonitoring: {
+                state: isWin ? 'not-applicable' : 'granted',
+                promptRequested: false,
+                settingsOpened: false,
+              },
             }),
           );
           stderr.end();
@@ -424,7 +443,11 @@ test('E2E HTTP server + MemoryKeyProvider + SegmentStore + Web UI + MCP HTTP & s
       ['history_status', 'history_search', 'history_read', 'history_layout', 'history_layout_guide'],
     );
 
-    const statusTool = parseMcpToolJson<{ state: string; storage: { records: number } }>(
+    const statusTool = parseMcpToolJson<{
+      state: string;
+      storage: { records: number };
+      permissions?: { screenRecording: string; desktopStatus: string };
+    }>(
       await (
         await mcpRequest(server.mcpUrl, readLease.token, {
           jsonrpc: '2.0',
@@ -436,6 +459,11 @@ test('E2E HTTP server + MemoryKeyProvider + SegmentStore + Web UI + MCP HTTP & s
     );
     assert.equal(statusTool.state, 'running');
     assert.equal(statusTool.storage.records, 3);
+    assert.equal(
+      statusTool.permissions?.screenRecording,
+      process.platform === 'win32' ? 'not-applicable' : 'granted',
+    );
+    assert.equal(statusTool.permissions?.desktopStatus, 'unlocked');
 
     const searchTool = parseMcpToolJson<{ records: Observation[] }>(
       await (
