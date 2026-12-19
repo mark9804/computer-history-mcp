@@ -98,7 +98,8 @@ public struct DeclarativeAdapter: AppAdapter, Equatable {
         ignoredRoles: ["AXMenuBar", "AXMenu", "AXScrollBar"],
         pageSize: 16,
         maxNodeTextUnits: 256,
-        paneHeaderBand: .chatHeader
+        paneHeaderBand: .chatHeader,
+        chatPaneViewport: .multiColumnChat
     ))
 
     public static let feishu = DeclarativeAdapter(spec: AppAdapterSpec(

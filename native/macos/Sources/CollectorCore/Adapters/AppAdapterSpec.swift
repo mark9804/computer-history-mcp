@@ -68,6 +68,55 @@ public struct PaneHeaderBandPolicy: Equatable, Sendable {
     }
 }
 
+/// Declarative geometry policy pruning auxiliary left/right sidebars and
+/// collapsed virtualized stubs in multi-column chat windows (such as QQ NT)
+/// while preserving top-bar profile chrome and the active chat column.
+public struct ChatPaneViewportPolicy: Equatable, Sendable {
+    public static let multiColumnChat = ChatPaneViewportPolicy()
+
+    public let topChromeBandHeight: Double
+    public let leftSidebarMaxRightRatio: Double
+    public let rightSidebarMinLeftRatio: Double
+    public let rightSidebarMaxWidthRatio: Double
+    public let auxiliaryColumnMinHeightRatio: Double
+    public let composerMinWidthRatio: Double
+    public let composerMinTopRatio: Double
+    public let columnBoundaryInset: Double
+    public let minSubstantiveHeight: Double
+
+    public init(
+        topChromeBandHeight: Double = 36,
+        leftSidebarMaxRightRatio: Double = 0.31,
+        rightSidebarMinLeftRatio: Double = 0.72,
+        rightSidebarMaxWidthRatio: Double = 0.28,
+        auxiliaryColumnMinHeightRatio: Double = 0.45,
+        composerMinWidthRatio: Double = 0.35,
+        composerMinTopRatio: Double = 0.50,
+        columnBoundaryInset: Double = 2,
+        minSubstantiveHeight: Double = 4
+    ) {
+        self.topChromeBandHeight = Self.clampNonNegative(topChromeBandHeight, default: 36, max: 240)
+        self.leftSidebarMaxRightRatio = Self.clampRatio(leftSidebarMaxRightRatio, default: 0.31)
+        self.rightSidebarMinLeftRatio = Self.clampRatio(rightSidebarMinLeftRatio, default: 0.72)
+        self.rightSidebarMaxWidthRatio = Self.clampRatio(rightSidebarMaxWidthRatio, default: 0.28)
+        self.auxiliaryColumnMinHeightRatio = Self.clampRatio(auxiliaryColumnMinHeightRatio, default: 0.45)
+        self.composerMinWidthRatio = Self.clampRatio(composerMinWidthRatio, default: 0.35)
+        self.composerMinTopRatio = Self.clampRatio(composerMinTopRatio, default: 0.50)
+        self.columnBoundaryInset = Self.clampNonNegative(columnBoundaryInset, default: 2, max: 64)
+        self.minSubstantiveHeight = Self.clampNonNegative(minSubstantiveHeight, default: 4, max: 64)
+    }
+
+    private static func clampNonNegative(_ value: Double, default fallback: Double, max upper: Double) -> Double {
+        guard value.isFinite else { return fallback }
+        return min(upper, max(0, value))
+    }
+
+    private static func clampRatio(_ value: Double, default fallback: Double) -> Double {
+        guard value.isFinite else { return fallback }
+        return min(1, max(0, value))
+    }
+}
+
 /// Opt-in AX notification subscription for an adapter. Callbacks strictly set the
 /// session dirty flag under the shared observer budget and never read AX values.
 public struct ObservedAXNotification: Hashable, Sendable {
@@ -117,6 +166,7 @@ public struct AppAdapterSpec: Equatable, Sendable {
     public let collapseEmptyContainers: Bool
     public let surfaceMode: SurfaceCaptureMode
     public let paneHeaderBand: PaneHeaderBandPolicy?
+    public let chatPaneViewport: ChatPaneViewportPolicy?
     public let extraRolePolicies: [String: WeightedSurfaceRolePolicy]
     public let extraObservedNotifications: [ObservedAXNotification]
 
@@ -136,6 +186,7 @@ public struct AppAdapterSpec: Equatable, Sendable {
         collapseEmptyContainers: Bool = false,
         surfaceMode: SurfaceCaptureMode = .axOnly,
         paneHeaderBand: PaneHeaderBandPolicy? = nil,
+        chatPaneViewport: ChatPaneViewportPolicy? = nil,
         extraRolePolicies: [String: WeightedSurfaceRolePolicy] = [:],
         extraObservedNotifications: [ObservedAXNotification] = []
     ) {
@@ -154,6 +205,7 @@ public struct AppAdapterSpec: Equatable, Sendable {
         self.collapseEmptyContainers = collapseEmptyContainers
         self.surfaceMode = surfaceMode
         self.paneHeaderBand = paneHeaderBand
+        self.chatPaneViewport = chatPaneViewport
         self.extraRolePolicies = Self.sanitizeExtraRolePolicies(extraRolePolicies)
         self.extraObservedNotifications = Self.sanitizeObservedNotifications(extraObservedNotifications)
     }

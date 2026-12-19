@@ -330,6 +330,7 @@ public enum WeightedSurfaceTraversal {
         ignoredSubroles: Set<String> = [],
         collapseEmptyContainers: Bool = false,
         paneHeaderBand: PaneHeaderBandPolicy? = nil,
+        chatPaneViewport: ChatPaneViewportPolicy? = nil,
         extraRolePolicies: [String: WeightedSurfaceRolePolicy] = [:],
         windowViewport: SurfaceBounds? = nil,
         preparationWork: Int = 0,
@@ -361,6 +362,7 @@ public enum WeightedSurfaceTraversal {
             ignoredSubroles: ignoredSubroles,
             collapseEmptyContainers: collapseEmptyContainers,
             paneHeaderBandPolicy: paneHeaderBand,
+            chatPaneViewportPolicy: chatPaneViewport,
             extraRolePolicies: extraRolePolicies,
             windowViewport: windowViewport.flatMap { $0.hasPositiveArea ? $0 : nil },
             hasControlValueReader: controlValue != nil,
@@ -391,6 +393,7 @@ private struct TraversalSession<Handle: Hashable> {
     let ignoredSubroles: Set<String>
     let collapseEmptyContainers: Bool
     let paneHeaderBandPolicy: PaneHeaderBandPolicy?
+    let chatPaneViewportPolicy: ChatPaneViewportPolicy?
     let extraRolePolicies: [String: WeightedSurfaceRolePolicy]
     let hasControlValueReader: Bool
     let anchors: SurfaceFocusAnchorPlan<Handle>?
@@ -411,6 +414,7 @@ private struct TraversalSession<Handle: Hashable> {
     var headerBand: PaneHeaderBand?
     var windowViewport: SurfaceBounds?
     var clipViewports: [Handle: SurfaceBounds] = [:]
+    var lockedChatColumn: (minX: Double, maxX: Double)?
 
     init(
         root: Handle,
@@ -420,6 +424,7 @@ private struct TraversalSession<Handle: Hashable> {
         ignoredSubroles: Set<String>,
         collapseEmptyContainers: Bool,
         paneHeaderBandPolicy: PaneHeaderBandPolicy?,
+        chatPaneViewportPolicy: ChatPaneViewportPolicy?,
         extraRolePolicies: [String: WeightedSurfaceRolePolicy],
         windowViewport: SurfaceBounds?,
         hasControlValueReader: Bool,
@@ -434,6 +439,7 @@ private struct TraversalSession<Handle: Hashable> {
         self.ignoredSubroles = ignoredSubroles
         self.collapseEmptyContainers = collapseEmptyContainers
         self.paneHeaderBandPolicy = paneHeaderBandPolicy
+        self.chatPaneViewportPolicy = chatPaneViewportPolicy
         self.extraRolePolicies = extraRolePolicies
         self.windowViewport = windowViewport
         self.hasControlValueReader = hasControlValueReader
@@ -471,6 +477,7 @@ private struct TraversalSession<Handle: Hashable> {
                bounds.hasPositiveArea {
                 windowViewport = bounds
             }
+            maybeLockChatColumn(role: anchor.metadata.role, bounds: anchor.metadata.bounds)
             let index = observations.count
             let observation = WeightedSurfaceObservation(
                 handle: anchor.handle,
@@ -653,6 +660,12 @@ private struct TraversalSession<Handle: Hashable> {
             note(.viewportClipped)
             return
         }
+        if isPrunedByChatPanePolicy(handle: handle, depth: depth, metadata: metadata, rolePolicy: policy) {
+            counters.viewportClipped += 1
+            note(.viewportClipped)
+            return
+        }
+        maybeLockChatColumn(role: metadata.role, bounds: metadata.bounds)
         let insideHeader: Bool
         if headerCandidate,
            let band = headerBand,
@@ -882,8 +895,71 @@ private struct TraversalSession<Handle: Hashable> {
     // MARK: - Stage 3: Output Selection and Pruning
 
     mutating func selectAndPruneOutput() -> WeightedSurfaceTraversalResult<Handle> {
+        var chatPanePrunedIndices: Set<Int> = []
+        if chatPaneViewportPolicy != nil {
+            // Never prune a focused node or any ancestor of a focused node in Stage 3.
+            var focusProtected: Set<Int> = []
+            for idx in observations.indices where observations[idx].metadata.isFocused {
+                var current: Int? = idx
+                var remaining = observations.count
+                while let cur = current, remaining > 0 {
+                    if !focusProtected.insert(cur).inserted { break }
+                    if let parent = observations[cur].parent {
+                        current = observationsByHandle[parent]
+                    } else if let anchors, cur > 0, cur < anchors.nodes.count {
+                        current = cur - 1
+                    } else {
+                        current = nil
+                    }
+                    remaining -= 1
+                }
+            }
+            var directlyPruned: Set<Int> = []
+            for idx in observations.indices {
+                guard !focusProtected.contains(idx), !isSecurityPrunedOrDescendant(idx) else { continue }
+                let obs = observations[idx]
+                if isPrunedByChatPanePolicy(
+                    handle: obs.handle,
+                    depth: obs.depth,
+                    metadata: obs.metadata,
+                    rolePolicy: resolveRolePolicy(for: obs.metadata.role)
+                ) {
+                    directlyPruned.insert(idx)
+                }
+            }
+            if !directlyPruned.isEmpty {
+                for idx in observations.indices {
+                    guard !focusProtected.contains(idx),
+                          !isSecurityPrunedOrDescendant(idx),
+                          !seeded.contains(observations[idx].handle),
+                          observations[idx].depth > 0 else {
+                        continue
+                    }
+                    if directlyPruned.contains(idx) {
+                        chatPanePrunedIndices.insert(idx)
+                        continue
+                    }
+                    var parentHandle = observations[idx].parent
+                    var remaining = observations.count
+                    while let p = parentHandle, let pIdx = observationsByHandle[p], remaining > 0 {
+                        if directlyPruned.contains(pIdx) {
+                            chatPanePrunedIndices.insert(idx)
+                            break
+                        }
+                        parentHandle = observations[pIdx].parent
+                        remaining -= 1
+                    }
+                }
+                if !chatPanePrunedIndices.isEmpty {
+                    counters.viewportClipped += chatPanePrunedIndices.count
+                    note(.viewportClipped)
+                }
+            }
+        }
         let eligibleIndices = observations.indices.filter {
-            !isSecurityPrunedOrDescendant($0) && !isExcludedLeaf(observations[$0])
+            !isSecurityPrunedOrDescendant($0)
+                && !isExcludedLeaf(observations[$0])
+                && !chatPanePrunedIndices.contains($0)
         }
         let outputEligibleIndices = collapseEmptyContainers
             ? eligibleIndices.filter { !isCollapsibleEmptyWrapper(observations[$0]) }
@@ -1086,5 +1162,67 @@ private struct TraversalSession<Handle: Hashable> {
         guard collapseEmptyContainers, observation.depth > 0, !observation.metadata.isFocused else { return false }
         guard resolveRolePolicy(for: observation.metadata.role) == .wrapper else { return false }
         return observation.textRead == nil && observation.metadata.displayText == nil
+    }
+
+    private mutating func maybeLockChatColumn(role: String, bounds: SurfaceBounds?) {
+        guard lockedChatColumn == nil,
+              let policy = chatPaneViewportPolicy,
+              role == "AXTextArea",
+              let b = bounds,
+              let win = windowViewport,
+              let visible = b.intersection(win),
+              visible.height >= policy.minSubstantiveHeight,
+              visible.width >= win.width * policy.composerMinWidthRatio,
+              visible.width > policy.columnBoundaryInset * 4,
+              visible.y >= win.y + win.height * policy.composerMinTopRatio else {
+            return
+        }
+        lockedChatColumn = (
+            minX: visible.x + policy.columnBoundaryInset,
+            maxX: visible.x + visible.width - policy.columnBoundaryInset
+        )
+    }
+
+    private func isPrunedByChatPanePolicy(
+        handle: Handle,
+        depth: Int,
+        metadata: WeightedSurfaceMetadata,
+        rolePolicy: WeightedSurfaceRolePolicy?
+    ) -> Bool {
+        guard let policy = chatPaneViewportPolicy,
+              depth > 0,
+              !metadata.isFocused,
+              !seeded.contains(handle),
+              let b = metadata.bounds,
+              b.isValid else {
+            return false
+        }
+        // Fail open on zero-width CSS positioning wrappers / semantic containers that own children.
+        if b.width <= 0, (rolePolicy == .wrapper || rolePolicy == .semantic), metadata.childCount > 0 {
+            return false
+        }
+        // Prune collapsed virtualized rows and edge-clipped stubs (e.g. h=0..3pt at y=92 or y=780).
+        if b.height < policy.minSubstantiveHeight {
+            return true
+        }
+        // Preserve top-bar profile chrome intersecting [topOriginY, topOriginY + topChromeBandHeight).
+        let topOriginY = windowViewport?.y ?? 0
+        if policy.topChromeBandHeight > 0,
+           b.y < topOriginY + policy.topChromeBandHeight,
+           (b.y + b.height) > topOriginY {
+            return false
+        }
+        if let col = lockedChatColumn {
+            return (b.x + b.width) <= col.minX || b.x >= col.maxX
+        }
+        if let win = windowViewport,
+           win.hasPositiveArea,
+           b.height >= win.height * policy.auxiliaryColumnMinHeightRatio {
+            let isLeftSidebar = (b.x + b.width) <= win.x + win.width * policy.leftSidebarMaxRightRatio
+            let isRightSidebar = b.x >= win.x + win.width * policy.rightSidebarMinLeftRatio
+                && b.width <= win.width * policy.rightSidebarMaxWidthRatio
+            return isLeftSidebar || isRightSidebar
+        }
+        return false
     }
 }
