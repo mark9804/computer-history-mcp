@@ -164,6 +164,7 @@ public enum SurfaceCaptureRunner {
                 ignoredSubroles: adapter.spec.ignoredSubroles,
                 collapseEmptyContainers: adapter.spec.collapseEmptyContainers,
                 paneHeaderBand: adapter.spec.paneHeaderBand,
+                chatPaneViewport: scope == "window" ? adapter.spec.chatPaneViewport : nil,
                 extraRolePolicies: adapter.spec.extraRolePolicies,
                 windowViewport: windowViewport,
                 preparationWork: prepWork,

@@ -221,6 +221,7 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertEqual(matched.spec.windowAnchor, .allowUnfocusedWindow)
             XCTAssertTrue(matched.spec.blockPrivateWindows)
             XCTAssertTrue(matched.spec.collapseEmptyContainers)
+            XCTAssertNil(matched.spec.chatPaneViewport)
             XCTAssertEqual(matched.spec.pageSize, 16)
             XCTAssertEqual(matched.spec.maxNodeTextUnits, 256)
         }
@@ -250,7 +251,9 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertEqual(matched.spec.activation, .manualAccessibility)
             XCTAssertEqual(matched.spec.windowAnchor, .allowUnfocusedWindow)
             XCTAssertEqual(matched.spec.staticTextProbe, .boundedRangeProbe(maxUnits: 256))
+            XCTAssertFalse(matched.spec.collapseEmptyContainers)
             XCTAssertEqual(matched.spec.paneHeaderBand, .chatHeader)
+            XCTAssertEqual(matched.spec.chatPaneViewport, .multiColumnChat)
             XCTAssertEqual(matched.spec.pageSize, 16)
         }
 
@@ -262,6 +265,7 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertEqual(matched.spec.staticTextProbe, .boundedRangeProbe(maxUnits: 256))
             XCTAssertTrue(matched.spec.collapseEmptyContainers)
             XCTAssertEqual(matched.spec.paneHeaderBand, .chatHeader)
+            XCTAssertNil(matched.spec.chatPaneViewport)
             XCTAssertEqual(matched.spec.pageSize, 16)
         }
 
@@ -284,6 +288,7 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertEqual(matched.spec.windowAnchor, .allowUnfocusedWindow)
             XCTAssertEqual(matched.spec.staticTextProbe, .boundedRangeProbe(maxUnits: 256))
             XCTAssertTrue(matched.spec.collapseEmptyContainers)
+            XCTAssertNil(matched.spec.chatPaneViewport)
             XCTAssertEqual(matched.spec.pageSize, 16)
             XCTAssertEqual(matched.spec.maxNodeTextUnits, 256)
         }
@@ -313,6 +318,7 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertEqual(matched.spec.windowAnchor, .allowUnfocusedWindow)
             XCTAssertEqual(matched.spec.staticTextProbe, .boundedRangeProbe(maxUnits: 256))
             XCTAssertTrue(matched.spec.collapseEmptyContainers)
+            XCTAssertNil(matched.spec.chatPaneViewport)
             XCTAssertEqual(matched.spec.pageSize, 16)
             XCTAssertEqual(matched.spec.maxNodeTextUnits, 256)
             XCTAssertFalse(matched.spec.blockPrivateWindows)
@@ -333,6 +339,7 @@ final class AppAdapterTests: XCTestCase {
             XCTAssertTrue(fallback.spec.collapseEmptyContainers)
             XCTAssertFalse(fallback.spec.blockPrivateWindows)
             XCTAssertNil(fallback.spec.paneHeaderBand)
+            XCTAssertNil(fallback.spec.chatPaneViewport)
         }
     }
 
@@ -2492,5 +2499,126 @@ final class AppAdapterTests: XCTestCase {
             return XCTFail("Expected focused empty group traversal to succeed, got \(focusedEmptyOutcome)")
         }
         XCTAssertTrue(focusedEmptyTree.nodes.contains { $0.axRole == "AXGroup" && $0.focused == true })
+    }
+
+    func testQQDeclarativeAdapterPrunesWindowSidebarsAndPreservesRegionScope() {
+        let originX = 100.0
+        let originY = 100.0
+        func rect(_ x: Double, _ y: Double, _ w: Double, _ h: Double) -> SurfaceAbsoluteRect? {
+            SurfaceAbsoluteRect(x: originX + x, y: originY + y, width: w, height: h)
+        }
+
+        var nodes: [Int: MockNode] = [
+            0: MockNode(role: "AXWindow", children: [1], windowTitle: "QQ", bounds: rect(0, 0, 970, 784)),
+            1: MockNode(role: "AXWebArea", children: [2, 3, 4], parent: 0, isFocused: true, bounds: rect(0, 0, 970, 784)),
+            // Top profile chrome (y < 36)
+            2: MockNode(role: "AXGroup", children: [20, 21], parent: 1, bounds: rect(68, 0, 140, 40)),
+            20: MockNode(role: "AXButton", parent: 2, displayText: "Self Avatar", bounds: rect(68, 8, 24, 24)),
+            21: MockNode(role: "AXStaticText", parent: 2, text: "SelfNickname", bounds: rect(98, 12, 84, 16)),
+            // Left session list (x+w = 278)
+            3: MockNode(role: "AXGroup", children: [30, 31], parent: 1, bounds: rect(56, 40, 222, 744)),
+            30: MockNode(role: "AXStaticText", parent: 3, text: "OtherChatSession1", bounds: rect(72, 100, 160, 18)),
+            31: MockNode(role: "AXStaticText", parent: 3, text: "OtherChatSession2", bounds: rect(72, 160, 160, 18)),
+            // Main chat area spanning center + right sidebar
+            4: MockNode(role: "AXGroup", children: [5, 6, 7, 8, 9], parent: 1, bounds: rect(278, 40, 692, 744)),
+            // Chat header spanning across center + right sidebar
+            5: MockNode(role: "AXGroup", children: [50, 51], parent: 4, bounds: rect(278, 40, 688, 52)),
+            50: MockNode(role: "AXStaticText", parent: 5, text: "TargetGroupTitle", bounds: rect(296, 58, 112, 19)),
+            51: MockNode(role: "AXStaticText", parent: 5, text: "(106)", bounds: rect(413, 58, 40, 19)),
+            // Center chat messages + collapsed stubs
+            6: MockNode(role: "AXGroup", children: [60, 61, 62, 63, 64], parent: 4, bounds: rect(278, 92, 508, 531)),
+            60: MockNode(role: "AXGroup", children: [600], parent: 6, bounds: rect(338, 92, 359, 1)),
+            600: MockNode(role: "AXStaticText", parent: 60, text: "TopClippedStub", bounds: rect(402, 92, 255, 1)),
+            61: MockNode(role: "AXStaticText", parent: 6, text: "CenterMessageOne", bounds: rect(348, 220, 180, 18)),
+            62: MockNode(role: "AXStaticText", parent: 6, text: "CenterMessageTwo", bounds: rect(348, 340, 180, 18)),
+            63: MockNode(role: "AXStaticText", parent: 6, text: "CenterMessageThree", bounds: rect(348, 480, 180, 18)),
+            64: MockNode(role: "AXGroup", children: [640], parent: 6, bounds: rect(338, 780, 176, 0)),
+            640: MockNode(role: "AXStaticText", parent: 64, text: "BottomClippedStub", bounds: rect(348, 780, 48, 0)),
+            // Composer AXTextArea (locks [280, 784])
+            7: MockNode(role: "AXTextArea", parent: 4, text: "Draft reply", bounds: rect(278, 623, 508, 157)),
+            // Right announcement panel (h = 180, starts at x = 786)
+            8: MockNode(role: "AXButton", children: [80], parent: 4, displayText: "GroupNotice", bounds: rect(786, 92, 180, 180)),
+            80: MockNode(role: "AXStaticText", parent: 8, text: "NoticeBody", bounds: rect(794, 120, 140, 16)),
+            // Right 106-member sidebar (at DOM tail so tail-first visits it first!)
+            9: MockNode(role: "AXGroup", children: Array(1000..<1106), parent: 4, bounds: rect(786, 290, 184, 490)),
+        ]
+        for i in 0..<106 {
+            let memberId = 1000 + i
+            nodes[memberId] = MockNode(
+                role: "AXStaticText",
+                parent: 9,
+                text: "GroupMember-\(i)",
+                bounds: rect(788, Double(300 + (i % 14) * 32), 176, 32)
+            )
+        }
+
+        let qqApp = ApplicationIdentity(applicationId: "com.tencent.qq", processId: 777, processStartTime: "birth")
+        let policy = CapturePolicy(allowedApplicationIds: ["com.tencent.qq"], captureScope: "window", fieldSecurity: "denylist")
+        let windowBackend = MockAXBackend(nodes)
+        windowBackend.windowRect = rect(0, 0, 970, 784)
+
+        let windowOutcome = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.qq,
+            application: qqApp,
+            policy: policy,
+            scope: "window",
+            maxOutputNodes: 48,
+            focus: AXNodeHandle(index: 1),
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: windowBackend
+        )
+        guard case .success(let windowTree) = windowOutcome else {
+            return XCTFail("Expected QQ window capture to succeed, got \(windowOutcome)")
+        }
+        let windowTexts = Set(windowTree.nodes.compactMap(\.text))
+        XCTAssertTrue(windowTexts.contains("SelfNickname"))
+        XCTAssertTrue(windowTexts.contains("TargetGroupTitle"))
+        XCTAssertTrue(windowTexts.contains("(106)"))
+        XCTAssertTrue(windowTexts.contains("CenterMessageOne"))
+        XCTAssertTrue(windowTexts.contains("CenterMessageTwo"))
+        XCTAssertTrue(windowTexts.contains("CenterMessageThree"))
+        XCTAssertTrue(windowTexts.contains("Draft reply"))
+        XCTAssertFalse(windowTexts.contains("OtherChatSession1"))
+        XCTAssertFalse(windowTexts.contains("TopClippedStub"))
+        XCTAssertFalse(windowTexts.contains("BottomClippedStub"))
+        XCTAssertFalse(windowTexts.contains("GroupNotice"))
+        XCTAssertFalse(windowTexts.contains("NoticeBody"))
+        XCTAssertFalse(windowTexts.contains(where: { $0.hasPrefix("GroupMember-") }))
+        XCTAssertTrue(windowTree.reasons.contains("tree-viewport-clipped"))
+        XCTAssertFalse(windowBackend.childRequests.contains(where: { $0.index == 9 }),
+                       "106-member sidebar must be pruned without fetching children")
+
+        // Region scope rooted inside a sidebar must NOT activate chatPaneViewport pruning.
+        // Include depth >= 1 nodes (a tall right-sidebar column and a 1pt stub) that WOULD
+        // be pruned if `scope == "window"` gating in SurfaceCaptureRunner were bypassed.
+        let regionBackend = MockAXBackend([
+            0: MockNode(role: "AXGroup", children: [1, 2, 3], bounds: rect(786, 200, 184, 580)),
+            1: MockNode(role: "AXStaticText", parent: 0, text: "FocusedMember", isFocused: true, bounds: rect(788, 220, 176, 32)),
+            2: MockNode(role: "AXGroup", children: [20], parent: 0, bounds: rect(786, 290, 184, 490)),
+            20: MockNode(role: "AXStaticText", parent: 2, text: "TallSidebarSibling", bounds: rect(788, 332, 176, 32)),
+            3: MockNode(role: "AXStaticText", parent: 0, text: "ThinRegionText", bounds: rect(788, 260, 176, 1)),
+        ])
+        regionBackend.windowRect = rect(0, 0, 970, 784)
+        let regionPolicy = CapturePolicy(allowedApplicationIds: ["com.tencent.qq"], captureScope: "region", fieldSecurity: "denylist")
+        let regionOutcome = SurfaceCaptureRunner.run(
+            adapter: DeclarativeAdapter.qq,
+            application: qqApp,
+            policy: regionPolicy,
+            scope: "region",
+            maxOutputNodes: 16,
+            focus: AXNodeHandle(index: 1),
+            budget: ReadBudget(deadlineMs: 5_000),
+            clock: clock,
+            backend: regionBackend
+        )
+        guard case .success(let regionTree) = regionOutcome else {
+            return XCTFail("Expected QQ region capture to succeed, got \(regionOutcome)")
+        }
+        let regionTexts = Set(regionTree.nodes.compactMap(\.text))
+        XCTAssertTrue(regionTexts.contains("FocusedMember"))
+        XCTAssertTrue(regionTexts.contains("TallSidebarSibling"))
+        XCTAssertTrue(regionTexts.contains("ThinRegionText"))
+        XCTAssertFalse(regionTree.reasons.contains("tree-viewport-clipped"))
     }
 }
