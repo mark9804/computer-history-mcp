@@ -32,6 +32,7 @@ const requiredFiles = [
   'dist/server/stdio-proxy.js',
   'dist/server/auth-store.js',
   'layout-guides/_generic.md',
+  'layout-guides/blender.md',
   'layout-guides/browser-family.md',
   'layout-guides/feishu.md',
   'layout-guides/figma.md',

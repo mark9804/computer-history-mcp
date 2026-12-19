@@ -37,6 +37,7 @@ test('loadLayoutGuides parses built-in guides, supports user overrides, and reje
   assert.equal(ids[0], GENERIC_LAYOUT_GUIDE_ID);
   assert.deepEqual(ids, [
     '_generic',
+    'blender',
     'browser-family',
     'feishu',
     'figma',
@@ -67,6 +68,14 @@ test('loadLayoutGuides parses built-in guides, supports user overrides, and reje
     const actualIds = [...new Set(guide.bundleIds.map((id) => id.toLowerCase()))].sort();
     assert.deepEqual(actualIds, expectedIds, `bundleIds drift between policy-catalog.json and layout-guides/${adapter.id}.md`);
   }
+
+  const blenderGuide = builtIn.findById('blender');
+  assert.ok(blenderGuide);
+  assert.equal(blenderGuide.name, 'Blender');
+  assert.equal(blenderGuide.platform, 'all');
+  assert.equal(blenderGuide.source, 'built-in');
+  assert.ok(blenderGuide.summary.length > 0);
+  assert.deepEqual(blenderGuide.bundleIds, ['org.blenderfoundation.blender', 'blender.exe']);
 
   const figmaGuide = builtIn.findById('figma');
   assert.ok(figmaGuide);
@@ -119,6 +128,8 @@ test('loadLayoutGuides parses built-in guides, supports user overrides, and reje
   assert.equal(builtIn.findByApplicationId('COM.TENCENT.QQ')?.id, 'qq');
   assert.equal(builtIn.findByApplicationId('com.electron.lark')?.id, 'feishu');
   assert.equal(builtIn.findByApplicationId('com.bytedance.feishu')?.id, 'feishu');
+  assert.equal(builtIn.findByApplicationId('org.blenderfoundation.blender')?.id, 'blender');
+  assert.equal(builtIn.findByApplicationId('ORG.BLENDERFOUNDATION.BLENDER')?.id, 'blender');
   assert.equal(builtIn.findByApplicationId('com.figma.Desktop')?.id, 'figma');
   assert.equal(builtIn.findByApplicationId('COM.FIGMA.DESKTOP')?.id, 'figma');
   assert.equal(builtIn.findByApplicationId('com.google.antigravity')?.id, 'vscode-family');
@@ -139,6 +150,8 @@ test('loadLayoutGuides parses built-in guides, supports user overrides, and reje
   // Windows executable and MSIX/UWP package lookups (including case-insensitive variants).
   assert.equal(builtIn.findByApplicationId('feishu.exe')?.id, 'feishu');
   assert.equal(builtIn.findByApplicationId('lark.exe')?.id, 'feishu');
+  assert.equal(builtIn.findByApplicationId('blender.exe')?.id, 'blender');
+  assert.equal(builtIn.findByApplicationId('Blender.EXE')?.id, 'blender');
   assert.equal(builtIn.findByApplicationId('figma.exe')?.id, 'figma');
   assert.equal(builtIn.findByApplicationId('Figma.EXE')?.id, 'figma');
   assert.equal(builtIn.findByApplicationId('qq.exe')?.id, 'qq');
@@ -488,7 +501,7 @@ test('MCP exposes layout guides via initialize.instructions, history_layout_guid
     };
     assert.deepEqual(
       indexPayload.guides.map((g) => g.id),
-      ['_generic', 'browser-family', 'feishu', 'figma', 'qq', 'slack', 'terminal-family', 'typora', 'vscode-family', 'wechat'],
+      ['_generic', 'blender', 'browser-family', 'feishu', 'figma', 'qq', 'slack', 'terminal-family', 'typora', 'vscode-family', 'wechat'],
     );
 
     const qqGuideRes = (await (
@@ -529,6 +542,26 @@ test('MCP exposes layout guides via initialize.instructions, history_layout_guid
     assert.equal(feishuPayload.guide.id, 'feishu');
     assert.ok(feishuPayload.guide.content.includes('发送给'));
     assert.equal(feishuPayload.genericGuide, undefined);
+
+    const blenderGuideRes = (await (
+      await mcpPost(srv.mcpUrl, readLease.token, {
+        jsonrpc: '2.0',
+        id: 600,
+        method: 'tools/call',
+        params: { name: 'history_layout_guide', arguments: { applicationId: 'org.blenderfoundation.blender' } },
+      })
+    ).json()) as { result: { content: Array<{ text: string }> } };
+    const blenderGuidePayload = JSON.parse(blenderGuideRes.result.content[0]!.text) as {
+      matched: boolean;
+      guide: { id: string; uri: string; content: string };
+      genericGuide?: { id: string };
+    };
+    assert.equal(blenderGuidePayload.matched, true);
+    assert.equal(blenderGuidePayload.guide.id, 'blender');
+    assert.equal(blenderGuidePayload.guide.uri, `${LAYOUT_GUIDE_URI_PREFIX}blender`);
+    assert.ok(blenderGuidePayload.guide.content.includes('vision.ocr'));
+    assert.ok(blenderGuidePayload.guide.content.includes('ocr-r<row>-c<col>'));
+    assert.equal(blenderGuidePayload.genericGuide?.id, GENERIC_LAYOUT_GUIDE_ID);
 
     const figmaGuideRes = (await (
       await mcpPost(srv.mcpUrl, readLease.token, {
@@ -602,9 +635,10 @@ test('MCP exposes layout guides via initialize.instructions, history_layout_guid
         method: 'resources/list',
       })
     ).json()) as { result: { resources: Array<{ uri: string; mimeType: string; name: string }> } };
-    assert.equal(resourcesList.result.resources.length, 10);
+    assert.equal(resourcesList.result.resources.length, 11);
     assert.equal(resourcesList.result.resources[0]?.uri, `${LAYOUT_GUIDE_URI_PREFIX}_generic`);
     assert.equal(resourcesList.result.resources[0]?.mimeType, 'text/markdown');
+    assert.ok(resourcesList.result.resources.some((r) => r.uri === `${LAYOUT_GUIDE_URI_PREFIX}blender`));
     assert.ok(resourcesList.result.resources.some((r) => r.uri === `${LAYOUT_GUIDE_URI_PREFIX}browser-family`));
     assert.ok(resourcesList.result.resources.some((r) => r.uri === `${LAYOUT_GUIDE_URI_PREFIX}figma`));
     assert.ok(resourcesList.result.resources.some((r) => r.uri === `${LAYOUT_GUIDE_URI_PREFIX}terminal-family`));
@@ -711,6 +745,7 @@ test('MCP resolves Windows executable and MSIX layout guides, case-insensitive I
   await mockService.start({});
 
   const windowsFixtures = [
+    ['evt_win_blender', 'snap_win_blender', 'blender.exe', 'blender'],
     ['evt_win_feishu', 'snap_win_feishu', 'feishu.exe', 'feishu'],
     ['evt_win_lark', 'snap_win_lark', 'lark.exe', 'feishu'],
     ['evt_win_figma', 'snap_win_figma', 'figma.exe', 'figma'],
@@ -796,6 +831,7 @@ test('MCP resolves Windows executable and MSIX layout guides, case-insensitive I
 
     // Direct history_layout_guide lookups for Windows IDs (including mixed-case variants).
     for (const [appId, expectedId, expectedSnippet] of [
+      ['Blender.EXE', 'blender', 'ocr-r<row>-c<col>'],
       ['feishu.exe', 'feishu', 'Shift + Enter to add a new line'],
       ['Figma.EXE', 'figma', 'Ctrl + \\'],
       ['qq.exe', 'qq', 'Two-Column Alignment'],
