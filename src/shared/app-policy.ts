@@ -183,7 +183,7 @@ export function isOpaqueWindowDiscoveryCandidate(
   }
 
   if (
-    snap.coverage.truncated === true ||
+    (snap.coverage.truncated === true && snap.coverage.missingReasons.length === 0) ||
     !snap.coverage.missingReasons.every((reason) => BENIGN_OPAQUE_MISSING_REASONS.has(reason))
   ) {
     return null;

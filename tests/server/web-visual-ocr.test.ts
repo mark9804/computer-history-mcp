@@ -342,10 +342,28 @@ test('isOpaqueWindowDiscoveryCandidate mirrors OpaqueSurfaceClassifier and priva
     null,
   );
 
-  // Reject: security pruning, truncation, small windows, vision.ocr source, privateState !== normal.
+  // Positive: real macOS Blender 5.3.1 ax.tree snapshot sets truncated:true alongside benign missingReasons.
+  assert.equal(
+    isOpaqueWindowDiscoveryCandidate(
+      makeWindowSurfaceObservation({
+        applicationId: 'org.blenderfoundation.blender',
+        windowSize: { width: 1920, height: 1250 },
+        truncated: true,
+        missingReasons: ['bounded-ax-tree', 'tree-role-unsupported'],
+        nodes: makeBlenderOpaqueNodes(),
+      }),
+      policy,
+    ),
+    'org.blenderfoundation.blender',
+  );
+
+  // Reject: security pruning, unexplained or budget truncation, small windows, vision.ocr source, privateState !== normal.
   for (const variant of [
     { missingReasons: ['tree-security-pruned'] },
-    { truncated: true },
+    { truncated: true, missingReasons: [] },
+    { truncated: true, missingReasons: ['node-budget'] },
+    { truncated: true, missingReasons: ['bounded-ax-tree', 'tree-security-pruned'] },
+    { truncated: true, missingReasons: ['bounded-ax-tree', 'tree-output-budget'] },
     { windowSize: { width: 180, height: 900 } },
     { windowSize: { width: 1440, height: 120 } },
     { source: 'vision.ocr' as const },
