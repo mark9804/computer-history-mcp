@@ -142,7 +142,7 @@ public final class CollectorEngine {
                 consider(recovery.due)
             } else {
                 // Retry waitpid every 25ms while awaiting child exit, bounded by the 1s reap cutoff.
-                consider(min(recovery.started + ReadRecoveryController.reapTimeoutMs, clock.monotonicMs + 25))
+                consider(min(recovery.reapStarted + ReadRecoveryController.reapTimeoutMs, clock.monotonicMs + 25))
             }
         }
         if lifecycle.isSecureInputPaused, let started = secureInputTimeoutReapStartedMs {
@@ -338,7 +338,13 @@ public final class CollectorEngine {
         captureEpoch += 1; focusGeneration += 1
         target = .unresolved(reason: unresolved)
         discardQueuedObservations()
-        if let ticket { return environment.abortTimedOutRead(ticket) }
+        if let ticket {
+            let abortStart = clock.monotonicMs
+            if case .paused(let mode) = lifecycle, lifecycle.readRecovery != nil {
+                lifecycle = .paused(mode.updatingRecovery { $0.reapStarted = abortStart })
+            }
+            return environment.abortTimedOutRead(ticket)
+        }
         if retireInput { environment.retireRead() } else { environment.cancelRead() }
         return .ineligible
     }
@@ -1108,21 +1114,23 @@ public final class CollectorEngine {
                 blockReadRecovery("limit", reason: "read-timeout-exhausted", recovery, requestIdOverride: "input")
                 return
             }
+            let abortStart = clock.monotonicMs
             let cleanup = environment.abortTimedOutRead(ticket)
+            let reapNow = clock.monotonicMs
             guard lifecycle.isSecureInputPaused else { return }
             switch cleanup {
-            case .reaped:
+            case .reaped where reapNow - abortStart < ReadRecoveryController.reapTimeoutMs:
                 _ = recoveryController.beginAttempt(now: now, reconciliationSpacing: reconciliationSpacing, requestId: ticket.debugRequestId)
                 inputSessionEstablished = false
                 readOnlyAXEnablement = true
                 // Defer gap emission until `secure-input-cleared` reopens Host dispatch.
                 pendingSecureInputTimeoutGap = true
-            case .awaitingExit:
+            case .awaitingExit where reapNow - abortStart < ReadRecoveryController.reapTimeoutMs:
                 _ = recoveryController.beginAttempt(now: now, reconciliationSpacing: reconciliationSpacing, requestId: ticket.debugRequestId)
                 inputSessionEstablished = false
                 readOnlyAXEnablement = true
-                secureInputTimeoutReapStartedMs = now
-            case .ineligible, .unconfirmed:
+                secureInputTimeoutReapStartedMs = abortStart
+            case .reaped, .awaitingExit, .ineligible, .unconfirmed:
                 inputSessionUnavailable(WorkerRetirement.Failure.ackFailed.rawValue)
             }
         }
@@ -1134,8 +1142,9 @@ public final class CollectorEngine {
     @discardableResult
     private func resolveSecureInputTimeoutReap() -> Bool {
         guard lifecycle.isSecureInputPaused, let started = secureInputTimeoutReapStartedMs else { return true }
+        let cleanup = environment.timedOutReadCleanup()
         let now = clock.monotonicMs
-        switch environment.timedOutReadCleanup() {
+        switch cleanup {
         case .reaped where now - started < ReadRecoveryController.reapTimeoutMs:
             secureInputTimeoutReapStartedMs = nil
             pendingSecureInputTimeoutGap = true
@@ -1263,7 +1272,7 @@ public final class CollectorEngine {
             if CollectorDebugTrace.enabled {
                 var numbers = ["readRemainingMs": ticket.deadlineMonotonicMs - now]
                 if let requestId = ticket.debugRequestId { numbers["requestId"] = requestId }
-                CollectorDebugTrace.record("engine-read-timeout", numbers: numbers, flags: ["completion": reason != "timeout"], stack: true)
+                CollectorDebugTrace.record("engine-read-timeout", numbers: numbers, flags: ["completion": reason != "timeout"])
             }
             if reason != "timeout", environment.secureInputBlocked {
                 blockReadRecovery("secure-input", reason: "read-timeout-unrecoverable",
@@ -1277,8 +1286,8 @@ public final class CollectorEngine {
                 inputSessionEstablished = false
                 // Synchronous boundary drain inside abortTimedOutRead may already have
                 // interrupted recovery for input-monitoring-* or secure-input; never overwrite it.
-                guard lifecycle.readRecovery != nil else { return }
-                blockReadRecovery("limit", reason: "read-timeout-exhausted", recovery); return
+                guard let currentRecovery = lifecycle.readRecovery else { return }
+                blockReadRecovery("limit", reason: "read-timeout-exhausted", currentRecovery); return
             }
             let (recovery, delay) = recoveryController.beginAttempt(
                 now: now,
@@ -1289,12 +1298,12 @@ public final class CollectorEngine {
             lifecycle = .paused(.readRecovery(recovery, primaryReason: nil))
             let cleanup = boundary("policy-boundary", endInput: false, aborting: ticket, preservePrivateWindowSuppression: preservePrivateSuppression)
             inputSessionEstablished = false
-            guard lifecycle.readRecovery != nil else { return }
+            guard let currentRecovery = lifecycle.readRecovery else { return }
             if cleanup == .reaped || cleanup == .awaitingExit {
                 stateMessage("read-recovery", "read-timeout-recovering")
-                ReadRecoveryController.trace("waiting", "cooldown", recovery, now: clock.monotonicMs, delay: delay)
+                ReadRecoveryController.trace("waiting", "cooldown", currentRecovery, now: clock.monotonicMs, delay: delay)
             }
-            _ = updateReadCleanup(cleanup, recovery)
+            _ = updateReadCleanup(cleanup, currentRecovery)
             return
         }
         outstanding = nil; nextReadFastOnly = false; pendingSubmitFastRead = false

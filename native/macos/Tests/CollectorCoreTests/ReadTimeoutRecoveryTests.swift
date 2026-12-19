@@ -17,6 +17,7 @@ private final class TimeoutRecoveryEnvironment: CollectorEnvironment {
     var abortResult: ReadTimeoutCleanup = .reaped
     var cleanupResult: ReadTimeoutCleanup = .reaped
     var duringValidation: (() -> Void)?
+    var duringPreAbort: (() -> Void)?
     var duringAbort: (() -> Void)?
     var aborted: [ReadTicket] = []
     var launched: [ReadTicket] = []
@@ -49,7 +50,7 @@ private final class TimeoutRecoveryEnvironment: CollectorEnvironment {
         return true
     }
     func endInputActivity() { coarseEnds += 1; coarseActive = false }
-    func clearInputActivity() { clearCalls += 1 }
+    func clearInputActivity() { clearCalls += 1; duringPreAbort?() }
     func validateInputActivity(application: ApplicationIdentity) -> Bool { inputActivityHealthy }
     func readyForRead() -> Bool { ready }
     func launch(_ ticket: ReadTicket) { launched.append(ticket); owned = ticket }
@@ -828,6 +829,82 @@ final class ReadTimeoutRecoveryTests: XCTestCase {
             XCTAssertEqual(h.engine.state, "running")
             XCTAssertEqual(h.reason, .string("secure-input-cleared"))
             XCTAssertEqual(h.observations("gap").last?["payload"]?["diagnostic"]?["code"], .string("read-deadline"))
+        }
+    }
+
+    func testPreAbortHousekeepingStallDoesNotPoisonConfirmedReap() throws {
+        // Reproduces a real macOS stall where pre-abort boundary housekeeping takes ~950ms
+        // before abortTimedOutRead starts, then abortTimedOutRead reaps the child in 125ms
+        // (< 1000ms from abort start, but > 1000ms from initial timeout detection).
+        let h = try TimeoutRecoveryHarness()
+        let ticket = try XCTUnwrap(h.engine.outstanding)
+        var preAbortStalled = false
+        h.env.duringPreAbort = {
+            if !preAbortStalled {
+                preAbortStalled = true
+                h.clock.advance(950)
+            }
+        }
+        h.env.duringAbort = {
+            h.clock.advance(125)
+        }
+        h.env.abortResult = .reaped
+        h.env.cleanupResult = .reaped
+
+        h.expire(ticket)
+        XCTAssertEqual(h.engine.state, "paused")
+        XCTAssertEqual(h.reason, .string("read-timeout-recovering"),
+                       "Confirmed synchronous reap must not be misclassified as worker-exit-unconfirmed due to pre-abort stall")
+        // Backoff (1000ms from timeout detection) already elapsed (1075ms), so next tick recovers cleanly.
+        h.tick()
+        XCTAssertEqual(h.engine.state, "running")
+        XCTAssertEqual(h.reason, .string("read-timeout-recovered"))
+        XCTAssertEqual(h.env.launched.count, 2)
+
+        // Conversely, an .awaitingExit worker must still time out 1000ms after reapStarted.
+        let h2 = try TimeoutRecoveryHarness()
+        let ticket2 = try XCTUnwrap(h2.engine.outstanding)
+        var stalled2 = false
+        h2.env.duringPreAbort = {
+            if !stalled2 {
+                stalled2 = true
+                h2.clock.advance(950)
+            }
+        }
+        h2.env.abortResult = .awaitingExit
+        h2.env.cleanupResult = .awaitingExit
+        h2.expire(ticket2)
+        XCTAssertEqual(h2.reason, .string("read-timeout-recovering"))
+        // Even after crossing started + 1000ms, nextWakeDeadlineMs must remain bounded by reapStarted + 1000ms (25ms poll step, no 1ms spin).
+        h2.tick(after: 100)
+        XCTAssertEqual(h2.engine.nextWakeDeadlineMs, h2.clock.monotonicMs + 25)
+        h2.tick(after: 899)
+        XCTAssertEqual(h2.reason, .string("read-timeout-recovering"), "Reap cutoff is measured from abort start, not pre-abort work")
+        h2.tick(after: 1)
+        XCTAssertEqual(h2.reason, .string("worker-exit-unconfirmed"))
+    }
+
+    func testSecureInputSynchronousRetireTimeoutEnforcesReapCutoff() throws {
+        for cleanupResult: ReadTimeoutCleanup in [.reaped, .awaitingExit] {
+            let h = try TimeoutRecoveryHarness(inputActivity: true)
+            let ticket = try XCTUnwrap(h.engine.outstanding)
+            h.env.secureInputBlocked = true
+            h.engine.secureInputDetected()
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("secure-input-suppressed"))
+
+            h.env.abortResult = cleanupResult
+            h.env.duringAbort = { h.clock.advance(1_000) }
+            h.clock.advance(ticket.deadlineMonotonicMs - h.clock.monotonicMs)
+            h.engine.workerRetiringReadDeadlineReached(ticket)
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("worker-retirement-ack-failed"),
+                           "Synchronous secure-input retire cleanup exceeding 1000ms must fail closed immediately (\(cleanupResult))")
+
+            h.env.secureInputBlocked = false
+            h.engine.desktopChanged(.unlocked, accessibility: true)
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.reason, .string("worker-retirement-ack-failed"))
         }
     }
 }

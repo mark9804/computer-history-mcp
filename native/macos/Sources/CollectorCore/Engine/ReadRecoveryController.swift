@@ -4,14 +4,24 @@ import Foundation
 struct ReadRecoveryState: Equatable {
     let attempt: Int
     let started: Int64
+    var reapStarted: Int64
     var due: Int64
     let requestId: Int64?
     var reaped: Bool
     let ineligibleReason: String?
 
-    init(attempt: Int, started: Int64, due: Int64, requestId: Int64?, reaped: Bool = false, ineligibleReason: String? = nil) {
+    init(
+        attempt: Int,
+        started: Int64,
+        due: Int64,
+        requestId: Int64?,
+        reaped: Bool = false,
+        ineligibleReason: String? = nil,
+        reapStarted: Int64? = nil
+    ) {
         self.attempt = attempt
         self.started = started
+        self.reapStarted = reapStarted ?? started
         self.due = due
         self.requestId = requestId
         self.reaped = reaped
@@ -58,9 +68,9 @@ struct ReadRecoveryController {
 
     func evaluateCleanup(_ cleanup: ReadTimeoutCleanup, recovery: ReadRecoveryState, now: Int64) -> CleanupDecision {
         switch cleanup {
-        case .reaped where now - recovery.started < Self.reapTimeoutMs:
+        case .reaped where now - recovery.reapStarted < Self.reapTimeoutMs:
             return recovery.reaped ? .alreadyReaped : .markReaped
-        case .awaitingExit where now - recovery.started < Self.reapTimeoutMs:
+        case .awaitingExit where now - recovery.reapStarted < Self.reapTimeoutMs:
             return .waiting
         case .reaped, .awaitingExit, .unconfirmed:
             return .block(cause: "worker-exit-unconfirmed", reason: "worker-exit-unconfirmed")
