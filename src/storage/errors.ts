@@ -19,6 +19,7 @@ export type StorageErrorCode =
   | 'invalid-layout-query'
   | 'invalid-layout-position'
   | 'layout-budget-too-small'
+  | 'invalid-chat-stream-query'
   | 'snapshot-ambiguous'
   | 'native-lock-unavailable';
 

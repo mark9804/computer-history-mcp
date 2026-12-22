@@ -1,5 +1,7 @@
 import type {
   CaptureStartOptions,
+  HistoryChatStreamRequest,
+  HistoryChatStreamResult,
   HistoryForgetRequest,
   HistoryForgetResult,
   HistoryLayoutPage,
@@ -16,6 +18,7 @@ import type {
   ServiceLifecycleState,
   ServiceStatus,
 } from '../../src/shared/api-types.ts';
+import { projectChatStreams } from '../../src/host/service/chat-stream.ts';
 import {
   BUILT_IN_ADAPTERS,
   MANDATORY_EXCLUDED_APPLICATION_IDS,
@@ -387,6 +390,11 @@ export function createMockHistoryService(dataRoot: string): MockHistoryService {
         hasMore: false,
       };
       return page;
+    },
+
+    async chatStream(req: HistoryChatStreamRequest): Promise<HistoryChatStreamResult> {
+      calls.push('chatStream');
+      return projectChatStreams(records, req);
     },
 
     async forget(req: HistoryForgetRequest): Promise<HistoryForgetResult> {

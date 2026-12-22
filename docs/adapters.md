@@ -139,6 +139,7 @@ The MCP server exposes these guides without bloating `history_layout` responses:
 - `initialize` advertises `capabilities.resources` and concise `instructions`.
 - `history_layout` appends a lightweight `layoutGuide` pointer (`{ available, id, uri }` or `_generic` fallback).
 - `history_layout_guide` (tool, `read` scope) lists available guides or returns the matched guide alongside `_generic`.
+- `history_chat_stream` (tool, `read` scope) provides a read-only Host-side projection reconstructing deduplicated chronological WeChat and QQ conversations (messages, quotes, speaker attribution basis, unsent drafts, and coverage gaps) directly from stored history without Wire v1 or native collector changes.
 - `resources/list` and `resources/read` (`read` scope) expose each guide as `computer-history://layout-guides/{id}` (`text/markdown`).
 
 ## Windows Adapter Architecture & Conventions (`native/windows/`)

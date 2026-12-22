@@ -6,6 +6,8 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import type {
   CaptureStartOptions,
+  HistoryChatStreamRequest,
+  HistoryChatStreamResult,
   HistoryForgetRequest,
   HistoryForgetResult,
   HistoryLayoutRequest,
@@ -139,6 +141,7 @@ export const SAFE_REASONS: ReadonlySet<string> = new Set<string>([
   'invalid-layout-query',
   'invalid-layout-position',
   'layout-budget-too-small',
+  'invalid-chat-stream-query',
   'snapshot-ambiguous',
   'navigation-cancelled',
   ...KEY_ERROR_CODES,
@@ -773,6 +776,12 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
       exclusive(async () => {
         const persistence = await openStore();
         return persistence.layout(req);
+      }),
+
+    chatStream: (req: HistoryChatStreamRequest): Promise<HistoryChatStreamResult> =>
+      exclusive(async () => {
+        const persistence = await openStore();
+        return persistence.chatStream(req);
       }),
 
     forget: (req: HistoryForgetRequest): Promise<HistoryForgetResult> => {

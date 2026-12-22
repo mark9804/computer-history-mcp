@@ -5,7 +5,7 @@
 ### macOS Local Service & MCP (v0.2)
 
 - **Standalone Daemon & Web Control Panel**: `computer-history-mcp serve` hosting the React 18 + Base UI panel (`Overview & Permissions`, `Capture Scope & Adapters`, `MCP Access`, `History & Forget`) with Admin Token authentication.
-- **Standard MCP Server**: Streamable HTTP (`POST /mcp`) and `computer-history-mcp stdio` proxy supporting `history_status`, `history_search`, `history_read`, `history_layout`, `history_layout_guide`, optional `history_pause`, and opt-in `history_reload` under scoped, revocable `ClientLease` tokens, plus `computer-history://layout-guides/{id}` MCP resources.
+- **Standard MCP Server**: Streamable HTTP (`POST /mcp`) and `computer-history-mcp stdio` proxy supporting `history_status`, `history_search`, `history_read`, `history_layout`, `history_layout_guide`, `history_chat_stream`, optional `history_pause`, and opt-in `history_reload` under scoped, revocable `ClientLease` tokens, plus `computer-history://layout-guides/{id}` MCP resources.
 - **Cross-Platform AEAD Segment Store**: Append-only 4 MiB AES-256-GCM segments (`seg-*.cah`), `store.lock` (`flock` / `LockFileEx`), cold/hot tiered LRU segment indexing, 14-day TTL and 16 GiB budget eviction of closed segments, and EOF torn-frame self-healing.
 - **macOS Collector & AppAdapter Framework**:
   - Process-isolated control loop + ephemeral AX/input workers with atomic deadline fencing.
