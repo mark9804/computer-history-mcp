@@ -132,6 +132,7 @@ test('MCP HTTP endpoint enforces client lease scopes, protocol versions, and imm
       'history_read',
       'history_layout',
       'history_layout_guide',
+      'history_chat_stream',
     ]);
     const searchSpec = readToolSpecs.find((t) => t.name === 'history_search');
     assert.ok(searchSpec?.inputSchema?.properties?.kind?.enum?.includes('exception'));
@@ -150,6 +151,7 @@ test('MCP HTTP endpoint enforces client lease scopes, protocol versions, and imm
         'history_read',
         'history_layout',
         'history_layout_guide',
+        'history_chat_stream',
         'history_pause',
       ],
     );
@@ -695,7 +697,7 @@ test('stdio-proxy and CLI serve/stdio complete live round-trip over ephemeral-po
     assert.equal(r1.id, 1);
     assert.equal(r1.result.serverInfo.name, 'computer-history-mcp');
     assert.equal(r2.id, 2);
-    assert.equal(r2.result.tools.length, 5);
+    assert.equal(r2.result.tools.length, 6);
     assert.equal(r3.id, 3);
     assert.match(r3.result.content[0]?.text ?? '', /Terminal workflow captured/);
 
@@ -801,6 +803,7 @@ test('MCP history_reload enforces opt-in reload scope and handles collector and 
         'history_read',
         'history_layout',
         'history_layout_guide',
+        'history_chat_stream',
         'history_reload',
       ],
     );

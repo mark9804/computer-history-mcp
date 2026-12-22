@@ -26,6 +26,11 @@ import type {
 } from '../shared/api-types.ts';
 import { classifyGap } from '../shared/gap-classification.ts';
 import type {
+  HistoryChatStreamRequest,
+  HistoryChatStreamResult,
+  NormalizedHistoryChatStreamRequest,
+} from '../shared/chat-stream.ts';
+import type {
   HistoryLayoutPosition,
   HistoryLayoutRequest,
   HistoryLayoutResult,
@@ -42,6 +47,14 @@ import type {
 } from '../shared/protocol/generated.ts';
 import { validateMessage } from '../shared/protocol/validate.ts';
 import { canRelateEvidence, evidenceMetadata } from '../host/collectors/evidence-correlator.ts';
+import {
+  HISTORY_CHAT_STREAM_MAX_BYTES,
+  HistoryChatStreamError,
+  MAX_CHAT_STREAM_SCAN_RECORDS,
+  normalizeHistoryChatStreamRequest,
+  projectChatStreams,
+  resolveChatAppFamily,
+} from '../host/service/chat-stream.ts';
 import {
   createHistoryLayoutUnavailable,
   HistoryLayoutError,
@@ -1768,6 +1781,159 @@ export class SegmentStore {
         }
         throw error;
       }
+    });
+  }
+
+  chatStream(input: HistoryChatStreamRequest): Promise<HistoryChatStreamResult> {
+    let options: NormalizedHistoryChatStreamRequest;
+    try {
+      options = normalizeHistoryChatStreamRequest(input);
+    } catch (error) {
+      if (error instanceof HistoryChatStreamError) {
+        return Promise.reject(new StorageError(error.code));
+      }
+      return Promise.reject(toStorageError(error));
+    }
+
+    const generation = this.#generation;
+    return this.#enqueue(async () => {
+      await this.#verifyDirectory();
+      const now = this.#now();
+      await this.#evictExpired(now);
+
+      if (generation !== this.#generation || this.#closing) {
+        rejectStorage('stale-generation');
+      }
+
+      if (resolveChatAppFamily(options.applicationId) === null) {
+        return projectChatStreams([], options, { maxBytes: HISTORY_CHAT_STREAM_MAX_BYTES });
+      }
+
+      const targetLower = options.applicationId.toLowerCase();
+      const targetSegments = this.#segments.filter((seg) => {
+        if (seg.liveRecords === 0) return false;
+        if (options.fromTimeMs !== undefined && seg.maxEventTimeMs < options.fromTimeMs) return false;
+        if (options.toTimeMs !== undefined && seg.minEventTimeMs > options.toTimeMs) return false;
+        for (const appId of seg.applicationIds) {
+          if (appId.toLowerCase() === targetLower) return true;
+        }
+        return false;
+      });
+
+      if (targetSegments.length === 0) {
+        return projectChatStreams([], options, { maxBytes: HISTORY_CHAT_STREAM_MAX_BYTES });
+      }
+
+      // Phase 1: Scan target-application segments newest-first under a dedicated record cap so
+      // unrelated application gaps can never starve the chat stream or trigger full-store decryption.
+      targetSegments.sort((a, b) => b.maxEventTimeMs - a.maxEventTimeMs || b.seq - a.seq);
+
+      const scanCap = MAX_CHAT_STREAM_SCAN_RECORDS;
+      const targetCount = scanCap + 1;
+      const matched: MemoryEntry[] = [];
+      const compareNewestFirst = (a: MemoryEntry, b: MemoryEntry): number =>
+        b.record.eventTimeMs - a.record.eventTimeMs || b.order - a.order;
+
+      for (const seg of targetSegments) {
+        if (matched.length >= targetCount) {
+          const boundaryTime = matched[targetCount - 1]!.record.eventTimeMs;
+          if (seg.maxEventTimeMs < boundaryTime) {
+            break;
+          }
+        }
+
+        const segData = await this.#getSegmentData(seg);
+        let added = false;
+        for (const entry of segData.entries) {
+          const rec = entry.record;
+          if (options.fromTimeMs !== undefined && rec.eventTimeMs < options.fromTimeMs) continue;
+          if (options.toTimeMs !== undefined && rec.eventTimeMs > options.toTimeMs) continue;
+          if (
+            rec.target.kind === 'unresolved' ||
+            rec.target.identity.applicationId.toLowerCase() !== targetLower
+          ) {
+            continue;
+          }
+
+          const kind = rec.payload.kind;
+          if (kind === 'gap') {
+            if (classifyGap(rec.payload) !== 'exception') continue;
+          } else if (
+            kind !== 'surface.snapshot' &&
+            kind !== 'text.snapshot' &&
+            kind !== 'text.changed' &&
+            kind !== 'input.text'
+          ) {
+            continue;
+          }
+
+          matched.push(entry);
+          added = true;
+        }
+
+        if (added) {
+          matched.sort(compareNewestFirst);
+          if (matched.length > targetCount) {
+            matched.length = targetCount;
+          }
+        }
+      }
+
+      const scanTruncated = matched.length > scanCap;
+      if (scanTruncated) {
+        matched.length = scanCap;
+      }
+
+      if (matched.length === 0) {
+        return projectChatStreams([], options, {
+          maxBytes: HISTORY_CHAT_STREAM_MAX_BYTES,
+          scanTruncated: false,
+        });
+      }
+
+      // Phase 2: Collect unresolved exception gaps strictly within the target records' observed span
+      // using a separate bounded pool so they never evict target-app observations.
+      const maxTargetTimeMs = matched[0]!.record.eventTimeMs;
+      const minTargetTimeMs = matched[matched.length - 1]!.record.eventTimeMs;
+      const MAX_UNRESOLVED_GAPS = 500;
+      const gapSegments = this.#segments.filter(
+        (seg) =>
+          seg.liveRecords > 0 &&
+          seg.counts.gapException > 0 &&
+          seg.maxEventTimeMs >= minTargetTimeMs &&
+          seg.minEventTimeMs <= maxTargetTimeMs,
+      );
+      gapSegments.sort((a, b) => b.maxEventTimeMs - a.maxEventTimeMs || b.seq - a.seq);
+
+      const unresolvedGaps: MemoryEntry[] = [];
+      for (const seg of gapSegments) {
+        if (unresolvedGaps.length >= MAX_UNRESOLVED_GAPS) {
+          const boundaryTime = unresolvedGaps[MAX_UNRESOLVED_GAPS - 1]!.record.eventTimeMs;
+          if (seg.maxEventTimeMs < boundaryTime) break;
+        }
+        const segData = await this.#getSegmentData(seg);
+        let addedGap = false;
+        for (const entry of segData.entries) {
+          const rec = entry.record;
+          if (rec.eventTimeMs < minTargetTimeMs || rec.eventTimeMs > maxTargetTimeMs) continue;
+          if (rec.payload.kind !== 'gap' || rec.target.kind !== 'unresolved') continue;
+          if (classifyGap(rec.payload) !== 'exception') continue;
+          unresolvedGaps.push(entry);
+          addedGap = true;
+        }
+        if (addedGap) {
+          unresolvedGaps.sort(compareNewestFirst);
+          if (unresolvedGaps.length > MAX_UNRESOLVED_GAPS) {
+            unresolvedGaps.length = MAX_UNRESOLVED_GAPS;
+          }
+        }
+      }
+
+      const records = [...matched.map((e) => e.record), ...unresolvedGaps.map((e) => e.record)];
+      return projectChatStreams(records, options, {
+        maxBytes: HISTORY_CHAT_STREAM_MAX_BYTES,
+        scanTruncated,
+      });
     });
   }
 

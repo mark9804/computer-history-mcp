@@ -440,7 +440,7 @@ test('E2E HTTP server + MemoryKeyProvider + SegmentStore + Web UI + MCP HTTP & s
     ).json()) as { result: { tools: Array<{ name: string }> } };
     assert.deepEqual(
       readToolsList.result.tools.map((tool) => tool.name),
-      ['history_status', 'history_search', 'history_read', 'history_layout', 'history_layout_guide'],
+      ['history_status', 'history_search', 'history_read', 'history_layout', 'history_layout_guide', 'history_chat_stream'],
     );
 
     const statusTool = parseMcpToolJson<{
@@ -493,6 +493,24 @@ test('E2E HTTP server + MemoryKeyProvider + SegmentStore + Web UI + MCP HTTP & s
       readTool.record.payload.kind === 'text.snapshot' ? readTool.record.payload.text : '',
       'Antigravity SegmentStore architecture notes',
     );
+
+    const chatStreamTool = parseMcpToolJson<{
+      supported: boolean;
+      untrustedData: boolean;
+      sessions: unknown[];
+    }>(
+      await (
+        await mcpRequest(server.mcpUrl, readLease.token, {
+          jsonrpc: '2.0',
+          id: 51,
+          method: 'tools/call',
+          params: { name: 'history_chat_stream', arguments: { applicationId: 'com.tencent.xinWeChat' } },
+        })
+      ).json(),
+    );
+    assert.equal(chatStreamTool.supported, true);
+    assert.equal(chatStreamTool.untrustedData, true);
+    assert.deepEqual(chatStreamTool.sessions, []);
 
     const layoutTool = parseMcpToolJson<{
       found: boolean;
@@ -615,6 +633,7 @@ test('E2E HTTP server + MemoryKeyProvider + SegmentStore + Web UI + MCP HTTP & s
       'history_read',
       'history_layout',
       'history_layout_guide',
+      'history_chat_stream',
       'history_pause',
     ]);
     const pausedResult = parseMcpToolJson<{ state: string; reason: string }>(proxyLines[1]);

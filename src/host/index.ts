@@ -30,6 +30,18 @@ export type { SupervisorOptions, SupervisorStatus } from './collectors/superviso
 export { verifyNativeBinary } from './service/binaries.ts';
 export type { BinaryFacts } from './service/binaries.ts';
 export {
+  HISTORY_CHAT_STREAM_MAX_BYTES,
+  HistoryChatStreamError,
+  MAX_CHAT_STREAM_SCAN_RECORDS,
+  normalizeHistoryChatStreamRequest,
+  projectChatStreams,
+  resolveChatAppFamily,
+} from './service/chat-stream.ts';
+export type {
+  HistoryChatStreamErrorCode,
+  ProjectChatStreamOptions,
+} from './service/chat-stream.ts';
+export {
   createHistoryLayoutUnavailable,
   HISTORY_LAYOUT_MAX_BYTES,
   HistoryLayoutError,

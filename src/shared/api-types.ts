@@ -1,5 +1,21 @@
 import type { CaptureDiagnostics, GapDiagnostic, Observation } from './protocol/generated.ts';
 import type {
+  ChatAppFamily,
+  ChatAttributionBasis,
+  ChatCoverageGap,
+  ChatKind,
+  ChatQuote,
+  ChatRowKind,
+  ChatSpeakerRole,
+  ChatStreamProjectionStats,
+  HistoryChatStreamRequest,
+  HistoryChatStreamResult,
+  NormalizedHistoryChatStreamRequest,
+  ProjectedChatItem,
+  ProjectedChatSession,
+  UnsentComposerDraft,
+} from './chat-stream.ts';
+import type {
   HistoryLayoutNode,
   HistoryLayoutPage,
   HistoryLayoutRequest,
@@ -8,11 +24,25 @@ import type {
 } from './history-layout.ts';
 
 export type {
+  ChatAppFamily,
+  ChatAttributionBasis,
+  ChatCoverageGap,
+  ChatKind,
+  ChatQuote,
+  ChatRowKind,
+  ChatSpeakerRole,
+  ChatStreamProjectionStats,
+  HistoryChatStreamRequest,
+  HistoryChatStreamResult,
   HistoryLayoutNode,
   HistoryLayoutPage,
   HistoryLayoutRequest,
   HistoryLayoutResult,
   HistoryLayoutUnavailable,
+  NormalizedHistoryChatStreamRequest,
+  ProjectedChatItem,
+  ProjectedChatSession,
+  UnsentComposerDraft,
 };
 
 export const SUPPORTED_VISUAL_OCR_LANGUAGES = ['en-US', 'zh-Hans', 'zh-Hant', 'ja-JP', 'ko-KR'] as const;
@@ -309,6 +339,7 @@ export interface HistoryServiceContract {
   search(query: HistoryQuery): Promise<HistoryQueryResult>;
   read(id: string): Promise<HistoryReadResult>;
   layout(req: HistoryLayoutRequest): Promise<HistoryLayoutResult>;
+  chatStream(req: HistoryChatStreamRequest): Promise<HistoryChatStreamResult>;
   forget(req: HistoryForgetRequest): Promise<HistoryForgetResult>;
   openSource(req: OpenSourceRequest): Promise<OpenSourceResult>;
   close(): Promise<void>;
