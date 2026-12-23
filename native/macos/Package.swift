@@ -7,9 +7,11 @@ let package = Package(
     products: [
         .library(name: "HistoryContract", targets: ["HistoryContract"]),
         .library(name: "CollectorCore", targets: ["CollectorCore"]),
+        .library(name: "HostCore", targets: ["HostCore"]),
         .executable(name: "contract-check", targets: ["ContractCheck"]),
         .executable(name: "computer-history-collector", targets: ["ComputerHistoryCollector"]),
         .executable(name: "computer-history-key-store", targets: ["ComputerHistoryKeyStore"]),
+        .executable(name: "ComputerHistoryHost", targets: ["ComputerHistoryHost"]),
     ],
     targets: [
         .target(name: "HistoryContract"),
@@ -46,6 +48,16 @@ let package = Package(
             name: "ComputerHistoryCollector",
             dependencies: ["CollectorRuntime"]
         ),
+        .target(
+            name: "HostCore"
+        ),
+        .executableTarget(
+            name: "ComputerHistoryHost",
+            dependencies: ["HostCore"],
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+            ]
+        ),
         .testTarget(
             name: "HistoryContractTests",
             dependencies: ["HistoryContract"]
@@ -61,6 +73,10 @@ let package = Package(
         .testTarget(
             name: "CollectorRuntimeTests",
             dependencies: ["CollectorRuntime", "CollectorCore", "CCollectorSupport"]
+        ),
+        .testTarget(
+            name: "HostCoreTests",
+            dependencies: ["HostCore"]
         ),
     ]
 )

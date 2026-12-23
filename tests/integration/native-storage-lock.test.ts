@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import type { Socket } from 'node:net';
-import { copyFile, lstat, mkdir, mkdtemp, open, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -374,5 +374,88 @@ test('loader rejects corrupt hash, symlink, oversized and mismatched manifests',
       }
       checkIsolated(fixture.loader, 'native-lock-unavailable');
     });
+  }
+});
+
+test('loadNativeStorageLock supports split addon/manifest bundle paths and rejects unsafe permissions or symlinks', supportedOs, async (t) => {
+  const dir = await temporary(t);
+  const pluginsDir = join(dir, 'PlugIns');
+  const manifestsDir = join(dir, 'Resources', 'manifests');
+  await mkdir(pluginsDir, { recursive: true, mode: 0o700 });
+  await mkdir(manifestsDir, { recursive: true, mode: 0o700 });
+
+  const addonCopy = join(pluginsDir, filename);
+  const manifestCopy = join(manifestsDir, manifestName);
+  await copyFile(join(nativeDirectory, filename), addonCopy);
+  await copyFile(join(nativeDirectory, manifestName), manifestCopy);
+  if (process.platform !== 'win32') {
+    await chmod(addonCopy, 0o644);
+    await chmod(manifestCopy, 0o644);
+  }
+
+  // Run positive DLL/addon load in a short-lived child process so Windows releases the DLL lock before temp cleanup.
+  const positiveProbe = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import assert from 'node:assert/strict';
+       import { loadNativeStorageLock } from ${JSON.stringify(pathToFileURL(modulePath).href)};
+       const loaded = await loadNativeStorageLock();
+       assert.equal(typeof loaded.tryLock, 'function');
+       assert.equal(typeof loaded.unlock, 'function');
+       console.log('loaded');`,
+    ],
+    {
+      encoding: 'utf8',
+      env: {
+        ...env,
+        COMPUTER_HISTORY_STORAGE_LOCK_PATH: addonCopy,
+        COMPUTER_HISTORY_STORAGE_LOCK_MANIFEST_PATH: manifestCopy,
+      },
+      timeout: 5000,
+      maxBuffer: 16384,
+    },
+  );
+  assert.equal(positiveProbe.status, 0, positiveProbe.stderr || positiveProbe.error?.message);
+  assert.equal(positiveProbe.stdout.trim(), 'loaded');
+
+  // Explicit addonPath outside COMPUTER_HISTORY_STORAGE_LOCK_PATH must not inherit an unrelated env manifest path.
+  await assert.rejects(
+    loadNativeStorageLock({
+      addonPath: addonCopy,
+      env: {
+        COMPUTER_HISTORY_STORAGE_LOCK_PATH: join(dir, 'other', filename),
+        COMPUTER_HISTORY_STORAGE_LOCK_MANIFEST_PATH: manifestCopy,
+      },
+    }),
+    { code: 'native-lock-unavailable' },
+  );
+
+  // Relative paths fail closed.
+  await assert.rejects(
+    loadNativeStorageLock({ addonPath: 'relative/addon.node', manifestPath: manifestCopy }),
+    { code: 'native-lock-unavailable' },
+  );
+  await assert.rejects(
+    loadNativeStorageLock({ addonPath: addonCopy, manifestPath: 'relative/manifest.json' }),
+    { code: 'native-lock-unavailable' },
+  );
+
+  if (process.platform !== 'win32') {
+    // Symlinked manifest directory fails closed.
+    const symlinkManifestDir = join(dir, 'manifests-link');
+    await symlink(manifestsDir, symlinkManifestDir);
+    await assert.rejects(
+      loadNativeStorageLock({ addonPath: addonCopy, manifestPath: join(symlinkManifestDir, manifestName) }),
+      { code: 'native-lock-unavailable' },
+    );
+
+    // Group/world-writable addon fails closed.
+    await chmod(addonCopy, 0o664);
+    await assert.rejects(
+      loadNativeStorageLock({ addonPath: addonCopy, manifestPath: manifestCopy }),
+      { code: 'native-lock-unavailable' },
+    );
   }
 });

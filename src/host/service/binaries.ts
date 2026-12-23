@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { isPosixPlatform } from '../../storage/platform-paths.ts';
 
 export interface BinaryFacts {
@@ -8,9 +8,36 @@ export interface BinaryFacts {
   sha256: string;
 }
 
+export interface VerifyNativeBinaryOptions {
+  manifestDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+function sameDirectory(a: string, b: string): boolean {
+  const left = resolve(a);
+  const right = resolve(b);
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+function resolveManifestDirectory(binaryPath: string, options: VerifyNativeBinaryOptions): string {
+  if (options.manifestDir !== undefined) {
+    return options.manifestDir;
+  }
+  const env = options.env ?? process.env;
+  const envManifestDir = env.COMPUTER_HISTORY_NATIVE_MANIFEST_DIR?.trim();
+  if (envManifestDir) {
+    const envBinDir = env.COMPUTER_HISTORY_NATIVE_BIN_DIR?.trim();
+    if (!envBinDir || sameDirectory(dirname(binaryPath), envBinDir)) {
+      return envManifestDir;
+    }
+  }
+  return dirname(binaryPath);
+}
+
 export async function verifyNativeBinary(
   path: string,
   name: 'computer-history-collector' | 'computer-history-key-store',
+  options: VerifyNativeBinaryOptions = {},
 ): Promise<BinaryFacts> {
   if (!isAbsolute(path)) {
     throw new Error('native-path-must-be-absolute');
@@ -29,7 +56,16 @@ export async function verifyNativeBinary(
     throw new Error('unsafe-native-file');
   }
 
-  const manifestPath = join(dirname(path), 'manifest.json');
+  const manifestDir = resolveManifestDirectory(path, options);
+  if (!isAbsolute(manifestDir)) {
+    throw new Error('unsafe-native-manifest');
+  }
+  const manifestDirStat = await lstat(manifestDir);
+  if (manifestDirStat.isSymbolicLink() || !manifestDirStat.isDirectory()) {
+    throw new Error('unsafe-native-manifest');
+  }
+
+  const manifestPath = join(manifestDir, 'manifest.json');
   const manifestStat = await lstat(manifestPath);
   if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.size > 16384) {
     throw new Error('unsafe-native-manifest');

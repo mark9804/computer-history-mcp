@@ -1,0 +1,137 @@
+import Foundation
+import XCTest
+@testable import HostCore
+
+final class MenuProjectionTests: XCTestCase {
+    func testProjectionsCoverAllLifecycleKeychainPermissionAndFaultStates() {
+        let starting = MenuProjection.project(workerState: .starting, status: nil, port: 43180)
+        XCTAssertEqual(starting.badgeState, .idle)
+        XCTAssertEqual(starting.headlineText, "Server Starting...")
+        XCTAssertEqual(starting.mcpEndpointURL, "http://127.0.0.1:43180/mcp")
+        XCTAssertNil(starting.primaryCaptureAction)
+
+        let faulted = MenuProjection.project(workerState: .faulted, status: nil, port: 43180)
+        XCTAssertEqual(faulted.badgeState, .attention)
+        XCTAssertTrue(faulted.showRestartServer)
+        XCTAssertFalse(faulted.canReloadCollector)
+
+        let notInit = MenuProjection.project(
+            workerState: .running,
+            status: ObservedStatus(state: "not-initialized", reason: ""),
+            port: 43180
+        )
+        XCTAssertEqual(notInit.badgeState, .idle)
+        XCTAssertTrue(notInit.showInitializeStorage)
+        XCTAssertFalse(notInit.showAuthorizeKeychain)
+
+        let indexing = MenuProjection.project(
+            workerState: .running,
+            status: ObservedStatus(
+                state: "not-initialized",
+                reason: "",
+                storageInitProgress: ObservedStorageInitProgress(
+                    phase: "segments",
+                    segmentsLoaded: 12,
+                    segmentsTotal: 28,
+                    bytesLoaded: 12_000,
+                    bytesTotal: 28_000
+                )
+            ),
+            port: 43180
+        )
+        XCTAssertEqual(indexing.badgeState, .idle)
+        XCTAssertEqual(indexing.headlineText, "Opening Store (43% - 12/28 segments)...")
+        XCTAssertFalse(indexing.showInitializeStorage)
+
+        let keychainRequired = MenuProjection.project(
+            workerState: .running,
+            status: ObservedStatus(state: "not-initialized", reason: "keychain-ui-required"),
+            port: 43180
+        )
+        XCTAssertEqual(keychainRequired.badgeState, .attention)
+        XCTAssertEqual(keychainRequired.headlineText, "Keychain Access Required")
+        XCTAssertTrue(keychainRequired.showAuthorizeKeychain)
+        XCTAssertFalse(keychainRequired.showInitializeStorage)
+
+        let axNotGranted = MenuProjection.project(
+            workerState: .running,
+            status: ObservedStatus(
+                state: "stopped",
+                reason: "",
+                permissions: ObservedPermissions(accessibility: "not-granted", inputMonitoring: "granted", screenRecording: "granted")
+            ),
+            port: 43180
+        )
+        XCTAssertEqual(axNotGranted.badgeState, .attention)
+        XCTAssertEqual(axNotGranted.headlineText, "Accessibility Permission Required")
+
+        let running = MenuProjection.project(
+            workerState: .running,
+            status: ObservedStatus(
+                state: "running",
+                reason: "",
+                permissions: ObservedPermissions(accessibility: "granted", inputMonitoring: "granted", screenRecording: "granted")
+            ),
+            port: 43180
+        )
+        XCTAssertEqual(running.badgeState, .running)
+        XCTAssertEqual(running.primaryCaptureAction, .pause)
+        XCTAssertTrue(running.canStopCapture)
+        XCTAssertTrue(running.canReloadCollector)
+
+        let userPaused = MenuProjection.project(
+            workerState: .running,
+            status: ObservedStatus(state: "paused", reason: "user-paused"),
+            port: 43180
+        )
+        XCTAssertEqual(userPaused.badgeState, .paused)
+        XCTAssertEqual(userPaused.headlineText, "Capture Paused")
+        XCTAssertEqual(userPaused.primaryCaptureAction, .resume)
+        XCTAssertTrue(userPaused.canStopCapture)
+
+        let faultPaused = MenuProjection.project(
+            workerState: .running,
+            status: ObservedStatus(state: "paused", reason: "input-monitoring-disabled"),
+            port: 43180
+        )
+        XCTAssertEqual(faultPaused.badgeState, .attention)
+        XCTAssertEqual(faultPaused.headlineText, "Capture Paused (input-monitoring-disabled)")
+
+        let stopped = MenuProjection.project(
+            workerState: .running,
+            status: ObservedStatus(state: "stopped", reason: ""),
+            port: 43180
+        )
+        XCTAssertEqual(stopped.badgeState, .idle)
+        XCTAssertEqual(stopped.primaryCaptureAction, .start)
+        XCTAssertFalse(stopped.canStopCapture)
+    }
+
+    func testStatusResponseParserPreservesOpaqueActiveScopeJSON() throws {
+        let json = """
+        {
+          "status": {
+            "state": "running",
+            "reason": "",
+            "activeScope": {
+              "applicationScope": "denylist",
+              "visualOcrLanguages": ["en", "zh-Hans"]
+            }
+          },
+          "permissions": {
+            "accessibility": "granted",
+            "inputMonitoring": "granted",
+            "screenRecording": "not-granted"
+          }
+        }
+        """
+        let parsed = try StatusResponseParser.parse(Data(json.utf8))
+        XCTAssertEqual(parsed.status.state, "running")
+        XCTAssertEqual(parsed.status.permissions?.accessibility, "granted")
+        XCTAssertEqual(parsed.status.permissions?.screenRecording, "not-granted")
+        let scopeData = try XCTUnwrap(parsed.activeScopeJSON)
+        let scopeObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: scopeData) as? [String: Any])
+        XCTAssertEqual(scopeObj["applicationScope"] as? String, "denylist")
+        XCTAssertEqual(scopeObj["visualOcrLanguages"] as? [String], ["en", "zh-Hans"])
+    }
+}

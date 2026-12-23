@@ -180,6 +180,13 @@ export function createMockHistoryService(dataRoot: string): MockHistoryService {
       return buildStatus();
     },
 
+    async authorizeKey(): Promise<ServiceStatus> {
+      calls.push('authorizeKey');
+      state = 'stopped';
+      reason = 'ready';
+      return buildStatus();
+    },
+
     async checkPermissions(): Promise<PermissionStatus> {
       calls.push('checkPermissions');
       return { ...permissions };

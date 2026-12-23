@@ -33,6 +33,7 @@ export const SYSTEM_UI_SKIP_APPLICATION_IDS: readonly string[] = Object.freeze([
   'com.apple.localauthenticationremoteservice',
   'com.apple.loginwindow',
   'com.apple.usernotificationcenter',
+  'com.computer-history.mcp.host',
   'lockapp.exe',
   'logonui.exe',
   'credentialuibroker.exe',

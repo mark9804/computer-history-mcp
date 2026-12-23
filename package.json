@@ -47,6 +47,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:native": "node scripts/build.mjs --native",
+    "build:macos-app": "node scripts/build-macos-app.mjs",
     "build:client": "node scripts/build-client.mjs",
     "build:storage-lock": "node scripts/build-storage-lock.mjs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",

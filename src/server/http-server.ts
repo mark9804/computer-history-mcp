@@ -502,6 +502,13 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
       return;
     }
 
+    if (method === 'POST' && pathname === '/api/key/authorize') {
+      await readJsonObject(req);
+      const status = await service.authorizeKey();
+      sendJson(res, 200, status);
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/permissions') {
       const permissions = await service.checkPermissions();
       sendJson(res, 200, permissions);

@@ -644,6 +644,28 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
         return snapshotStatus();
       }),
 
+    authorizeKey: () =>
+      exclusive(async () => {
+        storageInitProgress = {
+          phase: 'key',
+          segmentsLoaded: 0,
+          segmentsTotal: 0,
+          bytesLoaded: 0,
+          bytesTotal: 0,
+        };
+        try {
+          await verifyKeyHelperIfNeeded();
+          await keyProvider.authorizeKeyAccess?.();
+          const key = await keyProvider.getOrCreateKey();
+          key.fill(0);
+          await openStore();
+          reason = '';
+        } finally {
+          storageInitProgress = null;
+        }
+        return snapshotStatus();
+      }),
+
     checkPermissions: () => exclusive(() => runPermissionAction('check')),
     requestAccessibility: () => exclusive(() => runPermissionAction('request-accessibility')),
     openAccessibilitySettings: () => exclusive(() => runPermissionAction('open-accessibility-settings')),

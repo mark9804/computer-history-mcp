@@ -69,10 +69,15 @@ function formatUsage(): string {
   ].join('\n');
 }
 
-function createDefaultHistoryService(config: ServeResolvedConfig): HistoryServiceContract {
+function createDefaultHistoryService(
+  config: ServeResolvedConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): HistoryServiceContract {
   const exeSuffix = process.platform === 'win32' ? '.exe' : '';
-  const collectorPath = join(config.pkgRoot, 'native-bin', `computer-history-collector${exeSuffix}`);
-  const keyStorePath = join(config.pkgRoot, 'native-bin', `computer-history-key-store${exeSuffix}`);
+  const rawBinDir = env.COMPUTER_HISTORY_NATIVE_BIN_DIR?.trim();
+  const nativeBinDir = rawBinDir ? resolve(rawBinDir) : join(config.pkgRoot, 'native-bin');
+  const collectorPath = join(nativeBinDir, `computer-history-collector${exeSuffix}`);
+  const keyStorePath = join(nativeBinDir, `computer-history-key-store${exeSuffix}`);
 
   return createHistoryService({
     dataRoot: config.dataDir,
@@ -441,8 +446,9 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
         return 0;
       }
 
-      const serviceFactory = runtime.createService ?? createDefaultHistoryService;
-      const service = await serviceFactory(resolvedConfig);
+      const service = runtime.createService
+        ? await runtime.createService(resolvedConfig)
+        : createDefaultHistoryService(resolvedConfig, env);
 
       // Consume one-shot restart handoff (immediately unlinked; never auto-starts without an unexpired file).
       const resumedScope = await consumeRestartResume(dataDir);

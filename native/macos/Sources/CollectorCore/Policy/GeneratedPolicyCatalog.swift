@@ -41,6 +41,7 @@ public enum GeneratedPolicyCatalog {
         "com.apple.localauthenticationremoteservice",
         "com.apple.loginwindow",
         "com.apple.usernotificationcenter",
+        "com.computer-history.mcp.host",
     ]
 
     public static let browserFamilies: [String] = [

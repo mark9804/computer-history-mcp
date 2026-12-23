@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough, Writable } from 'node:stream';
 import { createHash } from 'node:crypto';
-import { mkdtemp, realpath, lstat, readdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, lstat, readdir, readFile, symlink, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { verifyNativeBinary } from '../../src/host/service/binaries.ts';
@@ -1118,6 +1118,83 @@ test(
     await assert.rejects(
       verifyNativeBinary(binaryPath, 'computer-history-collector'),
       /native-hash-mismatch/,
+    );
+  },
+);
+
+test(
+  'verifyNativeBinary supports explicit and env-scoped split manifest directory and rejects unsafe manifest directories',
+  onlyMac,
+  async (t) => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), 'chmcp-bin-split-manifest-')));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const helpersDir = join(dir, 'Helpers');
+    const manifestsDir = join(dir, 'Resources', 'manifests');
+    const otherDir = join(dir, 'Other');
+    await mkdir(helpersDir, { recursive: true, mode: 0o700 });
+    await mkdir(manifestsDir, { recursive: true, mode: 0o700 });
+    await mkdir(otherDir, { recursive: true, mode: 0o700 });
+
+    const binaryPath = join(helpersDir, 'computer-history-collector');
+    const binaryBytes = 'synthetic-bundled-collector';
+    await writeFile(binaryPath, binaryBytes, { mode: 0o755 });
+    const binaryHash = createHash('sha256').update(binaryBytes).digest('hex');
+
+    await writeFile(
+      join(manifestsDir, 'manifest.json'),
+      JSON.stringify({
+        version: 1,
+        platform: process.platform,
+        arch: process.arch,
+        files: {
+          'computer-history-collector': { sha256: binaryHash },
+        },
+      }),
+      { mode: 0o644 },
+    );
+
+    const byOption = await verifyNativeBinary(binaryPath, 'computer-history-collector', {
+      manifestDir: manifestsDir,
+    });
+    assert.equal(byOption.sha256, binaryHash);
+
+    const byEnv = await verifyNativeBinary(binaryPath, 'computer-history-collector', {
+      env: {
+        COMPUTER_HISTORY_NATIVE_BIN_DIR: helpersDir,
+        COMPUTER_HISTORY_NATIVE_MANIFEST_DIR: manifestsDir,
+      },
+    });
+    assert.equal(byEnv.sha256, binaryHash);
+
+    // Unrelated directory does not accidentally inherit COMPUTER_HISTORY_NATIVE_MANIFEST_DIR when BIN_DIR is scoped.
+    const otherBin = join(otherDir, 'computer-history-collector');
+    await writeFile(otherBin, binaryBytes, { mode: 0o755 });
+    await assert.rejects(
+      verifyNativeBinary(otherBin, 'computer-history-collector', {
+        env: {
+          COMPUTER_HISTORY_NATIVE_BIN_DIR: helpersDir,
+          COMPUTER_HISTORY_NATIVE_MANIFEST_DIR: manifestsDir,
+        },
+      }),
+      { code: 'ENOENT' },
+    );
+
+    // Relative manifestDir fails closed.
+    await assert.rejects(
+      verifyNativeBinary(binaryPath, 'computer-history-collector', {
+        manifestDir: 'relative/manifests',
+      }),
+      /unsafe-native-manifest/,
+    );
+
+    // Symlinked manifestDir fails closed.
+    const symlinkManifestDir = join(dir, 'symlink-manifests');
+    await symlink(manifestsDir, symlinkManifestDir);
+    await assert.rejects(
+      verifyNativeBinary(binaryPath, 'computer-history-collector', {
+        manifestDir: symlinkManifestDir,
+      }),
+      /unsafe-native-manifest/,
     );
   },
 );

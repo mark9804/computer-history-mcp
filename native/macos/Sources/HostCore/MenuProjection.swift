@@ -1,0 +1,293 @@
+import Foundation
+
+public enum WorkerRuntimeState: Sendable, Equatable {
+    case starting
+    case running
+    case faulted
+}
+
+public enum HostBadgeState: String, Sendable, Equatable {
+    case running
+    case paused
+    case attention
+    case idle
+}
+
+public enum PrimaryCaptureAction: Sendable, Equatable {
+    case start
+    case pause
+    case resume
+
+    public var menuTitle: String {
+        switch self {
+        case .start:
+            return "Start Capture"
+        case .pause:
+            return "Pause Capture"
+        case .resume:
+            return "Resume Capture"
+        }
+    }
+}
+
+public struct ObservedStorageInitProgress: Sendable, Equatable {
+    public let phase: String
+    public let segmentsLoaded: Int
+    public let segmentsTotal: Int
+    public let bytesLoaded: Int64
+    public let bytesTotal: Int64
+
+    public init(
+        phase: String,
+        segmentsLoaded: Int,
+        segmentsTotal: Int,
+        bytesLoaded: Int64,
+        bytesTotal: Int64
+    ) {
+        self.phase = phase
+        self.segmentsLoaded = segmentsLoaded
+        self.segmentsTotal = segmentsTotal
+        self.bytesLoaded = bytesLoaded
+        self.bytesTotal = bytesTotal
+    }
+}
+
+public struct ObservedPermissions: Sendable, Equatable {
+    public let accessibility: String
+    public let inputMonitoring: String
+    public let screenRecording: String
+
+    public init(accessibility: String, inputMonitoring: String, screenRecording: String) {
+        self.accessibility = accessibility
+        self.inputMonitoring = inputMonitoring
+        self.screenRecording = screenRecording
+    }
+}
+
+public struct ObservedStatus: Sendable, Equatable {
+    public let state: String
+    public let reason: String
+    public let storageInitProgress: ObservedStorageInitProgress?
+    public let permissions: ObservedPermissions?
+
+    public init(
+        state: String,
+        reason: String,
+        storageInitProgress: ObservedStorageInitProgress? = nil,
+        permissions: ObservedPermissions? = nil
+    ) {
+        self.state = state
+        self.reason = reason
+        self.storageInitProgress = storageInitProgress
+        self.permissions = permissions
+    }
+}
+
+public struct ParsedStatusResponse: Sendable, Equatable {
+    public let status: ObservedStatus
+    public let activeScopeJSON: Data?
+
+    public init(status: ObservedStatus, activeScopeJSON: Data?) {
+        self.status = status
+        self.activeScopeJSON = activeScopeJSON
+    }
+}
+
+public enum StatusParseError: Error, Sendable, Equatable {
+    case invalidPayload
+}
+
+public enum StatusResponseParser {
+    /// Parses both `/api/status` envelopes (`{ status, permissions }`) and direct `ServiceStatus` objects.
+    public static func parse(_ data: Data) throws -> ParsedStatusResponse {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw StatusParseError.invalidPayload
+        }
+
+        let statusObject: [String: Any]
+        let permissionsObject: [String: Any]?
+        if let nested = root["status"] as? [String: Any] {
+            statusObject = nested
+            permissionsObject = root["permissions"] as? [String: Any]
+        } else {
+            statusObject = root
+            permissionsObject = nil
+        }
+
+        guard let state = statusObject["state"] as? String else {
+            throw StatusParseError.invalidPayload
+        }
+        let reason = (statusObject["reason"] as? String) ?? ""
+
+        var initProgress: ObservedStorageInitProgress? = nil
+        if let progressObj = statusObject["storageInitProgress"] as? [String: Any],
+           let phase = progressObj["phase"] as? String {
+            initProgress = ObservedStorageInitProgress(
+                phase: phase,
+                segmentsLoaded: (progressObj["segmentsLoaded"] as? NSNumber)?.intValue ?? 0,
+                segmentsTotal: (progressObj["segmentsTotal"] as? NSNumber)?.intValue ?? 0,
+                bytesLoaded: (progressObj["bytesLoaded"] as? NSNumber)?.int64Value ?? 0,
+                bytesTotal: (progressObj["bytesTotal"] as? NSNumber)?.int64Value ?? 0
+            )
+        }
+
+        var permissions: ObservedPermissions? = nil
+        if let permObj = permissionsObject {
+            permissions = ObservedPermissions(
+                accessibility: (permObj["accessibility"] as? String) ?? "unknown",
+                inputMonitoring: (permObj["inputMonitoring"] as? String) ?? "unknown",
+                screenRecording: (permObj["screenRecording"] as? String) ?? "unknown"
+            )
+        }
+
+        var activeScopeJSON: Data? = nil
+        if let rawScope = statusObject["activeScope"], !(rawScope is NSNull) {
+            if JSONSerialization.isValidJSONObject(rawScope) {
+                activeScopeJSON = try? JSONSerialization.data(withJSONObject: rawScope, options: [])
+            }
+        }
+
+        return ParsedStatusResponse(
+            status: ObservedStatus(
+                state: state,
+                reason: reason,
+                storageInitProgress: initProgress,
+                permissions: permissions
+            ),
+            activeScopeJSON: activeScopeJSON
+        )
+    }
+}
+
+public struct MenuProjection: Sendable, Equatable {
+    public let badgeState: HostBadgeState
+    public let headlineText: String
+    public let showAuthorizeKeychain: Bool
+    public let showInitializeStorage: Bool
+    public let primaryCaptureAction: PrimaryCaptureAction?
+    public let canStopCapture: Bool
+    public let canReloadCollector: Bool
+    public let showRestartServer: Bool
+    public let mcpEndpointURL: String
+
+    private static let benignPausedReasons: Set<String> = [
+        "",
+        "paused",
+        "user-paused",
+        "stopped",
+        "ready",
+    ]
+
+    public static func project(
+        workerState: WorkerRuntimeState,
+        status: ObservedStatus?,
+        port: UInt16
+    ) -> MenuProjection {
+        let mcpURL = "http://127.0.0.1:\(port)/mcp"
+
+        if workerState == .faulted {
+            return MenuProjection(
+                badgeState: .attention,
+                headlineText: "Background Server Stopped (Crash Loop)",
+                showAuthorizeKeychain: false,
+                showInitializeStorage: false,
+                primaryCaptureAction: nil,
+                canStopCapture: false,
+                canReloadCollector: false,
+                showRestartServer: true,
+                mcpEndpointURL: mcpURL
+            )
+        }
+
+        guard let status else {
+            return MenuProjection(
+                badgeState: .idle,
+                headlineText: "Server Starting...",
+                showAuthorizeKeychain: false,
+                showInitializeStorage: false,
+                primaryCaptureAction: nil,
+                canStopCapture: false,
+                canReloadCollector: false,
+                showRestartServer: false,
+                mcpEndpointURL: mcpURL
+            )
+        }
+
+        let needsKeychainAuth = status.reason == "keychain-ui-required" || status.reason == "key-denied"
+        let accessibilityNotGranted = status.permissions?.accessibility == "not-granted"
+        let pausedFault = status.state == "paused" && !benignPausedReasons.contains(status.reason)
+
+        let badgeState: HostBadgeState
+        if needsKeychainAuth || status.state == "failed" || accessibilityNotGranted || pausedFault {
+            badgeState = .attention
+        } else if status.state == "running" {
+            badgeState = .running
+        } else if status.state == "paused" {
+            badgeState = .paused
+        } else {
+            badgeState = .idle
+        }
+
+        let headlineText: String
+        if let progress = status.storageInitProgress {
+            if progress.segmentsTotal > 0 {
+                let pct = min(100, max(0, Int((Double(progress.segmentsLoaded) * 100.0 / Double(progress.segmentsTotal)).rounded())))
+                headlineText = "Opening Store (\(pct)% - \(progress.segmentsLoaded)/\(progress.segmentsTotal) segments)..."
+            } else {
+                headlineText = "Opening Store..."
+            }
+        } else if needsKeychainAuth {
+            headlineText = "Keychain Access Required"
+        } else if accessibilityNotGranted {
+            headlineText = "Accessibility Permission Required"
+        } else {
+            switch status.state {
+            case "running":
+                headlineText = "Capturing Desktop History"
+            case "paused":
+                if pausedFault {
+                    headlineText = "Capture Paused (\(status.reason))"
+                } else {
+                    headlineText = "Capture Paused"
+                }
+            case "stopped":
+                headlineText = "Ready (Capture Stopped)"
+            case "not-initialized":
+                headlineText = "Storage Not Initialized"
+            case "failed":
+                headlineText = status.reason.isEmpty ? "Capture Failed" : "Capture Failed (\(status.reason))"
+            default:
+                headlineText = "Status: \(status.state)"
+            }
+        }
+
+        let primaryAction: PrimaryCaptureAction?
+        switch status.state {
+        case "running":
+            primaryAction = .pause
+        case "paused":
+            primaryAction = .resume
+        case "stopped":
+            primaryAction = .start
+        default:
+            primaryAction = nil
+        }
+
+        let showInitializeStorage =
+            status.state == "not-initialized" &&
+            !needsKeychainAuth &&
+            status.storageInitProgress == nil
+
+        return MenuProjection(
+            badgeState: badgeState,
+            headlineText: headlineText,
+            showAuthorizeKeychain: needsKeychainAuth,
+            showInitializeStorage: showInitializeStorage,
+            primaryCaptureAction: primaryAction,
+            canStopCapture: status.state == "running" || status.state == "paused",
+            canReloadCollector: workerState == .running,
+            showRestartServer: false,
+            mcpEndpointURL: mcpURL
+        )
+    }
+}
