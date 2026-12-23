@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
-import { createManagedRunner } from '../../src/host/managed-runner.ts';
+import { createManagedRunner, ManagedRunnerError } from '../../src/host/managed-runner.ts';
 import type { SubprocessRunRequest } from '../../src/host/managed-runner.ts';
 import type { ManagedProcess, SpawnManaged } from '../../src/host/collectors/process.ts';
 import { createHistoryService, HistoryOperationError } from '../../src/host/service/history-service.ts';
@@ -193,6 +193,75 @@ test('MacKeychainKeyProvider fails closed on denied, malformed, oversized, and f
       },
     });
     await assert.rejects(provider.readKey(), expectKeyError(tc.code));
+  }
+});
+
+test('MacKeychainKeyProvider authorizeKeyAccess uses 60s default timeout, handles ok/missing, and rejects any key payload', async () => {
+  const requests: SubprocessRunRequest[] = [];
+  const returnedBuffers: Buffer[] = [];
+
+  const okProvider = new MacKeychainKeyProvider({
+    executable: FAKE_KEY_HELPER,
+    service: 'com.computer-history.mcp',
+    account: 'history.test-dev',
+    async runner(req) {
+      requests.push(req);
+      const buf = helperJson('ok');
+      returnedBuffers.push(buf);
+      return { stdout: buf, exitCode: 0 };
+    },
+  });
+  assert.equal(await okProvider.authorizeKeyAccess(), 'authorized');
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0]?.args, ['--command', 'authorize']);
+  assert.equal(requests[0]?.timeoutMs, 60_000);
+  assert.deepEqual(JSON.parse(String(requests[0]?.stdin)), {
+    version: 1,
+    command: 'authorize',
+    service: 'com.computer-history.mcp',
+    account: 'history.test-dev',
+  });
+  assert.equal(
+    returnedBuffers[0]?.every((byte) => byte === 0),
+    true,
+  );
+
+  const missingProvider = new MacKeychainKeyProvider({
+    executable: FAKE_KEY_HELPER,
+    authorizeTimeoutMs: 12_000,
+    async runner(req) {
+      assert.equal(req.timeoutMs, 12_000);
+      return { stdout: helperJson('missing', undefined, { phase: 'authorize', osStatus: -25300 }), exitCode: 0 };
+    },
+  });
+  assert.equal(await missingProvider.authorizeKeyAccess(), 'missing');
+
+  const timeoutProvider = new MacKeychainKeyProvider({
+    executable: FAKE_KEY_HELPER,
+    async runner() {
+      throw new ManagedRunnerError('timeout', true);
+    },
+  });
+  await assert.rejects(timeoutProvider.authorizeKeyAccess(), expectKeyError('key-helper-timeout'));
+
+  const badAuthCases: Array<{ stdout: Buffer; exitCode: number; code: string }> = [
+    { stdout: helperJson('denied', undefined, { phase: 'authorize', osStatus: -128 }), exitCode: 0, code: 'key-denied' },
+    {
+      stdout: helperJson('denied', undefined, { phase: 'authorize', osStatus: -25308 }),
+      exitCode: 0,
+      code: 'keychain-ui-required',
+    },
+    { stdout: helperJson('error', undefined, { phase: 'authorize', osStatus: -25291 }), exitCode: 0, code: 'keychain-not-available' },
+    { stdout: helperJson('ok', Buffer.alloc(32, 0x22).toString('base64')), exitCode: 0, code: 'key-helper-response-invalid' },
+  ];
+  for (const tc of badAuthCases) {
+    const provider = new MacKeychainKeyProvider({
+      executable: FAKE_KEY_HELPER,
+      async runner() {
+        return { stdout: tc.stdout, exitCode: tc.exitCode };
+      },
+    });
+    await assert.rejects(provider.authorizeKeyAccess(), expectKeyError(tc.code));
   }
 });
 

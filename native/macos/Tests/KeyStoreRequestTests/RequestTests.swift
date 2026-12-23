@@ -19,8 +19,8 @@ final class RequestTests: XCTestCase {
         XCTAssertNil(try input.read(upToCount: 2049))
     }
 
-    func testCompleteGetCreateAndDeleteFollowedByEOFAreAccepted() throws {
-        for command in ["get", "create", "delete"] {
+    func testCompleteGetCreateDeleteAndAuthorizeFollowedByEOFAreAccepted() throws {
+        for command in ["get", "create", "delete", "authorize"] {
             let bytes = Data(String(decoding: valid, as: UTF8.self).replacingOccurrences(of: "get", with: command).utf8)
             let input = try pipe(bytes)
             defer { try? input.close() }

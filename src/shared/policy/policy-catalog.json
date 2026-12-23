@@ -35,7 +35,8 @@
       "com.apple.localauthentication.uiagent",
       "com.apple.localauthenticationremoteservice",
       "com.apple.loginwindow",
-      "com.apple.usernotificationcenter"
+      "com.apple.usernotificationcenter",
+      "com.computer-history.mcp.host"
     ],
     "windows": [
       "lockapp.exe",

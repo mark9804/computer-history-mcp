@@ -8,7 +8,16 @@ import { fileURLToPath } from 'node:url';
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const sourceDir = join(root, 'native/storage-lock');
 const headerDirectory = join(sourceDir, 'vendor/node-v24.22.1');
-const output = join(root, 'native-bin');
+const outDirFlagIndex = process.argv.indexOf('--out-dir');
+let rawOutput = join(root, 'native-bin');
+if (outDirFlagIndex !== -1) {
+  const value = process.argv[outDirFlagIndex + 1];
+  if (!value || value.startsWith('--')) {
+    throw new Error('storage-lock-invalid-out-dir');
+  }
+  rawOutput = resolve(value);
+}
+const output = rawOutput;
 const filename = 'computer-history-storage-lock.node';
 const manifestName = 'storage-lock.manifest.json';
 const isWindows = process.platform === 'win32';
@@ -259,7 +268,7 @@ try {
 
   await rename(binary, join(output, filename));
   await rename(manifestTemp, join(output, manifestName));
-  console.log(`Built native-bin/${filename} (${process.platform}-${process.arch})`);
+  console.log(`Built ${join(output, filename)} (${process.platform}-${process.arch})`);
 } finally {
   await rm(scratch, { recursive: true, force: true });
 }

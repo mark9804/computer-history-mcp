@@ -14,7 +14,7 @@ public struct KeyStoreRequest: Decodable, Equatable {
     public let account: String
 
     public static func read(arguments: [String], from input: FileHandle) throws -> KeyStoreRequest {
-        guard arguments.count == 3, arguments[1] == "--command", ["get", "create", "delete"].contains(arguments[2]) else {
+        guard arguments.count == 3, arguments[1] == "--command", ["get", "create", "delete", "authorize"].contains(arguments[2]) else {
             throw KeyStoreRequestError.invalidArguments
         }
         var bytes = Data()

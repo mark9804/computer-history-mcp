@@ -1,0 +1,184 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import HostCore
+
+final class HostBundleLayoutTests: XCTestCase {
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ch-host-layout-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        return dir
+    }
+
+    private func buildSyntheticBundle(in root: URL) throws -> URL {
+        let app = root.appendingPathComponent("ComputerHistoryHost.app")
+        let dirs = [
+            app.appendingPathComponent("Contents/MacOS"),
+            app.appendingPathComponent("Contents/Helpers"),
+            app.appendingPathComponent("Contents/PlugIns"),
+            app.appendingPathComponent("Contents/Resources/manifests"),
+            app.appendingPathComponent("Contents/Resources/runtime/dist/server"),
+        ]
+        for dir in dirs {
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o755]
+            )
+        }
+        // Normalize parent bundle dirs to 0755 so no group/world write bits exist.
+        for parent in [
+            app,
+            app.appendingPathComponent("Contents"),
+            app.appendingPathComponent("Contents/Resources"),
+            app.appendingPathComponent("Contents/Resources/runtime"),
+            app.appendingPathComponent("Contents/Resources/runtime/dist"),
+            app.appendingPathComponent("Contents/Resources/runtime/dist/server"),
+        ] {
+            _ = chmod(parent.path, mode_t(0o755))
+        }
+
+        let executables = [
+            app.appendingPathComponent("Contents/MacOS/ComputerHistoryHost"),
+            app.appendingPathComponent("Contents/Helpers/node"),
+            app.appendingPathComponent("Contents/Helpers/computer-history-collector"),
+            app.appendingPathComponent("Contents/Helpers/computer-history-key-store"),
+        ]
+        for exe in executables {
+            try Data("#!/bin/sh\n".utf8).write(to: exe)
+            XCTAssertEqual(chmod(exe.path, mode_t(0o755)), 0)
+        }
+
+        let files = [
+            app.appendingPathComponent("Contents/PlugIns/computer-history-storage-lock.node"),
+            app.appendingPathComponent("Contents/Resources/manifests/manifest.json"),
+            app.appendingPathComponent("Contents/Resources/manifests/storage-lock.manifest.json"),
+            app.appendingPathComponent("Contents/Resources/runtime/dist/server/cli.js"),
+        ]
+        for file in files {
+            try Data("synthetic".utf8).write(to: file)
+            XCTAssertEqual(chmod(file.path, mode_t(0o644)), 0)
+        }
+
+        return app
+    }
+
+    func testLaunchOptionsParsingIgnoresPsnAndRejectsInvalidPorts() throws {
+        let opts = try HostLaunchOptions.parse(
+            arguments: [
+                "/Applications/ComputerHistoryHost.app/Contents/MacOS/ComputerHistoryHost",
+                "-psn_0_123456",
+                "--port", "43199",
+                "--data-dir", "/tmp/ch-custom-data",
+                "--debug-trace",
+            ],
+            environment: [:],
+            homeDirectory: "/Users/synthetic"
+        )
+        XCTAssertEqual(opts.port, 43199)
+        XCTAssertEqual(opts.dataDir, "/tmp/ch-custom-data")
+        XCTAssertTrue(opts.debugTrace)
+        XCTAssertEqual(opts.mode, .runApp)
+
+        let printLayout = try HostLaunchOptions.parse(
+            arguments: ["host", "--print-layout"],
+            environment: ["COMPUTER_HISTORY_DATA_DIR": "/tmp/ch-env-data"],
+            homeDirectory: "/Users/synthetic"
+        )
+        XCTAssertEqual(printLayout.port, HostLaunchOptions.defaultPort)
+        XCTAssertEqual(printLayout.dataDir, "/tmp/ch-env-data")
+        XCTAssertEqual(printLayout.mode, .printLayout)
+
+        let render = try HostLaunchOptions.parse(
+            arguments: ["host", "--render-iconset", "/tmp/icon.svg", "/tmp/AppIcon.iconset"],
+            environment: [:],
+            homeDirectory: "/Users/synthetic"
+        )
+        XCTAssertEqual(render.mode, .renderIconset(svgPath: "/tmp/icon.svg", outputDir: "/tmp/AppIcon.iconset"))
+
+        for badPort in ["0", "65536", "70000", "abc", "-1"] {
+            XCTAssertThrowsError(
+                try HostLaunchOptions.parse(arguments: ["host", "--port", badPort], environment: [:], homeDirectory: "/Users/synthetic"),
+                "Must reject port \(badPort)"
+            )
+        }
+
+        XCTAssertThrowsError(
+            try HostLaunchOptions.parse(arguments: ["host", "--unknown-flag"], environment: [:], homeDirectory: "/Users/synthetic")
+        )
+    }
+
+    func testResolveAndVerifyAcceptsValidBundleAndRejectsUnsafeMutations() throws {
+        let root = try makeTempDir()
+        let app = try buildSyntheticBundle(in: root)
+        let hostExe = app.appendingPathComponent("Contents/MacOS/ComputerHistoryHost").path
+
+        let paths = try HostBundlePaths.resolveAndVerify(executablePath: hostExe)
+        XCTAssertEqual(paths.bundleRoot, app.path)
+        XCTAssertEqual(paths.nodeExecutablePath, app.appendingPathComponent("Contents/Helpers/node").path)
+        XCTAssertEqual(paths.nativeBinDir, app.appendingPathComponent("Contents/Helpers").path)
+        XCTAssertEqual(paths.nativeManifestDir, app.appendingPathComponent("Contents/Resources/manifests").path)
+        XCTAssertEqual(paths.storageLockPath, app.appendingPathComponent("Contents/PlugIns/computer-history-storage-lock.node").path)
+        XCTAssertEqual(paths.cliScriptPath, app.appendingPathComponent("Contents/Resources/runtime/dist/server/cli.js").path)
+
+        // Child environment sets all 5 COMPUTER_HISTORY_* vars and strips ambient secrets.
+        let childEnv = HostBundlePaths.childEnvironment(
+            parentEnv: [
+                "HOME": "/Users/synthetic",
+                "TMPDIR": "/tmp",
+                "AWS_SECRET_ACCESS_KEY": "must-not-leak",
+                "OPENAI_API_KEY": "must-not-leak",
+            ],
+            paths: paths,
+            dataDir: "/tmp/ch-data"
+        )
+        XCTAssertEqual(childEnv["HOME"], "/Users/synthetic")
+        XCTAssertEqual(childEnv["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin")
+        XCTAssertEqual(childEnv["COMPUTER_HISTORY_DATA_DIR"], "/tmp/ch-data")
+        XCTAssertEqual(childEnv["COMPUTER_HISTORY_NATIVE_BIN_DIR"], paths.nativeBinDir)
+        XCTAssertEqual(childEnv["COMPUTER_HISTORY_NATIVE_MANIFEST_DIR"], paths.nativeManifestDir)
+        XCTAssertEqual(childEnv["COMPUTER_HISTORY_STORAGE_LOCK_PATH"], paths.storageLockPath)
+        XCTAssertEqual(childEnv["COMPUTER_HISTORY_STORAGE_LOCK_MANIFEST_PATH"], paths.storageLockManifestPath)
+        XCTAssertNil(childEnv["AWS_SECRET_ACCESS_KEY"])
+        XCTAssertNil(childEnv["OPENAI_API_KEY"])
+
+        // World-writable storage-lock.node is rejected.
+        let lockAddon = app.appendingPathComponent("Contents/PlugIns/computer-history-storage-lock.node")
+        XCTAssertEqual(chmod(lockAddon.path, mode_t(0o666)), 0)
+        XCTAssertThrowsError(try HostBundlePaths.resolveAndVerify(executablePath: hostExe))
+        XCTAssertEqual(chmod(lockAddon.path, mode_t(0o644)), 0)
+
+        // Symlinked node binary is rejected.
+        let nodePath = app.appendingPathComponent("Contents/Helpers/node")
+        let externalNode = root.appendingPathComponent("external-node")
+        try Data("#!/bin/sh\n".utf8).write(to: externalNode)
+        XCTAssertEqual(chmod(externalNode.path, mode_t(0o755)), 0)
+        try FileManager.default.removeItem(at: nodePath)
+        try FileManager.default.createSymbolicLink(at: nodePath, withDestinationURL: externalNode)
+        XCTAssertThrowsError(try HostBundlePaths.resolveAndVerify(executablePath: hostExe))
+        try FileManager.default.removeItem(at: nodePath)
+        try Data("#!/bin/sh\n".utf8).write(to: nodePath)
+        XCTAssertEqual(chmod(nodePath.path, mode_t(0o755)), 0)
+
+        // Symlinked intermediate dist/server directory is rejected.
+        let serverDir = app.appendingPathComponent("Contents/Resources/runtime/dist/server")
+        let movedServerDir = root.appendingPathComponent("moved-server-dir")
+        try FileManager.default.moveItem(at: serverDir, to: movedServerDir)
+        try FileManager.default.createSymbolicLink(at: serverDir, withDestinationURL: movedServerDir)
+        XCTAssertThrowsError(try HostBundlePaths.resolveAndVerify(executablePath: hostExe))
+        try FileManager.default.removeItem(at: serverDir)
+        try FileManager.default.moveItem(at: movedServerDir, to: serverDir)
+
+        // Missing manifest.json is rejected.
+        try FileManager.default.removeItem(at: app.appendingPathComponent("Contents/Resources/manifests/manifest.json"))
+        XCTAssertThrowsError(try HostBundlePaths.resolveAndVerify(executablePath: hostExe))
+    }
+}

@@ -1,0 +1,265 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { lstat, mkdtemp, open, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+interface MacosAppBuildModule {
+  parseCodeSigningIdentities(stdout: string): Array<{ sha1: string; name: string }>;
+  selectAutoSigningIdentity(stdout: string): {
+    mode: string;
+    kind: string;
+    identity: string;
+    multipleCandidates: boolean;
+    candidateCount: number;
+  };
+  findDisallowedNodeDylibs(otoolOutput: string): string[];
+}
+
+const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+const onlyMac = { skip: process.platform !== 'darwin' };
+
+test('code signing identity parser prefers Developer ID, ignores revoked entries, and falls back to ad-hoc', async () => {
+  const { parseCodeSigningIdentities, selectAutoSigningIdentity } = (await import(
+    pathToFileURL(join(ROOT, 'scripts/build-macos-app.mjs')).href,
+  )) as MacosAppBuildModule;
+  const sampleWithDevId = [
+    '  1) 1111111111111111111111111111111111111111 "Apple Development: Synthetic Dev (TEAM000001)"',
+    '  2) 2222222222222222222222222222222222222222 "Developer ID Application: Revoked Org (TEAM000002)" (CSSMERR_TP_CERT_REVOKED)',
+    '  3) 3333333333333333333333333333333333333333 "Developer ID Application: Example Org (TEAM000003)"',
+    '  4) 3333333333333333333333333333333333333333 "Developer ID Application: Example Org (TEAM000003)"',
+    '     3 valid identities found',
+  ].join('\n');
+
+  const parsed = parseCodeSigningIdentities(sampleWithDevId);
+  assert.equal(parsed.length, 2);
+  assert.deepEqual(selectAutoSigningIdentity(sampleWithDevId), {
+    mode: 'certificate',
+    kind: 'developer-id',
+    identity: '3333333333333333333333333333333333333333',
+    multipleCandidates: false,
+    candidateCount: 1,
+  });
+
+  const sampleAppleDevOnly = [
+    '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Apple Development: Synthetic Dev (TEAM000001)"',
+    '     1 valid identities found',
+  ].join('\n');
+  assert.deepEqual(selectAutoSigningIdentity(sampleAppleDevOnly), {
+    mode: 'certificate',
+    kind: 'apple-development',
+    identity: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    multipleCandidates: false,
+    candidateCount: 1,
+  });
+
+  const sampleEmpty = '     0 valid identities found\n';
+  assert.deepEqual(selectAutoSigningIdentity(sampleEmpty), {
+    mode: 'ad-hoc',
+    kind: 'ad-hoc',
+    identity: '-',
+    multipleCandidates: false,
+    candidateCount: 0,
+  });
+});
+
+test('otool dylib validator accepts official system-linked Node and rejects Homebrew dylibs', async () => {
+  const { findDisallowedNodeDylibs } = (await import(
+    pathToFileURL(join(ROOT, 'scripts/build-macos-app.mjs')).href,
+  )) as MacosAppBuildModule;
+
+  const officialNodeOtool = [
+    '/tmp/node:',
+    '\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 3038.1.255)',
+    '\t/System/Library/Frameworks/Security.framework/Versions/A/Security (compatibility version 1.0.0, current version 61439.1.1)',
+    '\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 1800.101.0)',
+    '\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)',
+  ].join('\n');
+  assert.deepEqual(findDisallowedNodeDylibs(officialNodeOtool), []);
+
+  const homebrewNodeOtool = [
+    '/opt/homebrew/bin/node:',
+    '\t/opt/homebrew/opt/icu4c/lib/libicui18n.76.dylib (compatibility version 76.0.0, current version 76.1.0)',
+    '\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)',
+  ].join('\n');
+  assert.deepEqual(findDisallowedNodeDylibs(homebrewNodeOtool), [
+    '/opt/homebrew/opt/icu4c/lib/libicui18n.76.dylib',
+  ]);
+});
+
+test(
+  'build-macos-app creates a self-contained verified .app without touching workspace native-bin and boots packaged worker',
+  onlyMac,
+  async (t) => {
+    const baseTmp = await realpath(tmpdir());
+    const workDir = await mkdtemp(join(baseTmp, 'ch-app-bundle-test-'));
+    t.after(() => rm(workDir, { recursive: true, force: true }));
+
+    // Record workspace native-bin baseline (if present) to prove build-macos-app never mutates live binaries.
+    const workspaceCollector = join(ROOT, 'native-bin', 'computer-history-collector');
+    let baselineCollectorStat: { ino: number; mtimeMs: number } | null = null;
+    try {
+      const st = await lstat(workspaceCollector);
+      baselineCollectorStat = { ino: st.ino, mtimeMs: st.mtimeMs };
+    } catch {
+      baselineCollectorStat = null;
+    }
+
+    const appOut = join(workDir, 'ComputerHistoryHost.app');
+    const buildRes = spawnSync(
+      process.execPath,
+      [
+        join(ROOT, 'scripts/build-macos-app.mjs'),
+        '--out',
+        appOut,
+        '--sign',
+        'ad-hoc',
+        '--no-timestamp',
+        '--print-result-json',
+      ],
+      { cwd: ROOT, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+    );
+    assert.equal(buildRes.status, 0, buildRes.stderr || buildRes.stdout);
+
+    const summary = JSON.parse(buildRes.stdout.trim()) as {
+      ok: boolean;
+      bundleId: string;
+      signingMode: string;
+      outputs: string[];
+    };
+    assert.equal(summary.ok, true);
+    assert.equal(summary.bundleId, 'com.computer-history.mcp.host');
+    assert.equal(summary.signingMode, 'ad-hoc');
+    assert.deepEqual(summary.outputs, [appOut]);
+
+    if (baselineCollectorStat) {
+      const after = await lstat(workspaceCollector);
+      assert.equal(after.ino, baselineCollectorStat.ino, 'workspace native-bin collector inode must remain untouched');
+      assert.equal(after.mtimeMs, baselineCollectorStat.mtimeMs, 'workspace native-bin collector mtime must remain untouched');
+    }
+
+    // Verify strict deep code signature.
+    const verifySig = spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=2', appOut], {
+      encoding: 'utf8',
+    });
+    assert.equal(verifySig.status, 0, verifySig.stderr || verifySig.stdout);
+
+    // Verify Info.plist keys via plutil.
+    const plistJsonRes = spawnSync(
+      '/usr/bin/plutil',
+      ['-convert', 'json', '-o', '-', join(appOut, 'Contents', 'Info.plist')],
+      { encoding: 'utf8' },
+    );
+    assert.equal(plistJsonRes.status, 0, plistJsonRes.stderr);
+    const infoPlist = JSON.parse(plistJsonRes.stdout) as Record<string, unknown>;
+    assert.equal(infoPlist.CFBundleIdentifier, 'com.computer-history.mcp.host');
+    assert.equal(infoPlist.LSUIElement, true);
+    assert.equal(infoPlist.LSMinimumSystemVersion, '15.0');
+    assert.equal(infoPlist.CFBundleExecutable, 'ComputerHistoryHost');
+
+    // Verify AppIcon.icns starts with the Apple ICNS magic bytes ('icns' = 0x69636e73).
+    const icnsPath = join(appOut, 'Contents', 'Resources', 'AppIcon.icns');
+    const icnsHandle = await open(icnsPath, 'r');
+    try {
+      const magic = Buffer.alloc(4);
+      const { bytesRead } = await icnsHandle.read(magic, 0, 4, 0);
+      assert.equal(bytesRead, 4);
+      assert.equal(magic.toString('ascii'), 'icns');
+    } finally {
+      await icnsHandle.close();
+    }
+
+    // Resolve packaged layout directly via ComputerHistoryHost --print-layout.
+    const layoutRes = spawnSync(
+      join(appOut, 'Contents', 'MacOS', 'ComputerHistoryHost'),
+      ['--print-layout'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(layoutRes.status, 0, layoutRes.stderr);
+    const layout = JSON.parse(layoutRes.stdout) as {
+      nodeExecutablePath: string;
+      nativeBinDir: string;
+      nativeManifestDir: string;
+      storageLockPath: string;
+      storageLockManifestPath: string;
+      cliScriptPath: string;
+    };
+
+    // Boot packaged Contents/Helpers/node running Contents/Resources/runtime/dist/server/cli.js serve --worker.
+    const dataDir = join(workDir, 'worker-data');
+    const worker = spawn(
+      layout.nodeExecutablePath,
+      [layout.cliScriptPath, 'serve', '--worker', '--port', '0', '--data-dir', dataDir],
+      {
+        cwd: workDir,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+          HOME: process.env.HOME ?? workDir,
+          TMPDIR: workDir,
+          COMPUTER_HISTORY_NATIVE_BIN_DIR: layout.nativeBinDir,
+          COMPUTER_HISTORY_NATIVE_MANIFEST_DIR: layout.nativeManifestDir,
+          COMPUTER_HISTORY_STORAGE_LOCK_PATH: layout.storageLockPath,
+          COMPUTER_HISTORY_STORAGE_LOCK_MANIFEST_PATH: layout.storageLockManifestPath,
+        },
+      },
+    );
+
+    let stderrBuf = '';
+    worker.stderr.on('data', (chunk: Buffer) => {
+      stderrBuf += chunk.toString('utf8');
+    });
+
+    try {
+      const ready = await new Promise<{ baseUrl: string; adminToken: string }>((resolveReady, rejectReady) => {
+        let stdoutBuf = '';
+        const timer = setTimeout(() => {
+          rejectReady(new Error(`packaged worker startup timed out. stdout=${stdoutBuf} stderr=${stderrBuf}`));
+        }, 15_000);
+        worker.once('exit', (code, signal) => {
+          clearTimeout(timer);
+          rejectReady(new Error(`packaged worker exited early code=${code} signal=${signal} stderr=${stderrBuf}`));
+        });
+        worker.stdout.on('data', (chunk: Buffer) => {
+          stdoutBuf += chunk.toString('utf8');
+          const match = /Web UI:\s*(http:\/\/127\.0\.0\.1:\d+)\/#token=([A-Za-z0-9_-]+)/.exec(stdoutBuf);
+          if (match) {
+            clearTimeout(timer);
+            resolveReady({ baseUrl: match[1]!, adminToken: match[2]! });
+          }
+        });
+      });
+
+      const statusRes = await fetch(`${ready.baseUrl}/api/status?permissions=0`, {
+        headers: { Authorization: `Bearer ${ready.adminToken}` },
+      });
+      assert.equal(statusRes.status, 200);
+      const body = (await statusRes.json()) as {
+        status: { state: string };
+        stdioLauncher: { command: string; args: string[] };
+      };
+      assert.equal(body.status.state, 'not-initialized');
+      assert.equal(await realpath(body.stdioLauncher.command), await realpath(layout.nodeExecutablePath));
+      assert.equal(await realpath(body.stdioLauncher.args[0]!), await realpath(layout.cliScriptPath));
+      assert.equal(body.stdioLauncher.args[1], 'stdio');
+
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
+        worker.once('close', (code, signal) => resolveExit({ code, signal }));
+      });
+      worker.kill('SIGTERM');
+      const exitInfo = await exited;
+      assert.equal(exitInfo.code, 0, `expected clean exit 0 on SIGTERM, got ${JSON.stringify(exitInfo)} stderr=${stderrBuf}`);
+      assert.equal(
+        stderrBuf.includes('MODULE_TYPELESS_PACKAGE_JSON'),
+        false,
+        `bundled runtime/package.json must suppress MODULE_TYPELESS_PACKAGE_JSON warning; stderr=${stderrBuf}`,
+      );
+    } finally {
+      if (worker.exitCode === null && worker.signalCode === null) {
+        worker.kill('SIGKILL');
+      }
+    }
+  },
+);

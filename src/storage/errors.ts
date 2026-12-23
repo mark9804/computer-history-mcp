@@ -68,6 +68,7 @@ export type KeyProviderErrorCode = (typeof KEY_ERROR_CODES)[number];
 export const KEY_PHASES = [
   'ui-policy',
   'lookup',
+  'authorize',
   'random',
   'add',
   'delete',

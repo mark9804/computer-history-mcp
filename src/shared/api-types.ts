@@ -324,6 +324,7 @@ export interface CreateLeaseResponse {
 export interface HistoryServiceContract {
   status(): Promise<ServiceStatus>;
   initializeKey(): Promise<ServiceStatus>;
+  authorizeKey(): Promise<ServiceStatus>;
   checkPermissions(): Promise<PermissionStatus>;
   requestAccessibility(): Promise<PermissionStatus>;
   openAccessibilitySettings(): Promise<PermissionStatus>;

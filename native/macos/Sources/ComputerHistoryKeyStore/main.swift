@@ -53,6 +53,15 @@ private enum KeyStoreCLI {
         return .ok(body())
     }
 
+    private static func interactiveBaseQuery(for request: KeyStoreRequest) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: request.service,
+            kSecAttrAccount as String: request.account,
+            kSecAttrSynchronizable as String: false,
+        ]
+    }
+
     private static func baseQuery(for request: KeyStoreRequest) -> [String: Any] {
         let authContext = LAContext()
         authContext.interactionNotAllowed = true
@@ -103,6 +112,29 @@ private enum KeyStoreCLI {
         } catch {
             _ = reply("error")
             return 64
+        }
+
+        if request.command == "authorize" {
+            // Interactive ACL migration must run outside non-interactive keychain suppression
+            // and never emit key material on stdout.
+            var (status, existing) = load(base: interactiveBaseQuery(for: request))
+            defer {
+                if var secret = existing {
+                    existing = nil
+                    wipe(&secret)
+                }
+            }
+            if status == errSecSuccess, let existing, existing.count == 32 {
+                return reply("ok")
+            } else if status == errSecSuccess {
+                return reply("error", phase: "response-validation", osStatus: status)
+            } else if status == errSecItemNotFound {
+                return reply("missing", phase: "authorize", osStatus: status)
+            } else if status == errSecInteractionNotAllowed || status == errSecAuthFailed || status == errSecUserCanceled {
+                return reply("denied", phase: "authorize", osStatus: status)
+            } else {
+                return reply("error", phase: "authorize", osStatus: status)
+            }
         }
 
         let outcome = withLegacyKeychainInteractionDisabled { () -> Int32 in

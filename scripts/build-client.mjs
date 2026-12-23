@@ -6,7 +6,15 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const outputDirectory = resolve(root, 'dist/web');
+const outDirFlagIndex = process.argv.indexOf('--out-dir');
+let outputDirectory = resolve(root, 'dist/web');
+if (outDirFlagIndex !== -1) {
+  const value = process.argv[outDirFlagIndex + 1];
+  if (!value || value.startsWith('--')) {
+    throw new Error('client-build-invalid-out-dir');
+  }
+  outputDirectory = resolve(value);
+}
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const portable = (value) => value.split(sep).join('/');
 
@@ -143,5 +151,5 @@ await writeFile(
 );
 
 console.log(
-  `Web bundle built -> dist/web/ (app.js: ${jsBytes.byteLength} B, styles.css: ${cssBytes.byteLength} B).`,
+  `Web bundle built -> ${outputDirectory} (app.js: ${jsBytes.byteLength} B, styles.css: ${cssBytes.byteLength} B).`,
 );

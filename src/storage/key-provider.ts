@@ -22,6 +22,7 @@ export interface KeyProvider {
   readKey(): Promise<Buffer | null>;
   getOrCreateKey(): Promise<Buffer>;
   deleteKey(): Promise<void>;
+  authorizeKeyAccess?(): Promise<'authorized' | 'missing'>;
 }
 
 function mapRunnerError(error: unknown): KeyProviderError {
@@ -93,6 +94,10 @@ export class MemoryKeyProvider implements KeyProvider {
       this.#key = null;
     }
   }
+
+  async authorizeKeyAccess(): Promise<'authorized' | 'missing'> {
+    return this.#key ? 'authorized' : 'missing';
+  }
 }
 
 export interface MacKeychainKeyProviderOptions {
@@ -102,6 +107,7 @@ export interface MacKeychainKeyProviderOptions {
   runner?: SubprocessRunner;
   spawn?: SpawnManaged;
   timeoutMs?: number;
+  authorizeTimeoutMs?: number;
 }
 
 export class MacKeychainKeyProvider implements KeyProvider {
@@ -110,11 +116,13 @@ export class MacKeychainKeyProvider implements KeyProvider {
   readonly #account: string;
   readonly #runner: SubprocessRunner;
   readonly #timeoutMs: number;
+  readonly #authorizeTimeoutMs: number;
 
   constructor(options: MacKeychainKeyProviderOptions) {
     const service = options.service ?? DEFAULT_KEYCHAIN_SERVICE;
     const account = options.account ?? DEFAULT_KEYCHAIN_ACCOUNT;
     const timeoutMs = options.timeoutMs ?? 5_000;
+    const authorizeTimeoutMs = options.authorizeTimeoutMs ?? 60_000;
 
     if (
       !isAbsolute(options.executable) ||
@@ -122,7 +130,10 @@ export class MacKeychainKeyProvider implements KeyProvider {
       !/^[A-Za-z0-9._-]{1,128}$/.test(account) ||
       !Number.isSafeInteger(timeoutMs) ||
       timeoutMs < 1 ||
-      timeoutMs > 30_000
+      timeoutMs > 30_000 ||
+      !Number.isSafeInteger(authorizeTimeoutMs) ||
+      authorizeTimeoutMs < 1 ||
+      authorizeTimeoutMs > 120_000
     ) {
       throw new KeyProviderError('invalid-input');
     }
@@ -131,6 +142,7 @@ export class MacKeychainKeyProvider implements KeyProvider {
     this.#service = service;
     this.#account = account;
     this.#timeoutMs = timeoutMs;
+    this.#authorizeTimeoutMs = authorizeTimeoutMs;
     this.#runner =
       options.runner ??
       createManagedRunner({
@@ -153,6 +165,93 @@ export class MacKeychainKeyProvider implements KeyProvider {
 
   async deleteKey(): Promise<void> {
     await this.#invoke('delete');
+  }
+
+  async authorizeKeyAccess(): Promise<'authorized' | 'missing'> {
+    let output: Buffer | undefined;
+    try {
+      const response = await this.#runner({
+        executable: this.#executable,
+        args: ['--command', 'authorize'],
+        stdin:
+          JSON.stringify({
+            version: 1,
+            command: 'authorize',
+            service: this.#service,
+            account: this.#account,
+          }) + '\n',
+        timeoutMs: this.#authorizeTimeoutMs,
+        maxOutputBytes: 1024,
+      });
+
+      output = response.stdout;
+      if (output.byteLength > 1024) {
+        throw new KeyProviderError('key-helper-output-limit');
+      }
+      if (response.exitCode !== 0) {
+        throw new KeyProviderError('key-helper-exit-failed', { exitCode: response.exitCode });
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(output));
+      } catch {
+        throw new KeyProviderError('key-helper-response-invalid');
+      }
+
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new KeyProviderError('key-helper-response-invalid');
+      }
+      const object = parsed as Record<string, unknown>;
+      const allowedKeys = ['version', 'status', 'key', 'phase', 'osStatus'];
+      if (object.version !== 1 || Object.keys(object).some((k) => !allowedKeys.includes(k))) {
+        throw new KeyProviderError('key-helper-response-invalid');
+      }
+
+      const diagnostic = safeKeyDiagnostic(object);
+      if (
+        ('phase' in object && diagnostic?.phase !== object.phase) ||
+        ('osStatus' in object && diagnostic?.osStatus !== object.osStatus)
+      ) {
+        throw new KeyProviderError('key-helper-response-invalid');
+      }
+
+      // Authorize must never return raw key material over stdout.
+      if ('key' in object) {
+        throw new KeyProviderError('key-helper-response-invalid');
+      }
+
+      if (object.status === 'missing') {
+        return 'missing';
+      }
+
+      if (object.status === 'denied') {
+        const code: KeyProviderErrorCode = object.osStatus === -25308 ? 'keychain-ui-required' : 'key-denied';
+        throw new KeyProviderError(code, diagnostic);
+      }
+
+      if (object.status === 'error') {
+        const code: KeyProviderErrorCode =
+          object.osStatus === -50
+            ? 'keychain-parameter-error'
+            : object.osStatus === -25291
+              ? 'keychain-not-available'
+              : object.osStatus === -34018
+                ? 'keychain-missing-entitlement'
+                : 'keychain-operation-failed';
+        throw new KeyProviderError(code, diagnostic);
+      }
+
+      if (object.status !== 'ok') {
+        throw new KeyProviderError('key-helper-response-invalid');
+      }
+
+      return 'authorized';
+    } catch (error) {
+      throw mapRunnerError(error);
+    } finally {
+      output?.fill(0);
+    }
   }
 
   async #invoke(command: 'get' | 'create' | 'delete'): Promise<Buffer | null> {

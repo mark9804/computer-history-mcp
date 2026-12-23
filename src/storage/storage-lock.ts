@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { chmod, lstat, open, readFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rejectStorage, StorageError, toStorageError } from './errors.ts';
 import { assertSafeFileStat, isPosixPlatform } from './platform-paths.ts';
@@ -18,22 +18,53 @@ export interface StorageLock {
   release(): Promise<void>;
 }
 
+export interface LoadNativeStorageLockOptions {
+  addonPath?: string;
+  manifestPath?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
 const ADDON_FILENAME = 'computer-history-storage-lock.node';
 const DEFAULT_ADDON_PATH = fileURLToPath(new URL(`../../native-bin/${ADDON_FILENAME}`, import.meta.url));
 const requireAddon = createRequire(import.meta.url);
 
+let cachedAddonKey: string | undefined;
 let cachedAddonPromise: Promise<NativeStorageLock> | undefined;
 
-async function verifyAndLoadAddon(addonPath: string): Promise<NativeStorageLock> {
+async function verifyAndLoadAddon(addonPath: string, manifestPathOverride?: string): Promise<NativeStorageLock> {
   try {
+    if (!isAbsolute(addonPath)) {
+      rejectStorage('native-lock-unavailable');
+    }
+
+    const addonDirStat = await lstat(dirname(addonPath));
+    if (addonDirStat.isSymbolicLink() || !addonDirStat.isDirectory()) {
+      rejectStorage('native-lock-unavailable');
+    }
+
     const addonStat = await lstat(addonPath);
     if (addonStat.isSymbolicLink() || !addonStat.isFile() || addonStat.size === 0 || addonStat.size > 4 * 1024 * 1024) {
       rejectStorage('native-lock-unavailable');
     }
+    if (isPosixPlatform() && (addonStat.mode & 0o022) !== 0) {
+      rejectStorage('native-lock-unavailable');
+    }
 
-    const manifestPath = join(dirname(addonPath), 'storage-lock.manifest.json');
+    const manifestPath = manifestPathOverride ?? join(dirname(addonPath), 'storage-lock.manifest.json');
+    if (!isAbsolute(manifestPath)) {
+      rejectStorage('native-lock-unavailable');
+    }
+
+    const manifestDirStat = await lstat(dirname(manifestPath));
+    if (manifestDirStat.isSymbolicLink() || !manifestDirStat.isDirectory()) {
+      rejectStorage('native-lock-unavailable');
+    }
+
     const manifestStat = await lstat(manifestPath);
     if (manifestStat.isSymbolicLink() || !manifestStat.isFile() || manifestStat.size > 16384) {
+      rejectStorage('native-lock-unavailable');
+    }
+    if (isPosixPlatform() && (manifestStat.mode & 0o022) !== 0) {
       rejectStorage('native-lock-unavailable');
     }
 
@@ -107,8 +138,40 @@ async function verifyAndLoadAddon(addonPath: string): Promise<NativeStorageLock>
   }
 }
 
-export function loadNativeStorageLock(): Promise<NativeStorageLock> {
-  return (cachedAddonPromise ??= verifyAndLoadAddon(DEFAULT_ADDON_PATH));
+function sameResolvedPath(a: string, b: string): boolean {
+  const left = resolve(a);
+  const right = resolve(b);
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+export function loadNativeStorageLock(options?: LoadNativeStorageLockOptions): Promise<NativeStorageLock> {
+  const explicitOverride =
+    options?.addonPath !== undefined || options?.manifestPath !== undefined || options?.env !== undefined;
+  const env = options?.env ?? process.env;
+  const envAddonPath = env.COMPUTER_HISTORY_STORAGE_LOCK_PATH?.trim();
+  const envManifestPath = env.COMPUTER_HISTORY_STORAGE_LOCK_MANIFEST_PATH?.trim();
+  const addonPath = options?.addonPath ?? (envAddonPath || DEFAULT_ADDON_PATH);
+  const canInheritEnvManifest =
+    options?.addonPath === undefined || (Boolean(envAddonPath) && sameResolvedPath(options.addonPath, envAddonPath!));
+  const manifestPath = options?.manifestPath ?? (canInheritEnvManifest && envManifestPath ? envManifestPath : undefined);
+
+  if (explicitOverride) {
+    return verifyAndLoadAddon(addonPath, manifestPath);
+  }
+  const cacheKey = `${addonPath}\0${manifestPath ?? ''}`;
+  if (cachedAddonPromise && cachedAddonKey === cacheKey) {
+    return cachedAddonPromise;
+  }
+  const promise = verifyAndLoadAddon(addonPath, manifestPath).catch((error) => {
+    if (cachedAddonPromise === promise) {
+      cachedAddonPromise = undefined;
+      cachedAddonKey = undefined;
+    }
+    throw error;
+  });
+  cachedAddonKey = cacheKey;
+  cachedAddonPromise = promise;
+  return promise;
 }
 
 export async function acquireStorageLock(

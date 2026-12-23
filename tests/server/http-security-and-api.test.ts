@@ -620,3 +620,59 @@ test('GET /api/status degrades permission-helper-unavailable to honest unknown P
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('POST /api/key/authorize requires Admin bearer token, rejects client lease tokens, and delegates to service.authorizeKey()', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chmcp-http-key-auth-'));
+  const mockService = createMockHistoryService(dir);
+  const srv = await startHttpServer({
+    dataDir: dir,
+    port: 0,
+    service: mockService,
+  });
+
+  try {
+    const adminHeaders = {
+      Authorization: `Bearer ${srv.adminToken}`,
+      'Content-Type': 'application/json',
+    };
+
+    // Unauthenticated rejected.
+    const unauth = await fetch(`${srv.baseUrl}/api/key/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(unauth.status, 401);
+
+    // Client lease token rejected (Invariant 4).
+    const leaseRes = await fetch(`${srv.baseUrl}/api/leases`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ label: 'agent-client', scopes: ['read', 'pause', 'reload'], ttlMs: 60_000 }),
+    });
+    assert.equal(leaseRes.status, 201);
+    const { token: clientToken } = (await leaseRes.json()) as { token: string };
+
+    const clientAttempt = await fetch(`${srv.baseUrl}/api/key/authorize`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${clientToken}`, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(clientAttempt.status, 401);
+
+    // Admin token succeeds and invokes authorizeKey().
+    const okRes = await fetch(`${srv.baseUrl}/api/key/authorize`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: '{}',
+    });
+    assert.equal(okRes.status, 200);
+    const body = (await okRes.json()) as { state: string; reason: string };
+    assert.equal(body.state, 'stopped');
+    assert.equal(body.reason, 'ready');
+    assert.ok(mockService.calls.includes('authorizeKey'));
+  } finally {
+    await srv.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
