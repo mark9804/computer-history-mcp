@@ -72,9 +72,11 @@ private func runHost() -> Int32 {
 
         switch lockOutcome {
         case .alreadyRunning(let existingPort):
-            let token = AdminTokenReader.readToken(dataDir: options.dataDir)
-            let url = AdminTokenReader.controlPanelURL(port: existingPort, adminToken: token)
-            NSWorkspace.shared.open(url)
+            if !options.launchedByAgent {
+                let token = AdminTokenReader.readToken(dataDir: options.dataDir)
+                let url = AdminTokenReader.controlPanelURL(port: existingPort, adminToken: token)
+                NSWorkspace.shared.open(url)
+            }
             return 0
 
         case .acquired(let instanceLock):

@@ -33,12 +33,20 @@ public struct HostLaunchOptions: Sendable, Equatable {
     public let port: UInt16
     public let dataDir: String
     public let debugTrace: Bool
+    public let launchedByAgent: Bool
     public let mode: HostLaunchMode
 
-    public init(port: UInt16, dataDir: String, debugTrace: Bool, mode: HostLaunchMode) {
+    public init(
+        port: UInt16,
+        dataDir: String,
+        debugTrace: Bool,
+        launchedByAgent: Bool = false,
+        mode: HostLaunchMode
+    ) {
         self.port = port
         self.dataDir = dataDir
         self.debugTrace = debugTrace
+        self.launchedByAgent = launchedByAgent
         self.mode = mode
     }
 
@@ -62,6 +70,7 @@ public struct HostLaunchOptions: Sendable, Equatable {
         var port = Self.defaultPort
         var dataDir = Self.defaultDataDir(environment: environment, homeDirectory: homeDirectory)
         var debugTrace = false
+        var launchedByAgent = false
         var mode: HostLaunchMode = .runApp
 
         var index = 1
@@ -100,6 +109,10 @@ public struct HostLaunchOptions: Sendable, Equatable {
                 debugTrace = true
                 index += 1
 
+            case "--launched-by-agent":
+                launchedByAgent = true
+                index += 1
+
             case "--print-layout":
                 guard mode == .runApp else {
                     throw HostLaunchError.invalidArguments("conflicting mode flags")
@@ -124,7 +137,13 @@ public struct HostLaunchOptions: Sendable, Equatable {
             }
         }
 
-        return HostLaunchOptions(port: port, dataDir: dataDir, debugTrace: debugTrace, mode: mode)
+        return HostLaunchOptions(
+            port: port,
+            dataDir: dataDir,
+            debugTrace: debugTrace,
+            launchedByAgent: launchedByAgent,
+            mode: mode
+        )
     }
 }
 

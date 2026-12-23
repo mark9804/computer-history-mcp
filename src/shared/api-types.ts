@@ -325,6 +325,7 @@ export interface HistoryServiceContract {
   status(): Promise<ServiceStatus>;
   initializeKey(): Promise<ServiceStatus>;
   authorizeKey(): Promise<ServiceStatus>;
+  openExistingStoreIfPresent?(): Promise<ServiceStatus>;
   checkPermissions(): Promise<PermissionStatus>;
   requestAccessibility(): Promise<PermissionStatus>;
   openAccessibilitySettings(): Promise<PermissionStatus>;

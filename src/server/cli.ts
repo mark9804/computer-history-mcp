@@ -11,10 +11,12 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { HistoryServiceContract, NormalizedCaptureStartOptions } from '../shared/api-types.ts';
 import { validateCaptureStartOptions } from '../shared/app-policy.ts';
+import { markCaptureStateStoppedIfRunning, readCaptureState } from '../host/service/capture-state.ts';
 import { createHistoryService } from '../host/service/history-service.ts';
 import { defaultDataRoot } from '../storage/platform-paths.ts';
 import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, startHttpServer } from './http-server.ts';
 import type { RunningHttpServer } from './http-server.ts';
+import { runMacosServiceCli } from './macos-service.ts';
 import { MCP_SERVER_INFO } from './mcp-handler.ts';
 import { DEFAULT_STDIO_MCP_URL, runStdioProxy } from './stdio-proxy.ts';
 
@@ -61,6 +63,7 @@ function formatUsage(): string {
     'Usage:',
     '  computer-history-mcp serve [--port 43180] [--data-dir <dir>] [--debug-trace] [--no-supervisor]',
     '  computer-history-mcp stdio [--url http://127.0.0.1:43180/mcp]',
+    '  computer-history-mcp service <install|uninstall|status> [options]   (macOS LaunchAgent)',
     '',
     'Environment:',
     '  COMPUTER_HISTORY_DATA_DIR   Default data directory override for serve',
@@ -393,6 +396,9 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
       resolveStop = resolveDone;
     });
     let running: RunningHttpServer | null = null;
+    let createdService: HistoryServiceContract | null = null;
+    let startupTask: Promise<void> | null = null;
+    let closingStarted = false;
 
     const cleanupListeners = () => {
       process.off('SIGINT', onSignal);
@@ -404,12 +410,26 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
       runtime.signal?.removeEventListener('abort', onAbort);
     };
 
+    const closeActiveResources = () => {
+      if (closingStarted) return;
+      closingStarted = true;
+      const closeOp = running
+        ? running.close()
+        : createdService
+          ? createdService.close()
+          : Promise.resolve();
+      void closeOp.catch(() => {}).finally(() => resolveStop());
+    };
+
     const shutdown = (code: number) => {
       if (stopping) return;
       stopping = true;
       exitCode = code;
       cleanupListeners();
-      void (running ? running.close() : Promise.resolve()).finally(() => resolveStop());
+      // If startHttpServer() is already done, close immediately; otherwise the startup path closes right after await.
+      if (running) {
+        closeActiveResources();
+      }
     };
     const onSignal = () => {
       stdout.write('\nShutting down computer-history-mcp...\n');
@@ -421,16 +441,12 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
     const onParentMessage = (msg: unknown) => {
       if (msg === 'shutdown') {
         parentShutdownRequested = true;
-        if (running) {
-          shutdown(0);
-        }
+        shutdown(0);
       }
     };
     const onParentDisconnect = () => {
       parentShutdownRequested = true;
-      if (running) {
-        shutdown(0);
-      }
+      shutdown(0);
     };
 
     try {
@@ -442,40 +458,94 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
         }
       }
 
-      if (parentShutdownRequested) {
-        return 0;
+      if (runtime.signal) {
+        if (runtime.signal.aborted) {
+          shutdown(0);
+        } else {
+          runtime.signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }
+      if (!stopping) {
+        process.on('SIGINT', onSignal);
+        process.on('SIGTERM', onSignal);
+      }
+
+      if (stopping || parentShutdownRequested) {
+        return exitCode;
       }
 
       const service = runtime.createService
         ? await runtime.createService(resolvedConfig)
         : createDefaultHistoryService(resolvedConfig, env);
+      createdService = service;
 
-      // Consume one-shot restart handoff (immediately unlinked; never auto-starts without an unexpired file).
-      const resumedScope = await consumeRestartResume(dataDir);
-      if (resumedScope) {
-        try {
-          await service.start(resumedScope);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          stderr.write(`computer-history-mcp warning: failed to resume capture after restart: ${msg}\n`);
-        }
+      if (stopping || parentShutdownRequested || (hasIpcChannel && !process.connected)) {
+        closeActiveResources();
+        await stopPromise;
+        return exitCode;
       }
 
       const onRequestServerRestart = isWorker
         ? async (): Promise<void> => {
-            try {
-              const current = await service.status();
-              if (current.state === 'running' && current.activeScope) {
+            const current = await service.status();
+            if (current.state === 'running' && current.activeScope) {
+              try {
                 await writeRestartResume(dataDir, current.activeScope);
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                stderr.write(`computer-history-mcp warning: failed to write restart-resume state: ${msg}\n`);
               }
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              stderr.write(`computer-history-mcp warning: failed to write restart-resume state: ${msg}\n`);
+            } else {
+              // Fail closed on Invariant 4: never respawn via exit 75 if fencing a non-running capture-state.json fails.
+              try {
+                await markCaptureStateStoppedIfRunning(dataDir, current.activeScope);
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                stderr.write(`computer-history-mcp error: failed to fence capture-state.json before server reload; aborting restart: ${msg}\n`);
+                throw err;
+              }
             }
             stdout.write('\nRestarting computer-history-mcp worker...\n');
             shutdown(RESTART_EXIT_CODE);
           }
         : undefined;
+
+      // Read handoff/persisted state BEFORE opening the HTTP listener and initiate startup restoration
+      // synchronously so controlEpoch and exclusive() ordering are locked before any HTTP request can arrive.
+      const resumedScope = await consumeRestartResume(dataDir);
+      const persistedState = resumedScope ? null : await readCaptureState(dataDir);
+
+      if (stopping || parentShutdownRequested || (hasIpcChannel && !process.connected)) {
+        closeActiveResources();
+        await stopPromise;
+        return exitCode;
+      }
+
+      if (resumedScope) {
+        startupTask = service.start(resumedScope).then(
+          () => {},
+          (err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            stderr.write(`computer-history-mcp warning: failed to resume capture after restart: ${msg}\n`);
+          },
+        );
+      } else if (persistedState?.desiredState === 'running' && persistedState.scope) {
+        startupTask = service.start(persistedState.scope).then(
+          () => {},
+          (err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            stderr.write(`computer-history-mcp warning: failed to auto-resume capture on startup: ${msg}\n`);
+          },
+        );
+      } else if (service.openExistingStoreIfPresent) {
+        startupTask = service.openExistingStoreIfPresent().then(
+          () => {},
+          (err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            stderr.write(`computer-history-mcp warning: failed to open existing store on startup: ${msg}\n`);
+          },
+        );
+      }
 
       running = await startHttpServer({
         dataDir,
@@ -487,8 +557,21 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
         ...(onRequestServerRestart ? { onRequestServerRestart } : {}),
       });
 
-      if (parentShutdownRequested || (hasIpcChannel && !process.connected)) {
-        shutdown(0);
+      if (stopping || parentShutdownRequested || (hasIpcChannel && !process.connected)) {
+        closeActiveResources();
+        if (startupTask) {
+          await startupTask;
+        }
+        await stopPromise;
+        return exitCode;
+      }
+
+      if (startupTask) {
+        await startupTask;
+      }
+
+      if (stopping || parentShutdownRequested || (hasIpcChannel && !process.connected)) {
+        closeActiveResources();
       } else {
         stdout.write(
           [
@@ -500,20 +583,16 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
         );
       }
 
-      if (runtime.signal) {
-        if (runtime.signal.aborted) {
-          shutdown(0);
-        } else if (!stopping) {
-          runtime.signal.addEventListener('abort', onAbort, { once: true });
-        }
-      }
-      if (!stopping) {
-        process.on('SIGINT', onSignal);
-        process.on('SIGTERM', onSignal);
-      }
-
       await stopPromise;
       return exitCode;
+    } catch (err) {
+      stopping = true;
+      closeActiveResources();
+      if (startupTask) {
+        await startupTask;
+      }
+      await stopPromise;
+      throw err;
     } finally {
       cleanupListeners();
       if (hasIpcChannel && process.connected) {
@@ -549,6 +628,15 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
       errorOutput: stderr,
     });
     return 0;
+  }
+
+  if (first === 'service') {
+    return runMacosServiceCli(argv.slice(1), {
+      env,
+      stdout,
+      stderr,
+      cliScriptPath: CLI_SCRIPT_PATH,
+    });
   }
 
   stderr.write(`Unknown command: ${first}\n\n${formatUsage()}\n`);
