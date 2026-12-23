@@ -42,6 +42,27 @@ pnpm build
 pnpm serve
 ```
 
+#### macOS Signed Menu Bar `.app` and Background Auto-Start (`LaunchAgent`)
+
+To run `computer-history-mcp` without keeping a terminal window open and pin macOS TCC (`Accessibility`, `Input Monitoring`, `Screen Recording`) and Keychain ACLs to a signed application bundle (`~/Applications/ComputerHistoryHost.app`, `com.computer-history.mcp.host`):
+
+```bash
+# Build, sign (auto-detects local Developer ID Application certificate; falls back to ad-hoc), and install ~/Applications/ComputerHistoryHost.app
+pnpm build:macos-app -- --install
+
+# Stop any running terminal `pnpm serve` session first, then install and start the per-user Aqua LaunchAgent
+pnpm service:install
+
+# Inspect LaunchAgent, lock, saved capture state, and loopback server status
+pnpm service:status
+
+# Stop and remove the LaunchAgent (preserves history data and ~/Applications/ComputerHistoryHost.app)
+pnpm service:uninstall
+```
+
+- When upgrading an existing store originally initialized by unsigned local binaries, click **Authorize Keychain Access...** in the Menu Bar once (Admin-only `POST /api/key/authorize`) to grant the signed `computer-history-key-store` binary access without re-keying segments.
+- Capture desired state persists in `0600` `<dataDir>/capture-state.json`: if Admin left capture running before quit or reboot, it auto-resumes on login with the saved scope; if paused, stopped, or forgotten, it stays stopped. Toggle **Launch at Login** directly from the Menu Bar icon at any time.
+
 ### Windows (Local Daemon + Native Rust UIA Collector & DPAPI Key Store)
 
 Requirements: Node.js `>= 24.12.0`, pnpm, Visual Studio 2022/2026 Build Tools (Desktop development with C++ workload + Windows 11 SDK), and Rust (`stable-x86_64-pc-windows-msvc`).

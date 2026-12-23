@@ -42,6 +42,7 @@ import { spawnLocal } from '../collectors/local-process.ts';
 import type { SpawnManaged } from '../collectors/process.ts';
 import { CollectorSupervisor, NATIVE_REASONS } from '../collectors/supervisor.ts';
 import { verifyNativeBinary } from './binaries.ts';
+import { markCaptureStateStoppedIfRunning, readCaptureState, writeCaptureState } from './capture-state.ts';
 import { createPermissionActions, PermissionActionError, toPermissionStatus } from './permissions.ts';
 import type { PermissionAction } from './permissions.ts';
 import { createSourceNavigation } from './source-navigation.ts';
@@ -342,6 +343,37 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
     }
   }
 
+  async function persistCaptureStateBestEffort(
+    desiredState: 'running' | 'stopped',
+    scope: NormalizedCaptureStartOptions | null,
+  ): Promise<void> {
+    // Only persist while SegmentStore holds store.lock on a validated dataRoot.
+    if (!store) return;
+    try {
+      await writeCaptureState(dataRoot, { desiredState, scope }, { platform });
+    } catch {
+      logLifecycle('capture-state-write-failed', { desiredState });
+    }
+  }
+
+  async function markExistingStoppedWithoutOpenStore(): Promise<void> {
+    // When stop() runs before openStore() succeeded (e.g. startup auto-resume cancelled or keychain-ui-required),
+    // update capture-state.json ONLY under an ephemeral store.lock on an already-initialized safe dataRoot.
+    try {
+      const safeRoot = await assertExistingSafeDirectory(dataRoot, platform);
+      const lockPath = join(safeRoot, 'store.lock');
+      assertSafeFileStat(await lstat(lockPath), platform);
+      const lock = await acquireStorageLock(lockPath, { platform });
+      try {
+        await markCaptureStateStoppedIfRunning(safeRoot, activeScope, { platform });
+      } finally {
+        await lock.release();
+      }
+    } catch {
+      // Never create directories/locks or race a live daemon owner.
+    }
+  }
+
   async function openStore(assertActive: () => void = () => {}): Promise<SegmentStore> {
     assertActive();
     if (store) return store;
@@ -433,6 +465,12 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
         await lifecycleLog.flush();
       }
       store = opened;
+      if (activeScope === null) {
+        const persisted = await readCaptureState(dataRoot, { platform });
+        if (persisted?.scope && activeScope === null) {
+          activeScope = structuredClone(persisted.scope);
+        }
+      }
       if (!closed && !retentionTimer) {
         retentionTimer = setInterval(() => {
           if (!store || closed || pruning) return;
@@ -611,6 +649,7 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
       }
       starting = false;
       reason = '';
+      await persistCaptureStateBestEffort('running', normalized);
       return snapshotStatus();
     } catch (error) {
       reason =
@@ -666,6 +705,32 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
         return snapshotStatus();
       }),
 
+    openExistingStoreIfPresent: () =>
+      exclusive(async () => {
+        if (store) return snapshotStatus();
+        try {
+          await lstat(dataRoot);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            return snapshotStatus();
+          }
+          throw error;
+        }
+        try {
+          const safeRoot = await assertExistingSafeDirectory(dataRoot, platform);
+          const metaStat = await lstat(join(safeRoot, 'store.meta'));
+          assertSafeFileStat(metaStat, platform);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            return snapshotStatus();
+          }
+          throw error;
+        }
+        await openStore();
+        reason = '';
+        return snapshotStatus();
+      }),
+
     checkPermissions: () => exclusive(() => runPermissionAction('check')),
     requestAccessibility: () => exclusive(() => runPermissionAction('request-accessibility')),
     openAccessibilitySettings: () => exclusive(() => runPermissionAction('open-accessibility-settings')),
@@ -697,6 +762,7 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
         if (!pausing) throw new Error('collector-not-running');
         if (!(await pausing)) throw new Error('pause-failed');
         await store?.barrier();
+        await persistCaptureStateBestEffort('stopped', activeScope);
         await debugLog.flush();
         await lifecycleLog.flush();
         reason = '';
@@ -739,6 +805,11 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
           }
         }
         await store?.barrier();
+        if (store) {
+          await persistCaptureStateBestEffort('stopped', activeScope);
+        } else {
+          await markExistingStoppedWithoutOpenStore();
+        }
         await debugLog.flush();
         await lifecycleLog.flush();
         reason = '';
@@ -750,6 +821,7 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
       const epoch = controlEpoch;
       return exclusive(async () => {
         const wasRunning = collector?.status().state === 'running';
+        const hadCollector = collector !== undefined;
         const priorScope = activeScope ? structuredClone(activeScope) : null;
 
         if (collector) {
@@ -772,6 +844,9 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
         // Never start capture if the service was stopped, paused, failed, or not-initialized.
         if (wasRunning && priorScope) {
           return startInternal(priorScope, epoch);
+        }
+        if (hadCollector && store) {
+          await persistCaptureStateBestEffort('stopped', activeScope);
         }
 
         return snapshotStatus();
@@ -827,6 +902,12 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
         }
         const persistence = await openStore();
         const result = await persistence.forget(requested);
+        if (requested.all === true) {
+          activeScope = null;
+          await persistCaptureStateBestEffort('stopped', null);
+        } else {
+          await persistCaptureStateBestEffort('stopped', activeScope);
+        }
         collector?.clearOpaqueCandidates();
         reason = 'stopped-after-forget';
         return result;

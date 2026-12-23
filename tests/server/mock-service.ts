@@ -187,6 +187,11 @@ export function createMockHistoryService(dataRoot: string): MockHistoryService {
       return buildStatus();
     },
 
+    async openExistingStoreIfPresent(): Promise<ServiceStatus> {
+      calls.push('openExistingStoreIfPresent');
+      return buildStatus();
+    },
+
     async checkPermissions(): Promise<PermissionStatus> {
       calls.push('checkPermissions');
       return { ...permissions };

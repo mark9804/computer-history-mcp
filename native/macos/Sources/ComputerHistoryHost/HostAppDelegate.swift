@@ -9,6 +9,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let instanceLock: SingleInstanceLock
     private let logWriter: BoundedLogWriter
     private let client: LoopbackAdminClient
+    private let launchAgentManager = LaunchAgentManager()
 
     private var supervisor: NodeWorkerSupervisor?
     private var statusItem: NSStatusItem?
@@ -23,6 +24,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let openPanelItem = NSMenuItem(title: "Open Control Panel...", action: #selector(openControlPanelClicked), keyEquivalent: "o")
     private let copyMcpItem = NSMenuItem(title: "Copy MCP Endpoint URL", action: #selector(copyMcpEndpointClicked), keyEquivalent: "")
     private let reloadCollectorItem = NSMenuItem(title: "Reload Collector", action: #selector(reloadCollectorClicked), keyEquivalent: "")
+    private let launchAtLoginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLoginClicked), keyEquivalent: "")
     private let quitItem = NSMenuItem(title: "Quit Computer History", action: #selector(quitClicked), keyEquivalent: "q")
 
     private var workerState: WorkerRuntimeState = .starting
@@ -94,6 +96,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        syncLaunchAtLoginState()
         // Avoid queueing checkPermissions() behind long-running exclusive() operations
         // (such as initializeKey / authorizeKey) so live storageInitProgress stays responsive.
         refreshStatus(includePermissions: !actionInFlight)
@@ -115,6 +118,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             openPanelItem,
             copyMcpItem,
             reloadCollectorItem,
+            launchAtLoginItem,
             quitItem,
         ] {
             actionItem.target = self
@@ -131,6 +135,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(openPanelItem)
         menu.addItem(copyMcpItem)
         menu.addItem(reloadCollectorItem)
+        menu.addItem(launchAtLoginItem)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(quitItem)
 
@@ -179,7 +184,14 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openPanelItem.isEnabled = true
         copyMcpItem.isEnabled = true
         reloadCollectorItem.isEnabled = !actionInFlight && projection.canReloadCollector
+        syncLaunchAtLoginState()
         quitItem.isEnabled = !terminationStarted
+    }
+
+    private func syncLaunchAtLoginState() {
+        let enabled = launchAgentManager.isEnabled(expectedHostExecutablePath: paths.hostExecutablePath)
+        launchAtLoginItem.state = enabled ? .on : .off
+        launchAtLoginItem.isEnabled = !terminationStarted
     }
 
     private func startBootstrapPolling() {
@@ -355,6 +367,21 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         runAdminAction("reload-collector") { client in
             try await client.reloadCollector()
         }
+    }
+
+    @objc private func toggleLaunchAtLoginClicked() {
+        guard !terminationStarted else { return }
+        let currentlyEnabled = launchAgentManager.isEnabled(expectedHostExecutablePath: paths.hostExecutablePath)
+        do {
+            try launchAgentManager.setEnabled(
+                !currentlyEnabled,
+                hostExecutablePath: paths.hostExecutablePath,
+                options: options
+            )
+        } catch {
+            logWriter.append(rawText: "[host] failed to update launch-at-login setting: \(error)\n")
+        }
+        syncLaunchAtLoginState()
     }
 
     @objc private func quitClicked() {

@@ -76,6 +76,7 @@ final class HostBundleLayoutTests: XCTestCase {
             arguments: [
                 "/Applications/ComputerHistoryHost.app/Contents/MacOS/ComputerHistoryHost",
                 "-psn_0_123456",
+                "--launched-by-agent",
                 "--port", "43199",
                 "--data-dir", "/tmp/ch-custom-data",
                 "--debug-trace",
@@ -86,6 +87,7 @@ final class HostBundleLayoutTests: XCTestCase {
         XCTAssertEqual(opts.port, 43199)
         XCTAssertEqual(opts.dataDir, "/tmp/ch-custom-data")
         XCTAssertTrue(opts.debugTrace)
+        XCTAssertTrue(opts.launchedByAgent)
         XCTAssertEqual(opts.mode, .runApp)
 
         let printLayout = try HostLaunchOptions.parse(
@@ -95,6 +97,7 @@ final class HostBundleLayoutTests: XCTestCase {
         )
         XCTAssertEqual(printLayout.port, HostLaunchOptions.defaultPort)
         XCTAssertEqual(printLayout.dataDir, "/tmp/ch-env-data")
+        XCTAssertFalse(printLayout.launchedByAgent)
         XCTAssertEqual(printLayout.mode, .printLayout)
 
         let render = try HostLaunchOptions.parse(
