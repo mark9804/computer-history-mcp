@@ -123,6 +123,9 @@ export function parsePermissionReport(
         'inputMonitoring',
       ],
     );
+    const canOpenAccessibilitySettings =
+      action === 'open-accessibility-settings' ||
+      (!isWindows && action === 'request-accessibility' && value.accessibility === 'not-granted');
     if (
       value.version !== 1 ||
       value.action !== action ||
@@ -130,7 +133,7 @@ export function parsePermissionReport(
       value.captured !== false ||
       value.promptRequested !== (action === 'request-accessibility') ||
       typeof value.settingsOpened !== 'boolean' ||
-      (action !== 'open-accessibility-settings' && value.settingsOpened)
+      (!canOpenAccessibilitySettings && value.settingsOpened)
     ) {
       refuse('permission-response-invalid');
     }
@@ -153,11 +156,14 @@ export function parsePermissionReport(
 
     if (value.inputMonitoring !== undefined) {
       const input = checkObjectKeys(value.inputMonitoring, ['state', 'promptRequested', 'settingsOpened']);
+      const canOpenInputMonitoringSettings =
+        action === 'open-input-monitoring-settings' ||
+        (!isWindows && action === 'request-input-monitoring' && input.state === 'not-granted');
       if (
         !validGrantState(input.state) ||
         input.promptRequested !== (action === 'request-input-monitoring') ||
         typeof input.settingsOpened !== 'boolean' ||
-        (action !== 'open-input-monitoring-settings' && input.settingsOpened)
+        (!canOpenInputMonitoringSettings && input.settingsOpened)
       ) {
         refuse('permission-response-invalid');
       }

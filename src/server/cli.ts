@@ -216,12 +216,12 @@ export async function consumeRestartResume(
 }
 
 async function runServeSupervisor(
-  argv: string[],
+  serveArgs: string[],
   env: NodeJS.ProcessEnv,
   stderr: Writable,
   signal?: AbortSignal,
 ): Promise<number> {
-  const childArgs = [...process.execArgv, CLI_SCRIPT_PATH, ...argv, '--worker'];
+  const childArgs = [...process.execArgv, CLI_SCRIPT_PATH, 'serve', '--worker', ...serveArgs];
   let shuttingDown = false;
   let currentChild: ChildProcess | null = null;
   let killFallbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -333,13 +333,18 @@ async function runServeSupervisor(
   }
 }
 
+function stripLeadingDoubleDash(args: readonly string[]): string[] {
+  return args[0] === '--' ? args.slice(1) : [...args];
+}
+
 export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): Promise<number> {
   const env = runtime.env ?? process.env;
   const stdout = runtime.stdout ?? process.stdout;
   const stderr = runtime.stderr ?? process.stderr;
   const stdin = runtime.stdin ?? process.stdin;
 
-  const first = argv[0];
+  const headArgs = stripLeadingDoubleDash(argv);
+  const first = headArgs[0];
   if (!first || first === '--help' || first === '-h' || first === 'help') {
     stdout.write(`${formatUsage()}\n`);
     return 0;
@@ -349,9 +354,11 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
     return 0;
   }
 
+  const subArgs = stripLeadingDoubleDash(headArgs.slice(1));
+
   if (first === 'serve') {
     const { values } = parseArgs({
-      args: argv.slice(1),
+      args: subArgs,
       options: {
         port: { type: 'string', short: 'p' },
         'data-dir': { type: 'string', short: 'd' },
@@ -376,7 +383,7 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
 
     // Default `serve` runs under a lightweight supervisor that respawns on RESTART_EXIT_CODE (75).
     if (!isWorker && !noSupervisor && runtime.createService === undefined) {
-      return runServeSupervisor(argv, env, stderr, runtime.signal);
+      return runServeSupervisor(subArgs, env, stderr, runtime.signal);
     }
 
     const resolvedConfig: ServeResolvedConfig = {
@@ -607,7 +614,7 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
 
   if (first === 'stdio') {
     const { values } = parseArgs({
-      args: argv.slice(1),
+      args: subArgs,
       options: {
         url: { type: 'string', short: 'u' },
         help: { type: 'boolean', short: 'h', default: false },
@@ -631,7 +638,7 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
   }
 
   if (first === 'service') {
-    return runMacosServiceCli(argv.slice(1), {
+    return runMacosServiceCli(subArgs, {
       env,
       stdout,
       stderr,

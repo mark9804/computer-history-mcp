@@ -44,11 +44,33 @@ test('Input Monitoring is checked and requested independently from Accessibility
   const request={...value,action:'request-input-monitoring',inputMonitoring:{state:'not-granted',promptRequested:true,settingsOpened:false}};
   assert.equal(parsePermissionReport(encode(request),'request-input-monitoring','darwin').promptRequested,false);
   assert.equal(parsePermissionReport(encode(request),'request-input-monitoring','darwin').inputMonitoring?.promptRequested,true);
+  const requestWithSettings={...value,action:'request-input-monitoring',inputMonitoring:{state:'not-granted',promptRequested:true,settingsOpened:true}};
+  const parsedInputFallback=parsePermissionReport(encode(requestWithSettings),'request-input-monitoring','darwin');
+  assert.equal(parsedInputFallback.settingsOpened,false);
+  assert.equal(parsedInputFallback.inputMonitoring?.settingsOpened,true);
+  assert.equal(toPermissionStatus({...parsedInputFallback,checkedAt:41},'darwin').settingsOpened,true);
+  assert.throws(()=>parsePermissionReport(encode({...requestWithSettings,settingsOpened:true}),'request-input-monitoring','darwin'),/permission-response-invalid/);
+  assert.throws(()=>parsePermissionReport(encode({...requestWithSettings,inputMonitoring:{state:'granted',promptRequested:true,settingsOpened:true}}),'request-input-monitoring','darwin'),/permission-response-invalid/);
   assert.throws(()=>parsePermissionReport(encode({...request,promptRequested:true}),'request-input-monitoring','darwin'),/permission-response-invalid/);
   assert.throws(()=>parsePermissionReport(encode({...request,inputMonitoring:undefined}),'request-input-monitoring','darwin'),/permission-response-invalid/);
   assert.throws(()=>parsePermissionReport(encode({...value,inputMonitoring:{...value.inputMonitoring,pressedKey:'private'}}),'check','darwin'),/permission-response-invalid/);
   const settings={...value,action:'open-input-monitoring-settings',inputMonitoring:{state:'not-granted',promptRequested:false,settingsOpened:true}};
   assert.equal(parsePermissionReport(encode(settings),'open-input-monitoring-settings','darwin').settingsOpened,false);
+  assert.equal(parsePermissionReport(encode({...settings,inputMonitoring:{state:'granted',promptRequested:false,settingsOpened:true}}),'open-input-monitoring-settings','darwin').inputMonitoring?.settingsOpened,true);
+
+  const axReqFallback={...report('request-accessibility'),settingsOpened:true};
+  const parsedAxFallback=parsePermissionReport(encode(axReqFallback),'request-accessibility','darwin');
+  assert.equal(parsedAxFallback.promptRequested,true);
+  assert.equal(parsedAxFallback.settingsOpened,true);
+  assert.equal(toPermissionStatus({...parsedAxFallback,checkedAt:41},'darwin').settingsOpened,true);
+  assert.throws(()=>parsePermissionReport(encode({...axReqFallback,accessibility:'granted'}),'request-accessibility','darwin'),/permission-response-invalid/);
+  assert.equal(parsePermissionReport(encode({...report('open-accessibility-settings'),accessibility:'granted',settingsOpened:true}),'open-accessibility-settings','darwin').settingsOpened,true);
+
+  const winDesktop={status:'unknown' as const,reason:'lock-state-unavailable',sessionAvailable:true,sessionMatchesProcess:true,sessionStable:true,signalsValid:true,lockTransition:false,lockSource:'unknown'};
+  const winAxReq={version:1,action:'request-accessibility',accessibility:'not-applicable',desktop:winDesktop,screenRecording:'not-required',promptRequested:true,settingsOpened:true,captured:false,inputMonitoring:{state:'not-applicable',promptRequested:false,settingsOpened:false}};
+  assert.throws(()=>parsePermissionReport(encode(winAxReq),'request-accessibility','win32'),/permission-response-invalid/);
+  const winInputReq={version:1,action:'request-input-monitoring',accessibility:'not-applicable',desktop:winDesktop,screenRecording:'not-required',promptRequested:false,settingsOpened:false,captured:false,inputMonitoring:{state:'not-applicable',promptRequested:true,settingsOpened:true}};
+  assert.throws(()=>parsePermissionReport(encode(winInputReq),'request-input-monitoring','win32'),/permission-response-invalid/);
 });
 test('Screen Recording is checked and requested independently on macOS without capturing pixels',()=>{
   const value={...report('check'),screenRecording:{state:'granted',promptRequested:false,settingsOpened:false}};

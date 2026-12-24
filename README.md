@@ -47,8 +47,9 @@ pnpm serve
 To run `computer-history-mcp` without keeping a terminal window open and pin macOS TCC (`Accessibility`, `Input Monitoring`, `Screen Recording`) and Keychain ACLs to a signed application bundle (`~/Applications/ComputerHistoryHost.app`, `com.computer-history.mcp.host`):
 
 ```bash
-# Build, sign (auto-detects local Developer ID Application certificate; falls back to ad-hoc), and install ~/Applications/ComputerHistoryHost.app
-pnpm build:macos-app -- --install
+# Build the local CLI, then build, sign (auto-detects local Developer ID Application certificate; falls back to ad-hoc), and install ~/Applications/ComputerHistoryHost.app
+pnpm build
+pnpm build:macos-app --install
 
 # Stop any running terminal `pnpm serve` session first, then install and start the per-user Aqua LaunchAgent
 pnpm service:install

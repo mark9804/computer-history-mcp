@@ -447,12 +447,18 @@ function formatServiceUsage(): string {
   ].join('\n');
 }
 
+function stripLeadingDoubleDash(args: readonly string[]): string[] {
+  return args[0] === '--' ? args.slice(1) : [...args];
+}
+
 export async function runMacosServiceCli(argv: string[], runtime: ServiceCliRuntime = {}): Promise<number> {
   const env = runtime.env ?? process.env;
   const stdout = runtime.stdout ?? process.stdout;
   const stderr = runtime.stderr ?? process.stderr;
   const platform = runtime.platform ?? process.platform;
-  const subcommand = argv[0];
+  const headArgs = stripLeadingDoubleDash(argv);
+  const subcommand = headArgs[0];
+  const subArgs = stripLeadingDoubleDash(headArgs.slice(1));
 
   if (!subcommand || subcommand === '--help' || subcommand === '-h' || subcommand === 'help') {
     stdout.write(`${formatServiceUsage()}\n`);
@@ -476,7 +482,7 @@ export async function runMacosServiceCli(argv: string[], runtime: ServiceCliRunt
 
   if (subcommand === 'install') {
     const { values } = parseArgs({
-      args: argv.slice(1),
+      args: subArgs,
       options: {
         app: { type: 'string' },
         port: { type: 'string', short: 'p' },
@@ -631,7 +637,7 @@ export async function runMacosServiceCli(argv: string[], runtime: ServiceCliRunt
 
   if (subcommand === 'uninstall') {
     const { values } = parseArgs({
-      args: argv.slice(1),
+      args: subArgs,
       options: {
         'data-dir': { type: 'string', short: 'd' },
         json: { type: 'boolean', default: false },
@@ -711,7 +717,7 @@ export async function runMacosServiceCli(argv: string[], runtime: ServiceCliRunt
 
   if (subcommand === 'status') {
     const { values } = parseArgs({
-      args: argv.slice(1),
+      args: subArgs,
       options: {
         port: { type: 'string', short: 'p' },
         'data-dir': { type: 'string', short: 'd' },

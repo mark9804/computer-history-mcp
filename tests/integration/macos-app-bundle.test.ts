@@ -7,6 +7,13 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 interface MacosAppBuildModule {
+  parseCliArgs(argv: string[]): {
+    outPath: string | null;
+    install: boolean;
+    sign: string;
+    noTimestamp: boolean;
+    printResultJson: boolean;
+  };
   parseCodeSigningIdentities(stdout: string): Array<{ sha1: string; name: string }>;
   selectAutoSigningIdentity(stdout: string): {
     mode: string;
@@ -20,6 +27,26 @@ interface MacosAppBuildModule {
 
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const onlyMac = { skip: process.platform !== 'darwin' };
+
+test('parseCliArgs tolerates pnpm-forwarded -- separator while still validating option values', async () => {
+  const { parseCliArgs } = (await import(
+    pathToFileURL(join(ROOT, 'scripts/build-macos-app.mjs')).href,
+  )) as MacosAppBuildModule;
+
+  const withSeparator = parseCliArgs(['--', '--install', '--no-timestamp', '--sign', 'ad-hoc']);
+  assert.equal(withSeparator.install, true);
+  assert.equal(withSeparator.noTimestamp, true);
+  assert.equal(withSeparator.sign, 'ad-hoc');
+  assert.equal(withSeparator.outPath, null);
+
+  const direct = parseCliArgs(['--install']);
+  assert.equal(direct.install, true);
+  assert.equal(direct.noTimestamp, false);
+
+  assert.throws(() => parseCliArgs(['--out', '--']), /missing value for --out/);
+  assert.throws(() => parseCliArgs(['--sign', '--']), /missing value for --sign/);
+  assert.throws(() => parseCliArgs(['--', '--bogus-flag']), /unknown option: --bogus-flag/);
+});
 
 test('code signing identity parser prefers Developer ID, ignores revoked entries, and falls back to ad-hoc', async () => {
   const { parseCodeSigningIdentities, selectAutoSigningIdentity } = (await import(
