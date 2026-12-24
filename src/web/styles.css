@@ -1,50 +1,70 @@
 :root {
   color-scheme: light dark;
+  /* Arco Design Light palette: Neutral Grey + Orange Red */
   --chmcp-bg: #f7f8fa;
   --chmcp-surface: #ffffff;
-  --chmcp-surface-2: #f1f3f7;
-  --chmcp-border: #dde2ea;
-  --chmcp-border-strong: #c5cdd9;
-  --chmcp-text: #161b26;
-  --chmcp-text-muted: #576071;
-  --chmcp-brand: #c8460e;
-  --chmcp-ok: #15803d;
-  --chmcp-warn: #b45309;
-  --chmcp-danger: #dc2626;
-  --chmcp-idle: #64748b;
-  --chmcp-seg-active-bg: #c8460e;
-  --chmcp-seg-active-fg: #ffffff;
-  --chmcp-badge-brand-fg: #b83b0a;
-  --chmcp-badge-warn-fg: #9a4607;
+  --chmcp-surface-2: #f2f3f5;
+  --chmcp-surface-3: #e5e6eb;
+  --chmcp-border: #e5e6eb;
+  --chmcp-border-strong: #c9cdd4;
+  --chmcp-text: #1d2129;
+  --chmcp-text-muted: #4e5969;
+  --chmcp-idle: #86909c;
+  --chmcp-brand: #f77234;
+  --chmcp-brand-hover: #f99057;
+  --chmcp-brand-active: #cc5120;
+  --chmcp-brand-text: #cc5120;
+  --chmcp-brand-soft: #fff3e8;
+  --chmcp-brand-soft-hover: #fdddc3;
+  --chmcp-brand-border: #fcc59f;
+  --chmcp-ok: #00b42a;
+  --chmcp-warn: #f7ba1e;
+  --chmcp-warn-soft: #fffce8;
+  --chmcp-danger: #f53f3f;
+  --chmcp-danger-soft: #ffece8;
+  --chmcp-seg-active-bg: #ffffff;
+  --chmcp-seg-active-fg: #cc5120;
+  --chmcp-badge-brand-fg: #cc5120;
+  --chmcp-badge-warn-fg: #a26d0a;
   --chmcp-role-input: #0d6b63;
   --chmcp-role-action: #1d4ed8;
-  --chmcp-role-text: #9a4607;
-  --chmcp-role-container: #475569;
+  --chmcp-role-text: #a26d0a;
+  --chmcp-role-container: #4e5969;
   --chmcp-role-other: #7c3aed;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --chmcp-bg: #0e1117;
-    --chmcp-surface: #161b22;
-    --chmcp-surface-2: #1f2630;
-    --chmcp-border: #2c3543;
-    --chmcp-border-strong: #3d4859;
-    --chmcp-text: #e6edf3;
-    --chmcp-text-muted: #919ba8;
-    --chmcp-brand: #fb923c;
-    --chmcp-ok: #3fb950;
-    --chmcp-warn: #d29922;
-    --chmcp-danger: #f85149;
-    --chmcp-idle: #8b949e;
-    --chmcp-seg-active-bg: #c8460e;
-    --chmcp-seg-active-fg: #ffffff;
-    --chmcp-badge-brand-fg: var(--chmcp-brand);
-    --chmcp-badge-warn-fg: var(--chmcp-warn);
+    /* Arco Design Dark palette: Neutral Charcoal + Orange Red */
+    --chmcp-bg: #17171a;
+    --chmcp-surface: #232324;
+    --chmcp-surface-2: #2e2e30;
+    --chmcp-surface-3: #3a3a3c;
+    --chmcp-border: #333335;
+    --chmcp-border-strong: #484849;
+    --chmcp-text: #f6f6f6;
+    --chmcp-text-muted: #ababac;
+    --chmcp-idle: #78787a;
+    --chmcp-brand: #f77e45;
+    --chmcp-brand-hover: #f9925a;
+    --chmcp-brand-active: #cc5729;
+    --chmcp-brand-text: #f9925a;
+    --chmcp-brand-soft: rgba(249, 146, 90, 0.15);
+    --chmcp-brand-soft-hover: rgba(249, 146, 90, 0.24);
+    --chmcp-brand-border: #a23714;
+    --chmcp-ok: #27c346;
+    --chmcp-warn: #f9cc44;
+    --chmcp-warn-soft: rgba(249, 204, 68, 0.14);
+    --chmcp-danger: #f76965;
+    --chmcp-danger-soft: rgba(247, 105, 101, 0.15);
+    --chmcp-seg-active-bg: #3a3a3c;
+    --chmcp-seg-active-fg: #f9925a;
+    --chmcp-badge-brand-fg: #f9925a;
+    --chmcp-badge-warn-fg: #f9cc44;
     --chmcp-role-input: #2dd4bf;
     --chmcp-role-action: #60a5fa;
-    --chmcp-role-text: #fbbf24;
-    --chmcp-role-container: #8b949e;
+    --chmcp-role-text: #f9cc44;
+    --chmcp-role-container: #929293;
     --chmcp-role-other: #a78bfa;
   }
 }
@@ -240,9 +260,9 @@ code, pre, .chmcp-mono {
 .chmcp-banner {
   padding: 10px 14px;
   border-radius: 8px;
-  border: 1px solid var(--chmcp-border);
+  border: 1px solid var(--chmcp-brand-border);
   border-left: 3px solid var(--chmcp-brand);
-  background: var(--chmcp-surface);
+  background: var(--chmcp-brand-soft);
   font-size: 13px;
   margin-bottom: 16px;
   display: flex;
@@ -252,11 +272,15 @@ code, pre, .chmcp-mono {
 }
 
 .chmcp-banner[data-tone="danger"] {
+  border-color: color-mix(in srgb, var(--chmcp-danger) 35%, var(--chmcp-border));
   border-left-color: var(--chmcp-danger);
+  background: var(--chmcp-danger-soft);
 }
 
 .chmcp-banner[data-tone="warn"] {
+  border-color: color-mix(in srgb, var(--chmcp-warn) 45%, var(--chmcp-border));
   border-left-color: var(--chmcp-warn);
+  background: var(--chmcp-warn-soft);
 }
 
 .chmcp-tablist {
@@ -287,9 +311,10 @@ code, pre, .chmcp-mono {
 }
 
 .chmcp-tab[data-active] {
-  color: var(--chmcp-brand);
-  background: color-mix(in srgb, var(--chmcp-brand) 11%, var(--chmcp-surface));
-  border-color: color-mix(in srgb, var(--chmcp-brand) 38%, var(--chmcp-border));
+  color: var(--chmcp-brand-text);
+  background: var(--chmcp-brand-soft);
+  border-color: var(--chmcp-brand-border);
+  font-weight: 600;
 }
 
 .chmcp-actions {
@@ -308,37 +333,57 @@ code, pre, .chmcp-mono {
   min-height: 34px;
   padding: 6px 12px;
   border-radius: 7px;
-  border: 1px solid var(--chmcp-border-strong);
-  background: var(--chmcp-surface);
+  border: 1px solid var(--chmcp-border);
+  background: var(--chmcp-surface-2);
   color: var(--chmcp-text);
   font: inherit;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .chmcp-btn:hover:not(:disabled) {
-  background: var(--chmcp-surface-2);
+  background: var(--chmcp-surface-3);
+  border-color: var(--chmcp-border-strong);
 }
 
 .chmcp-btn[data-variant="primary"] {
-  background: color-mix(in srgb, var(--chmcp-brand) 14%, var(--chmcp-surface));
+  background: var(--chmcp-brand);
   border-color: var(--chmcp-brand);
-  color: var(--chmcp-text);
+  color: #ffffff;
+  font-weight: 600;
 }
 
 .chmcp-btn[data-variant="primary"]:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--chmcp-brand) 22%, var(--chmcp-surface));
+  background: var(--chmcp-brand-hover);
+  border-color: var(--chmcp-brand-hover);
+}
+
+.chmcp-btn[data-variant="primary"]:active:not(:disabled) {
+  background: var(--chmcp-brand-active);
+  border-color: var(--chmcp-brand-active);
 }
 
 .chmcp-btn[data-variant="danger"] {
+  background: var(--chmcp-danger-soft);
+  border-color: color-mix(in srgb, var(--chmcp-danger) 40%, var(--chmcp-border));
   color: var(--chmcp-danger);
-  border-color: color-mix(in srgb, var(--chmcp-danger) 50%, var(--chmcp-border));
+}
+
+.chmcp-btn[data-variant="danger"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--chmcp-danger) 18%, var(--chmcp-surface));
+  border-color: var(--chmcp-danger);
 }
 
 .chmcp-btn[data-variant="ghost"] {
   border-color: transparent;
   background: transparent;
+}
+
+.chmcp-btn[data-variant="ghost"]:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--chmcp-surface-2);
 }
 
 .chmcp-btn:disabled, .chmcp-input:disabled {
@@ -368,11 +413,24 @@ code, pre, .chmcp-mono {
   min-height: 36px;
   padding: 7px 10px;
   border-radius: 7px;
-  border: 1px solid var(--chmcp-border-strong);
-  background: var(--chmcp-bg);
+  border: 1px solid transparent;
+  background: var(--chmcp-surface-2);
   color: var(--chmcp-text);
   font: inherit;
   font-size: 13px;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.chmcp-input:hover:not(:disabled):not(:focus) {
+  background: var(--chmcp-surface-3);
+}
+
+.chmcp-input:focus,
+.chmcp-input:focus-visible {
+  background: var(--chmcp-surface);
+  border-color: var(--chmcp-brand);
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--chmcp-brand) 20%, transparent);
 }
 
 .chmcp-textarea {
@@ -405,26 +463,28 @@ code, pre, .chmcp-mono {
   height: 22px;
   padding: 2px;
   border-radius: 999px;
-  border: 1px solid var(--chmcp-border-strong);
-  background: var(--chmcp-surface-2);
+  border: 1px solid transparent;
+  background: var(--chmcp-border-strong);
   cursor: pointer;
+  transition: background-color 0.14s ease;
 }
 
 .chmcp-switch[data-checked] {
-  background: color-mix(in srgb, var(--chmcp-brand) 22%, var(--chmcp-surface));
-  border-color: var(--chmcp-brand);
+  background: var(--chmcp-brand);
+  border-color: transparent;
 }
 
 .chmcp-switch-thumb {
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  background: var(--chmcp-text-muted);
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
   transition: transform 0.14s ease;
 }
 
 .chmcp-switch[data-checked] .chmcp-switch-thumb {
-  background: var(--chmcp-brand);
+  background: #ffffff;
   transform: translateX(16px);
 }
 
@@ -445,15 +505,21 @@ code, pre, .chmcp-mono {
   align-items: center;
   justify-content: center;
   border-radius: 4px;
-  border: 1px solid var(--chmcp-border-strong);
-  background: var(--chmcp-bg);
-  color: var(--chmcp-brand);
+  border: 1.5px solid var(--chmcp-border-strong);
+  background: var(--chmcp-surface);
+  color: #ffffff;
   cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.chmcp-checkbox-box:hover:not(:disabled) {
+  border-color: var(--chmcp-brand);
 }
 
 .chmcp-checkbox-box[data-checked] {
   border-color: var(--chmcp-brand);
-  background: color-mix(in srgb, var(--chmcp-brand) 14%, var(--chmcp-surface));
+  background: var(--chmcp-brand);
+  color: #ffffff;
 }
 
 .chmcp-choices {
@@ -474,14 +540,19 @@ code, pre, .chmcp-mono {
   padding: 10px 12px;
   border-radius: 7px;
   border: 1px solid var(--chmcp-border);
-  background: var(--chmcp-bg);
+  background: var(--chmcp-surface);
   cursor: pointer;
   font-size: 12px;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.chmcp-choice:hover {
+  border-color: var(--chmcp-brand-border);
 }
 
 .chmcp-choice[data-selected] {
   border-color: var(--chmcp-brand);
-  background: color-mix(in srgb, var(--chmcp-brand) 8%, var(--chmcp-surface));
+  background: var(--chmcp-brand-soft);
 }
 
 .chmcp-radio {
@@ -624,7 +695,7 @@ code, pre, .chmcp-mono {
   padding: 3px;
   border-radius: 9px;
   background: var(--chmcp-surface-2);
-  border: 1px solid var(--chmcp-border);
+  border: 1px solid transparent;
   flex-shrink: 0;
 }
 
@@ -636,7 +707,7 @@ code, pre, .chmcp-mono {
   width: calc((100% - 6px) / var(--chmcp-seg-count, 2));
   border-radius: 6px;
   background: var(--chmcp-seg-active-bg);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.18);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.10);
   transform: translateX(calc(var(--chmcp-seg-index, 0) * 100%));
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
   pointer-events: none;
@@ -668,6 +739,7 @@ code, pre, .chmcp-mono {
 
 .chmcp-segmented-item[data-pressed] {
   color: var(--chmcp-seg-active-fg);
+  font-weight: 600;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -698,15 +770,15 @@ code, pre, .chmcp-mono {
 }
 
 .chmcp-badge--brand {
-  border-color: var(--chmcp-brand);
+  border-color: var(--chmcp-brand-border);
   color: var(--chmcp-badge-brand-fg);
-  background: color-mix(in srgb, var(--chmcp-brand) 12%, var(--chmcp-surface));
+  background: var(--chmcp-brand-soft);
 }
 
 .chmcp-badge--warn {
-  border-color: color-mix(in srgb, var(--chmcp-warn) 55%, var(--chmcp-border));
+  border-color: color-mix(in srgb, var(--chmcp-warn) 50%, var(--chmcp-border));
   color: var(--chmcp-badge-warn-fg);
-  background: color-mix(in srgb, var(--chmcp-warn) 10%, var(--chmcp-surface));
+  background: var(--chmcp-warn-soft);
 }
 
 .chmcp-layout-controls {
@@ -750,9 +822,9 @@ code, pre, .chmcp-mono {
 }
 
 .chmcp-filter-pill[data-active] {
-  border-color: var(--chmcp-brand);
-  color: var(--chmcp-text);
-  background: color-mix(in srgb, var(--chmcp-brand) 12%, var(--chmcp-surface));
+  border-color: var(--chmcp-brand-border);
+  color: var(--chmcp-brand-text);
+  background: var(--chmcp-brand-soft);
 }
 
 .chmcp-filter-pill-count {
@@ -844,7 +916,7 @@ code, pre, .chmcp-mono {
 }
 
 .chmcp-table-row--selectable[data-selected] {
-  background: color-mix(in srgb, var(--chmcp-brand) 10%, var(--chmcp-surface));
+  background: var(--chmcp-brand-soft);
 }
 
 .chmcp-table-select-btn {
@@ -859,7 +931,7 @@ code, pre, .chmcp-mono {
 }
 
 .chmcp-table-select-btn:hover {
-  color: var(--chmcp-brand);
+  color: var(--chmcp-brand-text);
 }
 
 .chmcp-layout-offset-tag {
@@ -1156,8 +1228,8 @@ code, pre, .chmcp-mono {
 }
 
 .chmcp-layout-overlap-item[data-selected] {
-  border-color: var(--chmcp-brand);
-  background: color-mix(in srgb, var(--chmcp-brand) 12%, var(--chmcp-surface));
+  border-color: var(--chmcp-brand-border);
+  background: var(--chmcp-brand-soft);
 }
 
 .chmcp-layout-overlap-id {
@@ -1208,7 +1280,7 @@ code, pre, .chmcp-mono {
 }
 
 .chmcp-init-progress-pct {
-  color: var(--chmcp-brand);
+  color: var(--chmcp-brand-text);
   font-variant-numeric: tabular-nums;
 }
 
