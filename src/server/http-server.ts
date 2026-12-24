@@ -4,8 +4,18 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HISTORY_QUERY_KINDS } from '../shared/api-types.ts';
+import {
+  AUDIT_CATEGORIES,
+  AUDIT_LOG_LEVELS,
+  AUDIT_OUTCOMES,
+  HISTORY_QUERY_KINDS,
+} from '../shared/api-types.ts';
 import type {
+  AuditCategory,
+  AuditDetailValue,
+  AuditLogLevel,
+  AuditOutcome,
+  AuditQuery,
   CreateLeaseRequest,
   HistoryForgetRequest,
   HistoryLayoutRequest,
@@ -17,9 +27,11 @@ import type {
   ReloadMode,
   ReloadResult,
   StatusApiResponse,
+  SystemLifecycleEvent,
 } from '../shared/api-types.ts';
 import { validateCaptureStartOptions } from '../shared/app-policy.ts';
 import { HistoryOperationError } from '../host/service/history-service.ts';
+import { AuditStore, AuditValidationError, MAX_AUDIT_QUERY_LIMIT } from './audit-store.ts';
 import { AuthStore, AuthValidationError } from './auth-store.ts';
 import { createMcpHandler } from './mcp-handler.ts';
 
@@ -41,6 +53,9 @@ const STATIC_CONTENT_TYPES: Readonly<Record<string, string>> = {
 };
 
 const VALID_QUERY_KINDS = new Set<HistoryQueryKind>(HISTORY_QUERY_KINDS);
+const VALID_AUDIT_CATEGORIES = new Set<string>(AUDIT_CATEGORIES);
+const VALID_AUDIT_LEVELS = new Set<string>(AUDIT_LOG_LEVELS);
+const VALID_AUDIT_OUTCOMES = new Set<string>(AUDIT_OUTCOMES);
 
 const FALLBACK_INDEX_HTML = `<!doctype html>
 <html lang="en">
@@ -206,6 +221,9 @@ function parseHistoryQuery(body: Record<string, unknown>): HistoryQuery {
     }
     query.toTimeMs = Math.floor(body.toTimeMs);
   }
+  if (query.fromTimeMs !== undefined && query.toTimeMs !== undefined && query.fromTimeMs > query.toTimeMs) {
+    throw new HttpRouteError(400, 'invalid-time-range');
+  }
   if (body.applicationId !== undefined) {
     if (typeof body.applicationId !== 'string') {
       throw new HttpRouteError(400, 'invalid-application-id');
@@ -358,10 +376,243 @@ function parseOpenSourceRequest(body: Record<string, unknown>): OpenSourceReques
   return req;
 }
 
+function parseAuditQuery(body: Record<string, unknown>): AuditQuery {
+  const query: AuditQuery = {};
+  if (body.category !== undefined) {
+    if (typeof body.category !== 'string' || (body.category !== 'all' && !VALID_AUDIT_CATEGORIES.has(body.category))) {
+      throw new HttpRouteError(400, 'invalid-audit-category');
+    }
+    query.category = body.category as AuditCategory | 'all';
+  }
+  if (body.minLevel !== undefined) {
+    if (typeof body.minLevel !== 'string' || !VALID_AUDIT_LEVELS.has(body.minLevel)) {
+      throw new HttpRouteError(400, 'invalid-audit-log-level');
+    }
+    query.minLevel = body.minLevel as AuditLogLevel;
+  }
+  if (body.outcome !== undefined) {
+    if (typeof body.outcome !== 'string' || (body.outcome !== 'all' && !VALID_AUDIT_OUTCOMES.has(body.outcome))) {
+      throw new HttpRouteError(400, 'invalid-audit-outcome');
+    }
+    query.outcome = body.outcome as AuditOutcome | 'all';
+  }
+  if (body.leaseId !== undefined) {
+    if (typeof body.leaseId !== 'string') throw new HttpRouteError(400, 'invalid-lease-id');
+    if (body.leaseId.trim() !== '') query.leaseId = body.leaseId.trim();
+  }
+  if (body.toolName !== undefined) {
+    if (typeof body.toolName !== 'string') throw new HttpRouteError(400, 'invalid-tool-name');
+    if (body.toolName.trim() !== '') query.toolName = body.toolName.trim();
+  }
+  if (body.rpcMethod !== undefined) {
+    if (typeof body.rpcMethod !== 'string') throw new HttpRouteError(400, 'invalid-rpc-method');
+    if (body.rpcMethod.trim() !== '') query.rpcMethod = body.rpcMethod.trim();
+  }
+  if (body.excludeRpcMethods !== undefined) {
+    if (
+      !Array.isArray(body.excludeRpcMethods) ||
+      body.excludeRpcMethods.length > 32 ||
+      body.excludeRpcMethods.some((m) => typeof m !== 'string' || m.trim() === '' || m.length > 128)
+    ) {
+      throw new HttpRouteError(400, 'invalid-exclude-rpc-methods');
+    }
+    query.excludeRpcMethods = (body.excludeRpcMethods as string[]).map((m) => m.trim());
+  }
+  if (body.text !== undefined) {
+    if (typeof body.text !== 'string') throw new HttpRouteError(400, 'invalid-text-filter');
+    if (body.text !== '') query.text = body.text;
+  }
+  if (body.fromTimeMs !== undefined) {
+    if (typeof body.fromTimeMs !== 'number' || !Number.isFinite(body.fromTimeMs)) {
+      throw new HttpRouteError(400, 'invalid-from-time');
+    }
+    query.fromTimeMs = Math.floor(body.fromTimeMs);
+  }
+  if (body.toTimeMs !== undefined) {
+    if (typeof body.toTimeMs !== 'number' || !Number.isFinite(body.toTimeMs)) {
+      throw new HttpRouteError(400, 'invalid-to-time');
+    }
+    query.toTimeMs = Math.floor(body.toTimeMs);
+  }
+  if (query.fromTimeMs !== undefined && query.toTimeMs !== undefined && query.fromTimeMs > query.toTimeMs) {
+    throw new HttpRouteError(400, 'invalid-time-range');
+  }
+  if (body.limit !== undefined) {
+    if (
+      typeof body.limit !== 'number' ||
+      !Number.isSafeInteger(body.limit) ||
+      body.limit < 1 ||
+      body.limit > MAX_AUDIT_QUERY_LIMIT
+    ) {
+      throw new HttpRouteError(400, 'invalid-audit-limit');
+    }
+    query.limit = body.limit;
+  }
+  if (body.order !== undefined) {
+    if (body.order !== 'asc' && body.order !== 'desc') {
+      throw new HttpRouteError(400, 'invalid-audit-order');
+    }
+    query.order = body.order;
+  }
+  if (body.cursor !== undefined) {
+    if (typeof body.cursor !== 'string') throw new HttpRouteError(400, 'invalid-audit-cursor');
+    if (body.cursor !== '') query.cursor = body.cursor;
+  }
+  return query;
+}
+
+function createPermissionObserver(auditStore: AuditStore): (status: PermissionStatus) => void {
+  type TrackedPermissions = Pick<
+    PermissionStatus,
+    'accessibility' | 'inputMonitoring' | 'screenRecording' | 'desktopStatus'
+  >;
+  const fields: readonly (keyof TrackedPermissions)[] = [
+    'accessibility',
+    'inputMonitoring',
+    'screenRecording',
+    'desktopStatus',
+  ];
+  let baseline: TrackedPermissions | null = null;
+
+  return (status: PermissionStatus) => {
+    if (baseline === null) {
+      baseline = {
+        accessibility: status.accessibility,
+        inputMonitoring: status.inputMonitoring,
+        screenRecording: status.screenRecording,
+        desktopStatus: status.desktopStatus,
+      };
+      const hasDegraded =
+        status.accessibility === 'not-granted' ||
+        status.inputMonitoring === 'not-granted' ||
+        status.screenRecording === 'not-granted' ||
+        status.desktopStatus === 'locked';
+      if (hasDegraded) {
+        auditStore.record({
+          level: 'warning',
+          category: 'permission',
+          action: 'permission.degraded',
+          outcome: 'ok',
+          actor: { kind: 'system' },
+          detail: {
+            accessibility: status.accessibility,
+            inputMonitoring: status.inputMonitoring,
+            screenRecording: status.screenRecording,
+            desktopStatus: status.desktopStatus,
+            desktopReason: status.desktopReason,
+          },
+        });
+      }
+      return;
+    }
+
+    for (const field of fields) {
+      const prev = baseline[field];
+      const curr = status[field];
+      if (curr === 'unknown' || curr === prev) continue;
+      baseline[field] = curr as never;
+      if (prev === 'unknown') continue;
+      const degraded = curr === 'not-granted' || curr === 'locked';
+      auditStore.record({
+        level: degraded ? 'warning' : 'info',
+        category: 'permission',
+        action: 'permission.changed',
+        outcome: 'ok',
+        actor: { kind: 'system' },
+        detail: {
+          field,
+          previous: prev,
+          current: curr,
+          desktopReason: status.desktopReason,
+        },
+      });
+    }
+  };
+}
+
+function recordLifecycleAudit(auditStore: AuditStore, ev: SystemLifecycleEvent): void {
+  const detail: Record<string, AuditDetailValue> | undefined = ev.detail ? { ...ev.detail } : undefined;
+  switch (ev.event) {
+    case 'collection-paused':
+      auditStore.record({
+        timeMs: ev.timeMs,
+        level: 'warning',
+        category: 'permission',
+        action: 'collector.gate-paused',
+        outcome: 'ok',
+        actor: { kind: 'system' },
+        ...(detail ? { detail } : {}),
+      });
+      return;
+    case 'collection-resumed':
+      auditStore.record({
+        timeMs: ev.timeMs,
+        level: 'info',
+        category: 'permission',
+        action: 'collector.gate-resumed',
+        outcome: 'ok',
+        actor: { kind: 'system' },
+        ...(detail ? { detail } : {}),
+      });
+      return;
+    case 'read-recovery': {
+      const state = ev.detail?.state;
+      const reason = ev.detail?.reason;
+      if (state === 'running') {
+        auditStore.record({
+          timeMs: ev.timeMs,
+          level: 'info',
+          category: 'permission',
+          action: 'collector.read-recovered',
+          outcome: 'ok',
+          actor: { kind: 'system' },
+          ...(detail ? { detail } : {}),
+        });
+      } else if (reason === 'read-timeout-recovering') {
+        auditStore.record({
+          timeMs: ev.timeMs,
+          level: 'warning',
+          category: 'permission',
+          action: 'collector.read-recovering',
+          outcome: 'ok',
+          actor: { kind: 'system' },
+          ...(detail ? { detail } : {}),
+        });
+      } else {
+        auditStore.record({
+          timeMs: ev.timeMs,
+          level: 'error',
+          category: 'permission',
+          action: 'collector.fault',
+          outcome: 'error',
+          actor: { kind: 'system' },
+          ...(detail ? { detail } : {}),
+        });
+      }
+      return;
+    }
+    case 'collector-fault':
+    case 'retention-failed':
+      auditStore.record({
+        timeMs: ev.timeMs,
+        level: 'error',
+        category: 'permission',
+        action: 'collector.fault',
+        outcome: 'error',
+        actor: { kind: 'system' },
+        ...(detail ? { detail } : {}),
+      });
+      return;
+    default:
+      return;
+  }
+}
+
 export interface HttpServerOptions {
   dataDir: string;
   service: HistoryServiceContract | ((ctx: { dataDir: string }) => HistoryServiceContract | Promise<HistoryServiceContract>);
   authStore?: AuthStore;
+  auditStore?: AuditStore;
   host?: string;
   port?: number;
   webDistDir?: string;
@@ -378,6 +629,7 @@ export interface RunningHttpServer {
   readonly mcpUrl: string;
   readonly adminToken: string;
   readonly authStore: AuthStore;
+  readonly auditStore: AuditStore;
   readonly service: HistoryServiceContract;
   close(): Promise<void>;
 }
@@ -390,11 +642,37 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
   const webDistDir = resolve(options.webDistDir ?? join(pkgRoot, 'dist', 'web'));
   const closeServiceOnStop = options.closeServiceOnStop ?? true;
 
+  const ownsAuthStore = options.authStore === undefined;
+  const ownsAuditStore = options.auditStore === undefined;
   const authStore = options.authStore ?? (await AuthStore.open({ dataDir }));
   await authStore.init();
 
-  const service =
-    typeof options.service === 'function' ? await options.service({ dataDir }) : options.service;
+  let auditStore: AuditStore;
+  try {
+    auditStore = options.auditStore ?? (await AuditStore.open({ dataDir }));
+    await auditStore.init();
+  } catch (err) {
+    if (ownsAuthStore) {
+      await authStore.close().catch(() => {});
+    }
+    throw err;
+  }
+
+  const observePermissions = createPermissionObserver(auditStore);
+  let service: HistoryServiceContract;
+  try {
+    service =
+      typeof options.service === 'function' ? await options.service({ dataDir }) : options.service;
+  } catch (err) {
+    if (ownsAuditStore) {
+      await auditStore.close().catch(() => {});
+    }
+    if (ownsAuthStore) {
+      await authStore.close().catch(() => {});
+    }
+    throw err;
+  }
+  service.setLifecycleListener?.((ev) => recordLifecycleAudit(auditStore, ev));
 
   let serverRestartPending = false;
   const triggerServerRestart = options.onRequestServerRestart
@@ -412,6 +690,8 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
 
   const mcpHandler = createMcpHandler({
     authStore,
+    auditStore,
+    onPermissionsObserved: observePermissions,
     service,
     layoutGuides: {
       builtInDir: join(pkgRoot, 'layout-guides'),
@@ -420,6 +700,22 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
     ...(triggerServerRestart ? { onRequestServerRestart: triggerServerRestart } : {}),
   });
   let actualPort = requestedPort;
+
+  const recordAdminAudit = (
+    action: string,
+    outcome: AuditOutcome,
+    level: AuditLogLevel,
+    detail?: Record<string, AuditDetailValue>,
+  ) => {
+    auditStore.record({
+      level,
+      category: 'admin',
+      action,
+      outcome,
+      actor: { kind: 'admin' },
+      ...(detail ? { detail } : {}),
+    });
+  };
 
   const handleApi = async (
     req: IncomingMessage,
@@ -442,6 +738,21 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
     }
 
     if (!isAdmin) {
+      auditStore.record({
+        level: 'warning',
+        category: 'admin',
+        action: 'admin.auth-failed',
+        outcome: 'unauthorized',
+        actor: {
+          kind: 'unauthenticated',
+          authPresent: bearer !== null,
+          ...(bearer !== null ? { tokenFingerprint: authStore.fingerprintToken(bearer) } : {}),
+        },
+        detail: {
+          httpMethod: method,
+          path: pathname,
+        },
+      });
       res.setHeader('WWW-Authenticate', 'Bearer realm="computer-history-admin"');
       sendJson(res, 401, { error: 'unauthorized' });
       return;
@@ -464,6 +775,7 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
       if (includePermissions) {
         try {
           permissions = await service.checkPermissions();
+          observePermissions(permissions);
         } catch (error) {
           if (error instanceof HistoryOperationError && error.code === 'permission-helper-unavailable') {
             permissions = {
@@ -497,20 +809,37 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
 
     if (method === 'POST' && pathname === '/api/key/init') {
       await readJsonObject(req);
-      const status = await service.initializeKey();
-      sendJson(res, 200, status);
+      try {
+        const status = await service.initializeKey();
+        recordAdminAudit('admin.key-initialized', 'ok', 'info', { state: status.state });
+        sendJson(res, 200, status);
+      } catch (err) {
+        recordAdminAudit('admin.key-initialized', 'error', 'error', {
+          error: err instanceof Error ? err.message : 'operation-failed',
+        });
+        throw err;
+      }
       return;
     }
 
     if (method === 'POST' && pathname === '/api/key/authorize') {
       await readJsonObject(req);
-      const status = await service.authorizeKey();
-      sendJson(res, 200, status);
+      try {
+        const status = await service.authorizeKey();
+        recordAdminAudit('admin.key-authorized', 'ok', 'info', { state: status.state });
+        sendJson(res, 200, status);
+      } catch (err) {
+        recordAdminAudit('admin.key-authorized', 'error', 'error', {
+          error: err instanceof Error ? err.message : 'operation-failed',
+        });
+        throw err;
+      }
       return;
     }
 
     if (method === 'GET' && pathname === '/api/permissions') {
       const permissions = await service.checkPermissions();
+      observePermissions(permissions);
       sendJson(res, 200, permissions);
       return;
     }
@@ -518,54 +847,129 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
     const permMatch = /^\/api\/permissions\/([a-z-]+)$/.exec(pathname);
     if (method === 'POST' && permMatch) {
       await readJsonObject(req);
-      const action = permMatch[1];
-      switch (action) {
-        case 'request-accessibility':
-          sendJson(res, 200, await service.requestAccessibility());
-          return;
-        case 'open-accessibility':
-          sendJson(res, 200, await service.openAccessibilitySettings());
-          return;
-        case 'request-input-monitoring':
-          sendJson(res, 200, await service.requestInputMonitoring());
-          return;
-        case 'open-input-monitoring':
-          sendJson(res, 200, await service.openInputMonitoringSettings());
-          return;
-        case 'request-screen-recording':
-          sendJson(res, 200, await service.requestScreenRecording());
-          return;
-        case 'open-screen-recording':
-          sendJson(res, 200, await service.openScreenRecordingSettings());
-          return;
-        default:
-          throw new HttpRouteError(404, 'unknown-permission-action');
+      const action = permMatch[1]!;
+      const runPermAction = async (): Promise<PermissionStatus> => {
+        switch (action) {
+          case 'request-accessibility':
+            return service.requestAccessibility();
+          case 'open-accessibility':
+            return service.openAccessibilitySettings();
+          case 'request-input-monitoring':
+            return service.requestInputMonitoring();
+          case 'open-input-monitoring':
+            return service.openInputMonitoringSettings();
+          case 'request-screen-recording':
+            return service.requestScreenRecording();
+          case 'open-screen-recording':
+            return service.openScreenRecordingSettings();
+          default:
+            throw new HttpRouteError(404, 'unknown-permission-action');
+        }
+      };
+      try {
+        const perms = await runPermAction();
+        observePermissions(perms);
+        auditStore.record({
+          level: 'info',
+          category: 'permission',
+          action: 'permission.action',
+          outcome: 'ok',
+          actor: { kind: 'admin' },
+          detail: {
+            permissionAction: action,
+            accessibility: perms.accessibility,
+            inputMonitoring: perms.inputMonitoring,
+            screenRecording: perms.screenRecording,
+            promptRequested: Boolean(perms.promptRequested),
+            settingsOpened: Boolean(perms.settingsOpened),
+          },
+        });
+        sendJson(res, 200, perms);
+      } catch (err) {
+        if (!(err instanceof HttpRouteError)) {
+          auditStore.record({
+            level: 'error',
+            category: 'permission',
+            action: 'permission.action',
+            outcome: 'error',
+            actor: { kind: 'admin' },
+            detail: {
+              permissionAction: action,
+              error: err instanceof Error ? err.message : 'operation-failed',
+            },
+          });
+        }
+        throw err;
       }
+      return;
     }
 
     if (method === 'POST' && pathname === '/api/capture/start') {
       const body = await readJsonObject(req);
-      const normalized = validateCaptureStartOptions(body);
-      const status = await service.start(normalized);
-      sendJson(res, 200, status);
+      try {
+        const normalized = validateCaptureStartOptions(body);
+        const status = await service.start(normalized);
+        recordAdminAudit('admin.capture-started', 'ok', 'info', {
+          applicationScope: normalized.applicationScope,
+          allowBrowserContent: normalized.allowBrowserContent,
+          captureScope: normalized.captureScope,
+          inputText: normalized.inputText,
+          inputActivity: normalized.inputActivity,
+          menuActions: normalized.menuActions,
+          visualFallbackCount: normalized.visualFallbackApplicationIds.length,
+        });
+        sendJson(res, 200, status);
+      } catch (err) {
+        recordAdminAudit('admin.capture-started', 'error', 'error', {
+          error: err instanceof Error ? err.message : 'operation-failed',
+        });
+        throw err;
+      }
       return;
     }
 
     if (method === 'POST' && pathname === '/api/capture/pause') {
       await readJsonObject(req);
-      sendJson(res, 200, await service.pause());
+      try {
+        const status = await service.pause();
+        recordAdminAudit('admin.capture-paused', 'ok', 'info', { state: status.state, reason: status.reason });
+        sendJson(res, 200, status);
+      } catch (err) {
+        recordAdminAudit('admin.capture-paused', 'error', 'error', {
+          error: err instanceof Error ? err.message : 'operation-failed',
+        });
+        throw err;
+      }
       return;
     }
 
     if (method === 'POST' && pathname === '/api/capture/resume') {
       await readJsonObject(req);
-      sendJson(res, 200, await service.resume());
+      try {
+        const status = await service.resume();
+        recordAdminAudit('admin.capture-resumed', 'ok', 'info', { state: status.state, reason: status.reason });
+        sendJson(res, 200, status);
+      } catch (err) {
+        recordAdminAudit('admin.capture-resumed', 'error', 'error', {
+          error: err instanceof Error ? err.message : 'operation-failed',
+        });
+        throw err;
+      }
       return;
     }
 
     if (method === 'POST' && pathname === '/api/capture/stop') {
       await readJsonObject(req);
-      sendJson(res, 200, await service.stop());
+      try {
+        const status = await service.stop();
+        recordAdminAudit('admin.capture-stopped', 'ok', 'info', { state: status.state, reason: status.reason });
+        sendJson(res, 200, status);
+      } catch (err) {
+        recordAdminAudit('admin.capture-stopped', 'error', 'error', {
+          error: err instanceof Error ? err.message : 'operation-failed',
+        });
+        throw err;
+      }
       return;
     }
 
@@ -578,15 +982,28 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
       }
 
       if (mode === 'collector') {
-        const status = await service.reloadCollector();
-        const result: ReloadResult = {
-          ok: true,
-          mode: 'collector',
-          restarted: true,
-          resumed: status.state === 'running',
-          status,
-        };
-        sendJson(res, 200, result);
+        try {
+          const status = await service.reloadCollector();
+          const result: ReloadResult = {
+            ok: true,
+            mode: 'collector',
+            restarted: true,
+            resumed: status.state === 'running',
+            status,
+          };
+          recordAdminAudit('admin.service-reloaded', 'ok', 'info', {
+            mode: 'collector',
+            resumed: result.resumed,
+            state: status.state,
+          });
+          sendJson(res, 200, result);
+        } catch (err) {
+          recordAdminAudit('admin.service-reloaded', 'error', 'error', {
+            mode: 'collector',
+            error: err instanceof Error ? err.message : 'operation-failed',
+          });
+          throw err;
+        }
         return;
       }
 
@@ -603,6 +1020,11 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
         restarted: true,
         resumed: wasRunning,
       };
+      recordAdminAudit('admin.service-reloaded', 'ok', 'info', {
+        mode: 'server',
+        resumed: wasRunning,
+      });
+      await auditStore.flush();
       sendJson(res, 202, result, {
         closeConnection: true,
         onFlushed: () => {
@@ -638,15 +1060,43 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
 
     if (method === 'POST' && pathname === '/api/history/forget') {
       const body = await readJsonObject(req);
-      const forgetReq = parseForgetRequest(body);
-      sendJson(res, 200, await service.forget(forgetReq));
+      try {
+        const forgetReq = parseForgetRequest(body);
+        const result = await service.forget(forgetReq);
+        recordAdminAudit('admin.history-forgotten', 'ok', 'warning', {
+          all: forgetReq.all === true,
+          ...(forgetReq.beforeMs !== undefined ? { beforeMs: forgetReq.beforeMs } : {}),
+          deletedSegments: result.deletedSegments,
+          remainingRecords: result.remainingRecords,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        recordAdminAudit('admin.history-forgotten', 'error', 'error', {
+          error: err instanceof Error ? err.message : 'operation-failed',
+        });
+        throw err;
+      }
       return;
     }
 
     if (method === 'POST' && pathname === '/api/source/open') {
       const body = await readJsonObject(req);
-      const openReq = parseOpenSourceRequest(body);
-      sendJson(res, 200, await service.openSource(openReq));
+      try {
+        const openReq = parseOpenSourceRequest(body);
+        const result = await service.openSource(openReq);
+        recordAdminAudit('admin.source-opened', result.outcome === 'refused' ? 'error' : 'ok', 'info', {
+          outcome: result.outcome,
+          reason: result.reason,
+          ...(openReq.eventId ? { eventId: openReq.eventId } : {}),
+          ...(openReq.applicationId ? { applicationId: openReq.applicationId } : {}),
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        recordAdminAudit('admin.source-opened', 'error', 'error', {
+          error: err instanceof Error ? err.message : 'operation-failed',
+        });
+        throw err;
+      }
       return;
     }
 
@@ -657,30 +1107,118 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
 
     if (method === 'POST' && pathname === '/api/leases') {
       const body = await readJsonObject(req);
-      const created = await authStore.createLease({
-        label: body.label as CreateLeaseRequest['label'],
-        scopes: body.scopes as CreateLeaseRequest['scopes'],
-        ttlMs: (body.ttlMs ?? null) as CreateLeaseRequest['ttlMs'],
-      });
-      sendJson(res, 201, created);
+      try {
+        const created = await authStore.createLease({
+          label: body.label as CreateLeaseRequest['label'],
+          scopes: body.scopes as CreateLeaseRequest['scopes'],
+          ttlMs: (body.ttlMs ?? null) as CreateLeaseRequest['ttlMs'],
+        });
+        recordAdminAudit('admin.lease-created', 'ok', 'info', {
+          leaseId: created.lease.id,
+          label: created.lease.label,
+          scopes: created.lease.scopes,
+          expiresAtMs: created.lease.expiresAtMs,
+        });
+        sendJson(res, 201, created);
+      } catch (err) {
+        recordAdminAudit('admin.lease-created', 'error', 'warning', {
+          error: err instanceof AuthValidationError ? err.code : err instanceof Error ? err.message : 'operation-failed',
+        });
+        throw err;
+      }
       return;
     }
 
     const leaseDeleteMatch = /^\/api\/leases\/([^/]+)$/.exec(pathname);
     if (method === 'DELETE' && leaseDeleteMatch?.[1]) {
-      const id = decodeURIComponent(leaseDeleteMatch[1]);
+      let id: string;
+      try {
+        id = decodeURIComponent(leaseDeleteMatch[1]);
+      } catch {
+        throw new HttpRouteError(400, 'invalid-lease-id');
+      }
       const revoked = await authStore.revokeLease(id);
       if (!revoked) {
+        recordAdminAudit('admin.lease-revoked', 'not-found', 'warning', { leaseId: id });
         throw new HttpRouteError(404, 'lease-not-found');
       }
+      recordAdminAudit('admin.lease-revoked', 'ok', 'info', {
+        leaseId: revoked.id,
+        label: revoked.label,
+        scopes: revoked.scopes,
+      });
       sendJson(res, 200, { revoked: true, lease: revoked });
       return;
     }
 
     if (method === 'POST' && pathname === '/api/admin/rotate-token') {
       await readJsonObject(req);
-      const token = await authStore.rotateAdminToken();
-      sendJson(res, 200, { token });
+      try {
+        const token = await authStore.rotateAdminToken();
+        recordAdminAudit('admin.token-rotated', 'ok', 'warning');
+        sendJson(res, 200, { token });
+      } catch (err) {
+        recordAdminAudit('admin.token-rotated', 'error', 'error', {
+          error: err instanceof Error ? err.message : 'operation-failed',
+        });
+        throw err;
+      }
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/audit/config') {
+      sendJson(res, 200, {
+        config: auditStore.getConfig(),
+        status: await auditStore.status(),
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/audit/config') {
+      const body = await readJsonObject(req);
+      const previousLevel = auditStore.getConfig().logLevel;
+      const config = await auditStore.setLogLevel(body.logLevel);
+      auditStore.record(
+        {
+          level: 'info',
+          category: 'admin',
+          action: 'admin.audit-config-updated',
+          outcome: 'ok',
+          actor: { kind: 'admin' },
+          detail: {
+            previousLevel,
+            logLevel: config.logLevel,
+          },
+        },
+        { bypassLevelFilter: true },
+      );
+      sendJson(res, 200, {
+        config,
+        status: await auditStore.status(),
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/audit/query') {
+      const body = await readJsonObject(req);
+      const query = parseAuditQuery(body);
+      sendJson(res, 200, await auditStore.query(query));
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/audit/read') {
+      const body = await readJsonObject(req);
+      if (typeof body.id !== 'string' || body.id.trim() === '') {
+        throw new HttpRouteError(400, 'invalid-audit-id');
+      }
+      sendJson(res, 200, await auditStore.read(body.id.trim()));
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/audit/clear') {
+      await readJsonObject(req);
+      const status = await auditStore.clear();
+      sendJson(res, 200, { cleared: true, status });
       return;
     }
 
@@ -787,7 +1325,7 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
             sendJson(res, err.status, { error: err.message });
             return;
           }
-          if (err instanceof AuthValidationError) {
+          if (err instanceof AuthValidationError || err instanceof AuditValidationError) {
             sendJson(res, 400, { error: err.code, message: err.message });
             return;
           }
@@ -807,22 +1345,41 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
     });
   });
 
-  await new Promise<void>((resolveListen, rejectListen) => {
-    const onError = (err: Error) => {
-      server.off('listening', onListening);
-      rejectListen(err);
-    };
-    const onListening = () => {
-      server.off('error', onError);
-      resolveListen();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(requestedPort, host);
-  });
+  try {
+    await new Promise<void>((resolveListen, rejectListen) => {
+      const onError = (err: Error) => {
+        server.off('listening', onListening);
+        rejectListen(err);
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        resolveListen();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(requestedPort, host);
+    });
+  } catch (err) {
+    service.setLifecycleListener?.(undefined);
+    if (ownsAuditStore) {
+      await auditStore.close().catch(() => {});
+    }
+    if (ownsAuthStore) {
+      await authStore.close().catch(() => {});
+    }
+    throw err;
+  }
 
   const addr = server.address();
   if (!addr || typeof addr === 'string') {
+    service.setLifecycleListener?.(undefined);
+    server.close();
+    if (ownsAuditStore) {
+      await auditStore.close().catch(() => {});
+    }
+    if (ownsAuthStore) {
+      await authStore.close().catch(() => {});
+    }
     throw new Error('unexpected-server-address');
   }
   actualPort = (addr as AddressInfo).port;
@@ -838,9 +1395,14 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
         else resolveClose();
       });
     });
-    await authStore.close();
-    if (closeServiceOnStop) {
-      await service.close();
+    try {
+      if (closeServiceOnStop) {
+        await service.close();
+      }
+    } finally {
+      service.setLifecycleListener?.(undefined);
+      await auditStore.close();
+      await authStore.close();
     }
   };
 
@@ -855,6 +1417,7 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
       return authStore.getAdminToken();
     },
     authStore,
+    auditStore,
     service,
     close,
   };

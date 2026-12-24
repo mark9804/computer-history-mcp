@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute } from 'node:path';
-import type { CollectorStatusSummary } from '../../shared/api-types.ts';
+import type { CollectorStatusSummary, SystemLifecycleEvent } from '../../shared/api-types.ts';
 import {
   applicationAllowed,
   isOpaqueWindowDiscoveryCandidate,
@@ -117,6 +117,7 @@ export interface SupervisorOptions {
   debugTrace?: boolean;
   debugLog?: CollectorDebugLog;
   lifecycleLog?: CollectorDebugLog;
+  onLifecycleEvent?: (event: SystemLifecycleEvent) => void;
 }
 
 export class CollectorSupervisor {
@@ -140,6 +141,7 @@ export class CollectorSupervisor {
         requestId?: string;
         runningAck?: boolean;
         recovered?: boolean;
+        pausedLogged?: boolean;
       }
     | undefined;
   private requests = new Map<string, PendingReply>();
@@ -455,6 +457,9 @@ export class CollectorSupervisor {
       const suppressed = started.state === 'paused' && started.reason === 'secure-input-suppressed';
       if (started.state !== 'running' && !suppressed) {
         this.reason = nativeReason(started.reason, 'collector-not-running');
+        if (started.state === 'paused') {
+          this.logLifecycle('collection-paused', { reason: this.reason });
+        }
         throw new Error(this.reason);
       }
 
@@ -480,6 +485,9 @@ export class CollectorSupervisor {
           ? 'read-timeout-recovering'
           : 'secure-input-suppressed'
         : '';
+      if (blocked && !latestRecovery && !activation.pausedLogged) {
+        this.logLifecycle('collection-paused', { reason: this.reason });
+      }
       if (activation.recovered) {
         this.readRecovery = undefined;
       }
@@ -837,6 +845,9 @@ export class CollectorSupervisor {
           }
           this.state = 'paused';
           this.reason = nativeReason(message.reason, this.reason || 'desktop-unavailable');
+          if (activation && activation.child === this.process) {
+            activation.pausedLogged = true;
+          }
           this.logLifecycle('collection-paused', { reason: this.reason });
           return;
         }
@@ -1356,10 +1367,22 @@ export class CollectorSupervisor {
     detail?: Record<string, string | number | boolean | null>,
     runId = this.instanceId,
   ): void {
+    const timeMs = Date.now();
+    if (this.options.onLifecycleEvent) {
+      try {
+        this.options.onLifecycleEvent({
+          timeMs,
+          event,
+          ...(detail ? { detail: { ...detail } } : {}),
+        });
+      } catch {
+        // Never let an external audit observer break collector supervision.
+      }
+    }
     const target = this.options.lifecycleLog ?? this.options.debugLog;
     if (!this.options.debugTrace || !target) return;
     target.append({
-      timeMs: Date.now(),
+      timeMs,
       ...(runId ? { runId } : {}),
       event,
       ...(detail ? { detail } : {}),

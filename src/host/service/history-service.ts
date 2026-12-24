@@ -22,6 +22,7 @@ import type {
   PermissionStatus,
   ServiceStatus,
   StorageInitProgress,
+  SystemLifecycleEvent,
 } from '../../shared/api-types.ts';
 import {
   BUILT_IN_ADAPTERS,
@@ -76,6 +77,7 @@ export interface HistoryServiceOptions {
   retentionMs?: number;
   maxBytes?: number;
   maxSegmentBytes?: number;
+  onLifecycleEvent?: (event: SystemLifecycleEvent) => void;
 }
 
 const DEVICE_ID_FILENAME = 'device.id';
@@ -292,10 +294,44 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
     maxFiles: 4,
     maxFileBytes: 262_144,
   });
+  let lifecycleListener: ((event: SystemLifecycleEvent) => void) | undefined = options.onLifecycleEvent;
+  let lifecycleListenerEverAttached = options.onLifecycleEvent !== undefined;
+  const earlyLifecycleEvents: SystemLifecycleEvent[] = [];
+  const MAX_EARLY_LIFECYCLE_EVENTS = 32;
+
+  const emitLifecycle = (
+    event: string,
+    detail?: Record<string, string | number | boolean | null>,
+    timeMs = Date.now(),
+  ) => {
+    const entry: SystemLifecycleEvent = {
+      timeMs,
+      event,
+      ...(detail ? { detail: { ...detail } } : {}),
+    };
+    if (lifecycleListener) {
+      try {
+        lifecycleListener(entry);
+      } catch {
+        // Best-effort observer isolation.
+      }
+      return;
+    }
+    if (lifecycleListenerEverAttached || closed) {
+      return;
+    }
+    if (earlyLifecycleEvents.length >= MAX_EARLY_LIFECYCLE_EVENTS) {
+      earlyLifecycleEvents.shift();
+    }
+    earlyLifecycleEvents.push(entry);
+  };
+
   const logLifecycle = (event: string, detail?: Record<string, string | number | boolean | null>) => {
+    const timeMs = Date.now();
+    emitLifecycle(event, detail, timeMs);
     if (!debugTrace) return;
     lifecycleLog.append({
-      timeMs: Date.now(),
+      timeMs,
       event,
       ...(detail ? { detail } : {}),
     });
@@ -609,6 +645,9 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
       spawn,
       debugTrace,
       ...(debugTrace ? { debugLog, lifecycleLog } : {}),
+      onLifecycleEvent: (ev) => {
+        emitLifecycle(ev.event, ev.detail, ev.timeMs);
+      },
       onObservation: async (observation: Observation, isCurrent) => {
         const stillAllowed = () => {
           if (closed || activeGeneration !== sourceGeneration || !isCurrent()) return false;
@@ -661,6 +700,23 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
 
   const service: HistoryServiceContract = {
     status: async () => snapshotStatus(),
+
+    setLifecycleListener: (listener) => {
+      lifecycleListener = listener;
+      if (listener) {
+        lifecycleListenerEverAttached = true;
+      }
+      if (listener && earlyLifecycleEvents.length > 0) {
+        const pending = earlyLifecycleEvents.splice(0, earlyLifecycleEvents.length);
+        for (const ev of pending) {
+          try {
+            listener(ev);
+          } catch {
+            // Best-effort observer isolation.
+          }
+        }
+      }
+    },
 
     initializeKey: () =>
       exclusive(async () => {
@@ -1013,6 +1069,7 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
       }
       await operations;
       logLifecycle('service-close', { failed });
+      earlyLifecycleEvents.length = 0;
       await debugLog.close();
       await lifecycleLog.close();
       try {

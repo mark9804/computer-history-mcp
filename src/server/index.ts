@@ -1,5 +1,17 @@
+export {
+  AUDIT_LEVEL_RANK,
+  AuditStore,
+  AuditValidationError,
+  DEFAULT_AUDIT_MAX_FILE_BYTES,
+  DEFAULT_AUDIT_MAX_FILES,
+  DEFAULT_AUDIT_QUERY_LIMIT,
+  MAX_AUDIT_QUERY_LIMIT,
+  MAX_AUDIT_REFERENCED_IDS,
+  sanitizeAuditArguments,
+} from './audit-store.ts';
+export type { AuditRecordInput, AuditRecordOptions, AuditStoreOptions } from './audit-store.ts';
 export { AuthStore, AuthValidationError } from './auth-store.ts';
-export type { AuthStoreOptions } from './auth-store.ts';
+export type { AuthStoreOptions, ClientAuthResult } from './auth-store.ts';
 export {
   buildBoundedToolResult,
   createMcpHandler,
