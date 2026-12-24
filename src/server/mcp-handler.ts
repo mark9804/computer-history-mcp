@@ -1,6 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { performance } from 'node:perf_hooks';
 import { HISTORY_QUERY_KINDS } from '../shared/api-types.ts';
 import type {
+  AuditActor,
+  AuditDetailValue,
+  AuditLogLevel,
+  AuditOutcome,
   ClientLease,
   ClientScope,
   HistoryChatStreamRequest,
@@ -8,9 +13,12 @@ import type {
   HistoryQuery,
   HistoryQueryKind,
   HistoryServiceContract,
+  McpAuditDetail,
   PermissionStatus,
   ReloadMode,
 } from '../shared/api-types.ts';
+import type { AuditStore } from './audit-store.ts';
+import { MAX_AUDIT_REFERENCED_IDS } from './audit-store.ts';
 import type { AuthStore } from './auth-store.ts';
 import {
   GENERIC_LAYOUT_GUIDE_ID,
@@ -96,6 +104,7 @@ interface McpExecutionContext {
   service: HistoryServiceContract;
   getPermissions: (platform: string, storageInitializing: boolean) => Promise<McpPermissionSummary>;
   layoutGuidesOptions?: LayoutGuideStoreOptions;
+  auditStore?: AuditStore;
   canRestartServer: boolean;
   scheduleServerRestart: () => void;
 }
@@ -639,11 +648,17 @@ function envelopeByteLength(result: McpToolCallResult, id: JsonRpcId): number {
   return Buffer.byteLength(JSON.stringify(envelope), 'utf8');
 }
 
-export function buildBoundedToolResult(
+interface BoundedToolResultWithMeta {
+  toolResult: McpToolCallResult;
+  effectivePayload: Record<string, unknown>;
+  truncated: boolean;
+}
+
+function buildBoundedToolResultWithMeta(
   payload: Record<string, unknown>,
   requestId: JsonRpcId,
   isError = false,
-): McpToolCallResult {
+): BoundedToolResultWithMeta {
   const wrap = (obj: Record<string, unknown>): McpToolCallResult => {
     const res: McpToolCallResult = {
       content: [{ type: 'text', text: JSON.stringify(obj) }],
@@ -654,14 +669,18 @@ export function buildBoundedToolResult(
 
   const direct = wrap(payload);
   if (envelopeByteLength(direct, requestId) <= MAX_MCP_TOOL_OUTPUT_BYTES) {
-    return direct;
+    return {
+      toolResult: direct,
+      effectivePayload: payload,
+      truncated: payload.truncated === true,
+    };
   }
 
   // Trim multi-record search pages cleanly before falling back to raw preview slicing.
   if (Array.isArray(payload.records) && payload.records.length > 1) {
     let low = 1;
     let high = payload.records.length - 1;
-    let best: McpToolCallResult | null = null;
+    let best: BoundedToolResultWithMeta | null = null;
     while (low <= high) {
       const mid = (low + high) >> 1;
       const sliced = payload.records.slice(0, mid);
@@ -708,7 +727,7 @@ export function buildBoundedToolResult(
       }
       const candidate = wrap(trimmedPayload);
       if (envelopeByteLength(candidate, requestId) <= MAX_MCP_TOOL_OUTPUT_BYTES) {
-        best = candidate;
+        best = { toolResult: candidate, effectivePayload: trimmedPayload, truncated: true };
         low = mid + 1;
       } else {
         high = mid - 1;
@@ -723,7 +742,7 @@ export function buildBoundedToolResult(
   if (Array.isArray(payload.nodes) && payload.nodes.length > 1) {
     let low = 1;
     let high = payload.nodes.length - 1;
-    let best: McpToolCallResult | null = null;
+    let best: BoundedToolResultWithMeta | null = null;
     while (low <= high) {
       const mid = (low + high) >> 1;
       const sliced = payload.nodes.slice(0, mid);
@@ -772,7 +791,7 @@ export function buildBoundedToolResult(
       }
       const candidate = wrap(trimmedLayout);
       if (envelopeByteLength(candidate, requestId) <= MAX_MCP_TOOL_OUTPUT_BYTES) {
-        best = candidate;
+        best = { toolResult: candidate, effectivePayload: trimmedLayout, truncated: true };
         low = mid + 1;
       } else {
         high = mid - 1;
@@ -804,12 +823,13 @@ export function buildBoundedToolResult(
     if (rawSessions.length > 1) {
       let low = 1;
       let high = rawSessions.length - 1;
-      let best: McpToolCallResult | null = null;
+      let best: BoundedToolResultWithMeta | null = null;
       while (low <= high) {
         const mid = (low + high) >> 1;
-        const candidate = wrap(makeTrimmed(rawSessions.slice(0, mid)));
+        const trimmedObj = makeTrimmed(rawSessions.slice(0, mid));
+        const candidate = wrap(trimmedObj);
         if (envelopeByteLength(candidate, requestId) <= MAX_MCP_TOOL_OUTPUT_BYTES) {
-          best = candidate;
+          best = { toolResult: candidate, effectivePayload: trimmedObj, truncated: true };
           low = mid + 1;
         } else {
           high = mid - 1;
@@ -826,13 +846,14 @@ export function buildBoundedToolResult(
       const allItems = first.items;
       let low = 1;
       let high = allItems.length - 1;
-      let best: McpToolCallResult | null = null;
+      let best: BoundedToolResultWithMeta | null = null;
       while (low <= high) {
         const mid = (low + high) >> 1;
         const trimmedFirst = { ...first, items: allItems.slice(allItems.length - mid) };
-        const candidate = wrap(makeTrimmed([trimmedFirst]));
+        const trimmedObj = makeTrimmed([trimmedFirst]);
+        const candidate = wrap(trimmedObj);
         if (envelopeByteLength(candidate, requestId) <= MAX_MCP_TOOL_OUTPUT_BYTES) {
-          best = candidate;
+          best = { toolResult: candidate, effectivePayload: trimmedObj, truncated: true };
           low = mid + 1;
         } else {
           high = mid - 1;
@@ -849,32 +870,347 @@ export function buildBoundedToolResult(
   const originalBytes = Buffer.byteLength(rawJson, 'utf8');
   let low = 0;
   let high = Math.min(rawJson.length, MAX_MCP_TOOL_OUTPUT_BYTES);
-  let bestFallback = wrap({
+  let bestFallbackPayload: Record<string, unknown> = {
     safetyNote: UNTRUSTED_EVIDENCE_NOTE,
     truncated: true,
     truncationReason: 'mcp-output-ceiling-64kib',
     originalBytes,
     preview: '',
-  });
+  };
+  let bestFallback = wrap(bestFallbackPayload);
 
   while (low <= high) {
     const mid = (low + high) >> 1;
-    const candidate = wrap({
+    const candidatePayload: Record<string, unknown> = {
       safetyNote: typeof payload.safetyNote === 'string' ? payload.safetyNote : UNTRUSTED_EVIDENCE_NOTE,
       truncated: true,
       truncationReason: 'mcp-output-ceiling-64kib',
       originalBytes,
       preview: safeUnicodeSlice(rawJson, mid),
-    });
+    };
+    const candidate = wrap(candidatePayload);
     if (envelopeByteLength(candidate, requestId) <= MAX_MCP_TOOL_OUTPUT_BYTES) {
       bestFallback = candidate;
+      bestFallbackPayload = candidatePayload;
       low = mid + 1;
     } else {
       high = mid - 1;
     }
   }
 
-  return bestFallback;
+  return {
+    toolResult: bestFallback,
+    effectivePayload: bestFallbackPayload,
+    truncated: true,
+  };
+}
+
+export function buildBoundedToolResult(
+  payload: Record<string, unknown>,
+  requestId: JsonRpcId,
+  isError = false,
+): McpToolCallResult {
+  return buildBoundedToolResultWithMeta(payload, requestId, isError).toolResult;
+}
+
+function leaseToActor(lease: ClientLease, leaseStatus: 'active' | 'expired' | 'revoked'): AuditActor {
+  return {
+    kind: 'lease',
+    leaseId: lease.id,
+    label: lease.label,
+    scopes: [...lease.scopes],
+    leaseStatus,
+  };
+}
+
+function extractClientInfo(params: unknown): { name: string; version?: string } | undefined {
+  if (params === null || typeof params !== 'object' || Array.isArray(params)) return undefined;
+  const info = (params as Record<string, unknown>).clientInfo;
+  if (info === null || typeof info !== 'object' || Array.isArray(info)) return undefined;
+  const rec = info as Record<string, unknown>;
+  if (typeof rec.name !== 'string' || rec.name.trim().length === 0) return undefined;
+  return {
+    name: rec.name.trim(),
+    ...(typeof rec.version === 'string' && rec.version.trim().length > 0
+      ? { version: rec.version.trim() }
+      : {}),
+  };
+}
+
+function extractObservationAppId(rec: Record<string, unknown>): string | null {
+  const target = rec.target;
+  if (target === null || typeof target !== 'object' || Array.isArray(target)) return null;
+  const t = target as Record<string, unknown>;
+  if (t.kind !== 'resolved' && t.kind !== 'application') return null;
+  const identity = t.identity;
+  if (identity === null || typeof identity !== 'object' || Array.isArray(identity)) return null;
+  const appId = (identity as Record<string, unknown>).applicationId;
+  return typeof appId === 'string' && appId.length > 0 ? appId : null;
+}
+
+function collectBoundedUniqueIds(candidates: Iterable<string>): {
+  referencedIds?: string[];
+  referencedIdsTotal?: number;
+} {
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  let total = 0;
+  for (const id of candidates) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    total += 1;
+    if (kept.length < MAX_AUDIT_REFERENCED_IDS) {
+      kept.push(id);
+    }
+  }
+  if (kept.length === 0) return {};
+  return { referencedIds: kept, referencedIdsTotal: total };
+}
+
+// Summarizes bounded MCP tool outputs strictly as counts, metadata, and referenced IDs
+// without ever persisting captured desktop text, contact names, or raw observation bodies.
+function summarizeMcpToolOutput(
+  toolName: string,
+  effectivePayload: Record<string, unknown>,
+  isError: boolean,
+): {
+  resultSummary?: Record<string, AuditDetailValue>;
+  referencedIds?: string[];
+  referencedIdsTotal?: number;
+} {
+  if (isError) {
+    return {};
+  }
+  if (typeof effectivePayload.preview === 'string') {
+    return {
+      resultSummary: {
+        truncated: true,
+        ...(typeof effectivePayload.originalBytes === 'number'
+          ? { originalBytes: effectivePayload.originalBytes }
+          : {}),
+      },
+    };
+  }
+
+  switch (toolName) {
+    case 'history_status': {
+      const summary: Record<string, AuditDetailValue> = {};
+      if (typeof effectivePayload.state === 'string') summary.state = effectivePayload.state;
+      if (typeof effectivePayload.reason === 'string') summary.reason = effectivePayload.reason;
+      const storage = effectivePayload.storage;
+      if (storage && typeof storage === 'object' && !Array.isArray(storage)) {
+        const records = (storage as Record<string, unknown>).records;
+        if (typeof records === 'number' && Number.isFinite(records)) summary.records = records;
+      }
+      const perms = effectivePayload.permissions;
+      if (perms && typeof perms === 'object' && !Array.isArray(perms)) {
+        const p = perms as Record<string, unknown>;
+        if (typeof p.accessibility === 'string') summary.accessibility = p.accessibility;
+        if (typeof p.inputMonitoring === 'string') summary.inputMonitoring = p.inputMonitoring;
+        if (typeof p.screenRecording === 'string') summary.screenRecording = p.screenRecording;
+        if (typeof p.desktopStatus === 'string') summary.desktopStatus = p.desktopStatus;
+      }
+      return { resultSummary: summary };
+    }
+
+    case 'history_search': {
+      const records = Array.isArray(effectivePayload.records) ? effectivePayload.records : [];
+      const appIdSet = new Set<string>();
+      const kindSet = new Set<string>();
+      const eventIds: string[] = [];
+      for (const item of records) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.eventId === 'string' && rec.eventId.length > 0) {
+          eventIds.push(rec.eventId);
+        }
+        const appId = extractObservationAppId(rec);
+        if (appId && appIdSet.size < 10) appIdSet.add(appId);
+        const payload = rec.payload;
+        if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+          const kind = (payload as Record<string, unknown>).kind;
+          if (typeof kind === 'string' && kindSet.size < 16) kindSet.add(kind);
+        }
+      }
+      const summary: Record<string, AuditDetailValue> = {
+        returnedCount: records.length,
+        hasMore: Boolean(effectivePayload.hasMore),
+        truncated: Boolean(effectivePayload.truncated),
+      };
+      if (appIdSet.size > 0) summary.applicationIds = Array.from(appIdSet);
+      if (kindSet.size > 0) summary.kinds = Array.from(kindSet);
+      return {
+        resultSummary: summary,
+        ...collectBoundedUniqueIds(eventIds),
+      };
+    }
+
+    case 'history_read': {
+      const found = Boolean(effectivePayload.found);
+      const summary: Record<string, AuditDetailValue> = { found };
+      const ids: string[] = [];
+      const rec = effectivePayload.record;
+      if (found && rec && typeof rec === 'object' && !Array.isArray(rec)) {
+        const r = rec as Record<string, unknown>;
+        if (typeof r.eventId === 'string' && r.eventId.length > 0) {
+          ids.push(r.eventId);
+        }
+        const appId = extractObservationAppId(r);
+        if (appId) summary.applicationId = appId;
+        if (typeof r.eventTimeMs === 'number' && Number.isFinite(r.eventTimeMs)) {
+          summary.eventTimeMs = r.eventTimeMs;
+        }
+        const payload = r.payload;
+        if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+          const kind = (payload as Record<string, unknown>).kind;
+          if (typeof kind === 'string') summary.kind = kind;
+        }
+      }
+      return {
+        resultSummary: summary,
+        ...collectBoundedUniqueIds(ids),
+      };
+    }
+
+    case 'history_layout': {
+      const found = Boolean(effectivePayload.found);
+      if (!found) {
+        return {
+          resultSummary: {
+            found: false,
+            ...(typeof effectivePayload.reason === 'string' ? { reason: effectivePayload.reason } : {}),
+          },
+        };
+      }
+      const nodes = Array.isArray(effectivePayload.nodes) ? effectivePayload.nodes : [];
+      const summary: Record<string, AuditDetailValue> = {
+        found: true,
+        returnedNodes: nodes.length,
+        hasMore: Boolean(effectivePayload.hasMore),
+        truncated: Boolean(effectivePayload.truncated),
+      };
+      const ids: string[] = [];
+      if (typeof effectivePayload.eventId === 'string' && effectivePayload.eventId.length > 0) {
+        summary.eventId = effectivePayload.eventId;
+        ids.push(effectivePayload.eventId);
+      }
+      if (typeof effectivePayload.snapshotId === 'string' && effectivePayload.snapshotId.length > 0) {
+        summary.snapshotId = effectivePayload.snapshotId;
+        ids.push(effectivePayload.snapshotId);
+      }
+      if (typeof effectivePayload.applicationId === 'string' && effectivePayload.applicationId.length > 0) {
+        summary.applicationId = effectivePayload.applicationId;
+      }
+      const projection = effectivePayload.projection;
+      if (projection && typeof projection === 'object' && !Array.isArray(projection)) {
+        const totalNodes = (projection as Record<string, unknown>).totalNodes;
+        if (typeof totalNodes === 'number' && Number.isFinite(totalNodes)) {
+          summary.totalNodes = totalNodes;
+        }
+      }
+      return {
+        resultSummary: summary,
+        ...collectBoundedUniqueIds(ids),
+      };
+    }
+
+    case 'history_layout_guide': {
+      if (Array.isArray(effectivePayload.guides)) {
+        return { resultSummary: { guideCount: effectivePayload.guides.length } };
+      }
+      const guide = effectivePayload.guide;
+      const guideId =
+        guide && typeof guide === 'object' && !Array.isArray(guide) && typeof (guide as Record<string, unknown>).id === 'string'
+          ? ((guide as Record<string, unknown>).id as string)
+          : null;
+      return {
+        resultSummary: {
+          matched: Boolean(effectivePayload.matched),
+          guideId,
+          includedGeneric: Boolean(effectivePayload.genericGuide),
+        },
+      };
+    }
+
+    case 'history_chat_stream': {
+      const sessions = Array.isArray(effectivePayload.sessions) ? effectivePayload.sessions : [];
+      let messagesReturned = 0;
+      let draftsReturned = 0;
+      let coverageGapsCount = 0;
+      const sourceIds: string[] = [];
+      for (const session of sessions) {
+        if (!session || typeof session !== 'object' || Array.isArray(session)) continue;
+        const s = session as Record<string, unknown>;
+        if (Array.isArray(s.items)) {
+          messagesReturned += s.items.length;
+          for (const item of s.items) {
+            if (item && typeof item === 'object' && !Array.isArray(item)) {
+              const sid = (item as Record<string, unknown>).sourceEventId;
+              if (typeof sid === 'string' && sid.length > 0) sourceIds.push(sid);
+            }
+          }
+        }
+        if (s.unsentDraft && typeof s.unsentDraft === 'object' && !Array.isArray(s.unsentDraft)) {
+          draftsReturned += 1;
+          const sid = (s.unsentDraft as Record<string, unknown>).sourceEventId;
+          if (typeof sid === 'string' && sid.length > 0) sourceIds.push(sid);
+        }
+        if (Array.isArray(s.coverageGaps)) {
+          coverageGapsCount += s.coverageGaps.length;
+        }
+      }
+      const summary: Record<string, AuditDetailValue> = {
+        supported: Boolean(effectivePayload.supported),
+        sessionsReconstructed: sessions.length,
+        messagesReturned,
+        draftsReturned,
+        coverageGapsCount,
+        truncated: Boolean(effectivePayload.truncated),
+      };
+      if (typeof effectivePayload.applicationId === 'string') {
+        summary.applicationId = effectivePayload.applicationId;
+      }
+      if (typeof effectivePayload.appFamily === 'string' || effectivePayload.appFamily === null) {
+        summary.appFamily = effectivePayload.appFamily;
+      }
+      const stats = effectivePayload.stats;
+      if (stats && typeof stats === 'object' && !Array.isArray(stats)) {
+        const st = stats as Record<string, unknown>;
+        if (typeof st.chatFramesAccepted === 'number' && Number.isFinite(st.chatFramesAccepted)) {
+          summary.chatFramesAccepted = st.chatFramesAccepted;
+        }
+        if (typeof st.scanTruncated === 'boolean') {
+          summary.scanTruncated = st.scanTruncated;
+        }
+      }
+      return {
+        resultSummary: summary,
+        ...collectBoundedUniqueIds(sourceIds),
+      };
+    }
+
+    case 'history_pause': {
+      return {
+        resultSummary: {
+          ...(typeof effectivePayload.state === 'string' ? { state: effectivePayload.state } : {}),
+          ...(typeof effectivePayload.reason === 'string' ? { reason: effectivePayload.reason } : {}),
+        },
+      };
+    }
+
+    case 'history_reload': {
+      return {
+        resultSummary: {
+          ...(typeof effectivePayload.mode === 'string' ? { mode: effectivePayload.mode } : {}),
+          restarted: Boolean(effectivePayload.restarted),
+          resumed: Boolean(effectivePayload.resumed),
+        },
+      };
+    }
+
+    default:
+      return {};
+  }
 }
 
 function extractBearerToken(header: string | undefined): string | null {
@@ -925,12 +1261,44 @@ async function dispatchSingleMessage(
   lease: ClientLease,
   execCtx: McpExecutionContext,
 ): Promise<JsonRpcResponse | null> {
+  const startedMs = performance.now();
+  const actor = leaseToActor(lease, 'active');
+  const recordMcpAudit = (
+    level: AuditLogLevel,
+    action: string,
+    outcome: AuditOutcome,
+    detail: Omit<McpAuditDetail, 'durationMs'>,
+  ) => {
+    execCtx.auditStore?.record({
+      level,
+      category: 'mcp',
+      action,
+      outcome,
+      actor,
+      mcp: {
+        ...detail,
+        durationMs: Math.max(0, Math.round(performance.now() - startedMs)),
+      },
+    });
+  };
+
   if (!isValidJsonRpcMessage(raw)) {
-    return {
+    const response: JsonRpcErrorResponse = {
       jsonrpc: '2.0',
       id: extractId(raw),
       error: { code: -32600, message: 'Invalid Request' },
     };
+    const rawMethod =
+      raw !== null && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as Record<string, unknown>).method === 'string'
+        ? ((raw as Record<string, unknown>).method as string)
+        : 'unknown';
+    recordMcpAudit('warning', 'mcp.invalid-request', 'invalid-request', {
+      rpcMethod: rawMethod,
+      responseBytes: Buffer.byteLength(JSON.stringify(response), 'utf8'),
+      errorCode: -32600,
+      errorMessage: 'Invalid Request',
+    });
+    return response;
   }
 
   const hasId = 'id' in raw && raw.id !== undefined;
@@ -938,14 +1306,23 @@ async function dispatchSingleMessage(
 
   // Notifications carry no id and produce no JSON-RPC response object.
   if (!hasId) {
+    recordMcpAudit('verbose', 'mcp.notification', 'ok', {
+      rpcMethod: raw.method,
+      responseBytes: 0,
+    });
     return null;
   }
+
+  let attemptedToolName: string | undefined;
+  let attemptedToolArgs: Record<string, unknown> | undefined;
+  let attemptedResourceUri: string | undefined;
 
   try {
     switch (raw.method) {
       case 'initialize': {
         const protocolVersion = negotiateProtocolVersion(raw.params);
-        return {
+        const clientInfo = extractClientInfo(raw.params);
+        const response: JsonRpcSuccessResponse = {
           jsonrpc: '2.0',
           id,
           result: {
@@ -958,14 +1335,26 @@ async function dispatchSingleMessage(
             instructions: MCP_SERVER_INSTRUCTIONS,
           },
         };
+        recordMcpAudit('info', 'mcp.initialize', 'ok', {
+          rpcMethod: 'initialize',
+          ...(clientInfo ? { clientInfo } : {}),
+          protocolVersion,
+          responseBytes: Buffer.byteLength(JSON.stringify(response), 'utf8'),
+        });
+        return response;
       }
 
       case 'ping': {
-        return {
+        const response: JsonRpcSuccessResponse = {
           jsonrpc: '2.0',
           id,
           result: {},
         };
+        recordMcpAudit('verbose', 'mcp.ping', 'ok', {
+          rpcMethod: 'ping',
+          responseBytes: Buffer.byteLength(JSON.stringify(response), 'utf8'),
+        });
+        return response;
       }
 
       case 'resources/list': {
@@ -977,11 +1366,17 @@ async function dispatchSingleMessage(
           description: guide.summary,
           mimeType: 'text/markdown',
         }));
-        return {
+        const response: JsonRpcSuccessResponse = {
           jsonrpc: '2.0',
           id,
           result: { resources },
         };
+        recordMcpAudit('verbose', 'mcp.resources-list', 'ok', {
+          rpcMethod: 'resources/list',
+          responseBytes: Buffer.byteLength(JSON.stringify(response), 'utf8'),
+          resultSummary: { resourceCount: resources.length },
+        });
+        return response;
       }
 
       case 'resources/read': {
@@ -993,12 +1388,13 @@ async function dispatchSingleMessage(
         if (typeof uri !== 'string' || uri.trim().length === 0) {
           throw new JsonRpcDispatchError(-32602, "Missing required non-empty string parameter 'uri'.");
         }
+        attemptedResourceUri = uri.trim();
         const guides = await loadLayoutGuides(execCtx.layoutGuidesOptions);
-        const guide = guides.findByUri(uri.trim());
+        const guide = guides.findByUri(attemptedResourceUri);
         if (!guide) {
           throw new JsonRpcDispatchError(-32002, `Resource not found: ${uri}`);
         }
-        return {
+        const response: JsonRpcSuccessResponse = {
           jsonrpc: '2.0',
           id,
           result: {
@@ -1011,6 +1407,17 @@ async function dispatchSingleMessage(
             ],
           },
         };
+        const responseBytes = Buffer.byteLength(JSON.stringify(response), 'utf8');
+        recordMcpAudit('info', 'mcp.resource-read', 'ok', {
+          rpcMethod: 'resources/read',
+          resourceUri: guide.uri,
+          responseBytes,
+          resultSummary: {
+            guideId: guide.id,
+            bytes: Buffer.byteLength(guide.rawMarkdown, 'utf8'),
+          },
+        });
+        return response;
       }
 
       case 'tools/list': {
@@ -1019,11 +1426,17 @@ async function dispatchSingleMessage(
           description: tool.description,
           inputSchema: tool.inputSchema,
         }));
-        return {
+        const response: JsonRpcSuccessResponse = {
           jsonrpc: '2.0',
           id,
           result: { tools },
         };
+        recordMcpAudit('verbose', 'mcp.tools-list', 'ok', {
+          rpcMethod: 'tools/list',
+          responseBytes: Buffer.byteLength(JSON.stringify(response), 'utf8'),
+          resultSummary: { toolCount: tools.length },
+        });
+        return response;
       }
 
       case 'tools/call': {
@@ -1033,6 +1446,11 @@ async function dispatchSingleMessage(
         const params = raw.params as Record<string, unknown>;
         if (typeof params.name !== 'string' || params.name.length === 0) {
           throw new JsonRpcDispatchError(-32602, "Missing required string parameter 'name'.");
+        }
+        attemptedToolName = params.name;
+        const rawArgsPreview = params.arguments;
+        if (rawArgsPreview && typeof rawArgsPreview === 'object' && !Array.isArray(rawArgsPreview)) {
+          attemptedToolArgs = rawArgsPreview as Record<string, unknown>;
         }
         const tool = MCP_TOOLS_BY_NAME.get(params.name);
         if (!tool) {
@@ -1044,43 +1462,99 @@ async function dispatchSingleMessage(
         if (rawArgs === null || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
           throw new JsonRpcDispatchError(-32602, "Invalid tool 'arguments': expected JSON object.");
         }
+        attemptedToolArgs = rawArgs as Record<string, unknown>;
 
         try {
-          const payload = await tool.execute(execCtx, rawArgs as Record<string, unknown>);
-          return {
+          const payload = await tool.execute(execCtx, attemptedToolArgs);
+          const bounded = buildBoundedToolResultWithMeta(payload, id, false);
+          const response: JsonRpcSuccessResponse = {
             jsonrpc: '2.0',
             id,
-            result: buildBoundedToolResult(payload, id, false),
+            result: bounded.toolResult,
           };
+          const responseBytes = Buffer.byteLength(JSON.stringify(response), 'utf8');
+          const summary = summarizeMcpToolOutput(tool.name, bounded.effectivePayload, false);
+          recordMcpAudit('info', 'mcp.tool-call', 'ok', {
+            rpcMethod: 'tools/call',
+            toolName: tool.name,
+            arguments: attemptedToolArgs,
+            responseBytes,
+            ...(bounded.truncated ? { truncated: true } : {}),
+            ...(summary.resultSummary ? { resultSummary: summary.resultSummary } : {}),
+            ...(summary.referencedIds ? { referencedIds: summary.referencedIds } : {}),
+            ...(summary.referencedIdsTotal !== undefined
+              ? { referencedIdsTotal: summary.referencedIdsTotal }
+              : {}),
+          });
+          return response;
         } catch (err) {
           if (err instanceof JsonRpcDispatchError) {
             throw err;
           }
           const message = err instanceof Error ? err.message : 'tool-execution-failed';
-          return {
+          const bounded = buildBoundedToolResultWithMeta({ error: message }, id, true);
+          const response: JsonRpcSuccessResponse = {
             jsonrpc: '2.0',
             id,
-            result: buildBoundedToolResult({ error: message }, id, true),
+            result: bounded.toolResult,
           };
+          recordMcpAudit('error', 'mcp.tool-call', 'error', {
+            rpcMethod: 'tools/call',
+            toolName: tool.name,
+            arguments: attemptedToolArgs,
+            responseBytes: Buffer.byteLength(JSON.stringify(response), 'utf8'),
+            errorMessage: message,
+          });
+          return response;
         }
       }
 
-      default:
-        return {
+      default: {
+        const response: JsonRpcErrorResponse = {
           jsonrpc: '2.0',
           id,
           error: { code: -32601, message: `Method not found: ${raw.method}` },
         };
+        recordMcpAudit('warning', 'mcp.invalid-request', 'invalid-request', {
+          rpcMethod: raw.method,
+          responseBytes: Buffer.byteLength(JSON.stringify(response), 'utf8'),
+          errorCode: -32601,
+          errorMessage: response.error.message,
+        });
+        return response;
+      }
     }
   } catch (err) {
     if (err instanceof JsonRpcDispatchError) {
-      return {
+      const response: JsonRpcErrorResponse = {
         jsonrpc: '2.0',
         id,
         error: { code: err.code, message: err.message },
       };
+      const isForbidden = err.code === -32003;
+      const isNotFound = err.code === -32002;
+      const action = isForbidden
+        ? 'mcp.scope-denied'
+        : isNotFound
+          ? 'mcp.resource-read'
+          : 'mcp.invalid-request';
+      const outcome: AuditOutcome = isForbidden
+        ? 'forbidden'
+        : isNotFound
+          ? 'not-found'
+          : 'invalid-request';
+      recordMcpAudit('warning', action, outcome, {
+        rpcMethod: raw.method,
+        ...(attemptedToolName ? { toolName: attemptedToolName } : {}),
+        ...(attemptedToolArgs ? { arguments: attemptedToolArgs } : {}),
+        ...(attemptedResourceUri ? { resourceUri: attemptedResourceUri } : {}),
+        responseBytes: Buffer.byteLength(JSON.stringify(response), 'utf8'),
+        errorCode: err.code,
+        errorMessage: err.message,
+      });
+      return response;
     }
-    return {
+    const response: JsonRpcErrorResponse = {
       jsonrpc: '2.0',
       id,
       error: {
@@ -1088,6 +1562,16 @@ async function dispatchSingleMessage(
         message: err instanceof Error ? err.message : 'Internal error',
       },
     };
+    recordMcpAudit('error', 'mcp.internal-error', 'error', {
+      rpcMethod: raw.method,
+      ...(attemptedToolName ? { toolName: attemptedToolName } : {}),
+      ...(attemptedToolArgs ? { arguments: attemptedToolArgs } : {}),
+      ...(attemptedResourceUri ? { resourceUri: attemptedResourceUri } : {}),
+      responseBytes: Buffer.byteLength(JSON.stringify(response), 'utf8'),
+      errorCode: -32603,
+      errorMessage: response.error.message,
+    });
+    return response;
   }
 }
 
@@ -1135,6 +1619,8 @@ function sendJson(
 export interface McpHandlerDeps {
   authStore: AuthStore;
   service: HistoryServiceContract;
+  auditStore?: AuditStore;
+  onPermissionsObserved?: (status: PermissionStatus) => void;
   layoutGuides?: LayoutGuideStoreOptions;
   onRequestServerRestart?: () => Promise<void>;
 }
@@ -1192,6 +1678,11 @@ export function createMcpHandler(deps: McpHandlerDeps): (req: IncomingMessage, r
     const pending = Promise.resolve()
       .then(() => deps.service.checkPermissions())
       .then((res) => {
+        try {
+          deps.onPermissionsObserved?.(res);
+        } catch {
+          // Observer isolation.
+        }
         const summary = toMcpPermissionSummary(res);
         cachedPermissions = {
           value: summary,
@@ -1227,14 +1718,48 @@ export function createMcpHandler(deps: McpHandlerDeps): (req: IncomingMessage, r
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const bearer = extractBearerToken(req.headers.authorization);
-    const lease = bearer ? deps.authStore.verifyClientToken(bearer) : null;
-    if (!lease) {
+    const auth = deps.authStore.authenticateClientToken(bearer);
+    if (!auth.ok) {
+      const actor: AuditActor =
+        auth.reason === 'revoked' || auth.reason === 'expired'
+          ? leaseToActor(auth.lease, auth.reason)
+          : auth.reason === 'insufficient-scope'
+            ? leaseToActor(auth.lease, 'active')
+            : {
+                kind: 'unauthenticated',
+                authPresent: auth.reason !== 'missing',
+                ...('tokenFingerprint' in auth ? { tokenFingerprint: auth.tokenFingerprint } : {}),
+              };
+      deps.auditStore?.record({
+        level: 'warning',
+        category: 'mcp',
+        action: 'mcp.auth-failed',
+        outcome: 'unauthorized',
+        actor,
+        detail: {
+          authReason: auth.reason,
+          httpMethod: req.method ?? 'UNKNOWN',
+        },
+      });
       res.setHeader('WWW-Authenticate', 'Bearer realm="computer-history-mcp"');
       sendJson(res, 401, { error: 'unauthorized' });
       return;
     }
 
+    const lease = auth.lease;
+    const activeActor = leaseToActor(lease, 'active');
+
     if (req.method !== 'POST') {
+      deps.auditStore?.record({
+        level: 'verbose',
+        category: 'mcp',
+        action: 'mcp.method-not-allowed',
+        outcome: 'invalid-request',
+        actor: activeActor,
+        detail: {
+          httpMethod: req.method ?? 'UNKNOWN',
+        },
+      });
       res.setHeader('Allow', 'POST');
       sendJson(res, 405, { error: 'method-not-allowed' });
       return;
@@ -1245,6 +1770,14 @@ export function createMcpHandler(deps: McpHandlerDeps): (req: IncomingMessage, r
       rawBody = await readRequestBody(req, MAX_MCP_REQUEST_BODY_BYTES);
     } catch (err) {
       if (err instanceof JsonRpcDispatchError) {
+        deps.auditStore?.record({
+          level: 'warning',
+          category: 'mcp',
+          action: 'mcp.invalid-request',
+          outcome: 'invalid-request',
+          actor: activeActor,
+          detail: { errorCode: err.code, errorMessage: err.message, statusCode: 413 },
+        });
         sendJson(res, 413, {
           jsonrpc: '2.0',
           id: null,
@@ -1252,6 +1785,14 @@ export function createMcpHandler(deps: McpHandlerDeps): (req: IncomingMessage, r
         });
         return;
       }
+      deps.auditStore?.record({
+        level: 'warning',
+        category: 'mcp',
+        action: 'mcp.invalid-request',
+        outcome: 'invalid-request',
+        actor: activeActor,
+        detail: { errorCode: -32700, errorMessage: 'Failed to read request body' },
+      });
       sendJson(res, 400, {
         jsonrpc: '2.0',
         id: null,
@@ -1264,6 +1805,14 @@ export function createMcpHandler(deps: McpHandlerDeps): (req: IncomingMessage, r
     try {
       parsed = JSON.parse(rawBody);
     } catch {
+      deps.auditStore?.record({
+        level: 'warning',
+        category: 'mcp',
+        action: 'mcp.invalid-request',
+        outcome: 'invalid-request',
+        actor: activeActor,
+        detail: { errorCode: -32700, errorMessage: 'Parse error' },
+      });
       sendJson(res, 400, {
         jsonrpc: '2.0',
         id: null,
@@ -1277,6 +1826,7 @@ export function createMcpHandler(deps: McpHandlerDeps): (req: IncomingMessage, r
       service: deps.service,
       getPermissions,
       ...(deps.layoutGuides ? { layoutGuidesOptions: deps.layoutGuides } : {}),
+      ...(deps.auditStore ? { auditStore: deps.auditStore } : {}),
       canRestartServer: typeof deps.onRequestServerRestart === 'function',
       scheduleServerRestart: () => {
         restartScheduled = true;
@@ -1294,6 +1844,14 @@ export function createMcpHandler(deps: McpHandlerDeps): (req: IncomingMessage, r
 
     if (Array.isArray(parsed)) {
       if (parsed.length === 0) {
+        deps.auditStore?.record({
+          level: 'warning',
+          category: 'mcp',
+          action: 'mcp.invalid-request',
+          outcome: 'invalid-request',
+          actor: activeActor,
+          detail: { errorCode: -32600, errorMessage: 'Invalid Request: empty batch' },
+        });
         sendJson(res, 400, {
           jsonrpc: '2.0',
           id: null,
@@ -1302,6 +1860,14 @@ export function createMcpHandler(deps: McpHandlerDeps): (req: IncomingMessage, r
         return;
       }
       if (parsed.length > 64) {
+        deps.auditStore?.record({
+          level: 'warning',
+          category: 'mcp',
+          action: 'mcp.invalid-request',
+          outcome: 'invalid-request',
+          actor: activeActor,
+          detail: { errorCode: -32600, errorMessage: 'Invalid Request: batch size exceeds limit' },
+        });
         sendJson(res, 400, {
           jsonrpc: '2.0',
           id: null,

@@ -321,11 +321,129 @@ export interface CreateLeaseResponse {
   token: string;
 }
 
+export const AUDIT_LOG_LEVELS = ['verbose', 'info', 'warning', 'error'] as const;
+export type AuditLogLevel = (typeof AUDIT_LOG_LEVELS)[number];
+
+export const AUDIT_CATEGORIES = ['mcp', 'permission', 'admin'] as const;
+export type AuditCategory = (typeof AUDIT_CATEGORIES)[number];
+
+export const AUDIT_OUTCOMES = [
+  'ok',
+  'unauthorized',
+  'forbidden',
+  'invalid-request',
+  'not-found',
+  'error',
+] as const;
+export type AuditOutcome = (typeof AUDIT_OUTCOMES)[number];
+
+export type AuditDetailValue = string | number | boolean | null | string[];
+
+export type AuditActor =
+  | {
+      kind: 'lease';
+      leaseId: string;
+      label: string;
+      scopes: ClientScope[];
+      leaseStatus: 'active' | 'expired' | 'revoked';
+    }
+  | {
+      kind: 'admin';
+    }
+  | {
+      kind: 'system';
+    }
+  | {
+      kind: 'unauthenticated';
+      authPresent: boolean;
+      tokenFingerprint?: string;
+    };
+
+export interface McpAuditDetail {
+  rpcMethod: string;
+  toolName?: string;
+  resourceUri?: string;
+  clientInfo?: {
+    name: string;
+    version?: string;
+  };
+  protocolVersion?: string;
+  arguments?: Record<string, unknown>;
+  durationMs: number;
+  responseBytes: number;
+  truncated?: boolean;
+  errorCode?: number | string;
+  errorMessage?: string;
+  resultSummary?: Record<string, AuditDetailValue>;
+  referencedIds?: string[];
+  referencedIdsTotal?: number;
+}
+
+export interface AuditEvent {
+  id: string;
+  seq: number;
+  timeMs: number;
+  level: AuditLogLevel;
+  category: AuditCategory;
+  action: string;
+  outcome: AuditOutcome;
+  actor: AuditActor;
+  mcp?: McpAuditDetail;
+  detail?: Record<string, AuditDetailValue>;
+}
+
+export interface AuditConfig {
+  logLevel: AuditLogLevel;
+}
+
+export interface AuditStoreStatus {
+  logLevel: AuditLogLevel;
+  bytes: number;
+  slots: number;
+  maxBytes: number;
+}
+
+export interface AuditQuery {
+  category?: AuditCategory | 'all';
+  minLevel?: AuditLogLevel;
+  leaseId?: string;
+  outcome?: AuditOutcome | 'all';
+  toolName?: string;
+  rpcMethod?: string;
+  excludeRpcMethods?: string[];
+  text?: string;
+  fromTimeMs?: number;
+  toTimeMs?: number;
+  limit?: number;
+  order?: 'asc' | 'desc';
+  cursor?: string;
+}
+
+export interface AuditQueryResult {
+  events: AuditEvent[];
+  hasMore: boolean;
+  nextCursor?: string;
+  config: AuditConfig;
+  status: AuditStoreStatus;
+}
+
+export interface AuditReadResult {
+  found: boolean;
+  event: AuditEvent | null;
+}
+
+export interface SystemLifecycleEvent {
+  timeMs: number;
+  event: string;
+  detail?: Record<string, string | number | boolean | null>;
+}
+
 export interface HistoryServiceContract {
   status(): Promise<ServiceStatus>;
   initializeKey(): Promise<ServiceStatus>;
   authorizeKey(): Promise<ServiceStatus>;
   openExistingStoreIfPresent?(): Promise<ServiceStatus>;
+  setLifecycleListener?(listener: ((ev: SystemLifecycleEvent) => void) | undefined): void;
   checkPermissions(): Promise<PermissionStatus>;
   requestAccessibility(): Promise<PermissionStatus>;
   openAccessibilitySettings(): Promise<PermissionStatus>;

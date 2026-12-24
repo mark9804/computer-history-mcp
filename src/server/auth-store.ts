@@ -37,6 +37,27 @@ export interface AuthStoreOptions {
   lastUsedFlushDelayMs?: number;
 }
 
+export type ClientAuthResult =
+  | {
+      ok: true;
+      lease: ClientLease;
+    }
+  | {
+      ok: false;
+      reason: 'missing';
+    }
+  | {
+      ok: false;
+      reason: 'malformed' | 'unknown-token';
+      tokenFingerprint: string;
+    }
+  | {
+      ok: false;
+      reason: 'revoked' | 'expired' | 'insufficient-scope';
+      lease: ClientLease;
+      tokenFingerprint: string;
+    };
+
 function sha256Buffer(input: string): Buffer {
   return createHash('sha256').update(input, 'utf8').digest();
 }
@@ -55,14 +76,6 @@ function toPublicLease(stored: StoredClientLease): ClientLease {
     revokedAtMs: stored.revokedAtMs,
     lastUsedAtMs: stored.lastUsedAtMs,
   };
-}
-
-function isLeaseActive(lease: StoredClientLease, nowMs: number): boolean {
-  return (
-    lease.scopes.length > 0 &&
-    lease.revokedAtMs === null &&
-    (lease.expiresAtMs === null || nowMs < lease.expiresAtMs)
-  );
 }
 
 function normalizeScopes(raw: unknown): ClientScope[] {
@@ -293,15 +306,26 @@ export class AuthStore {
     return toPublicLease(stored);
   }
 
-  verifyClientToken(bearerToken: string, requiredScope?: ClientScope): ClientLease | null {
+  fingerprintToken(rawToken: string): string {
+    return sha256Hex(rawToken).slice(0, 12);
+  }
+
+  authenticateClientToken(
+    bearerToken: string | null | undefined,
+    requiredScope?: ClientScope,
+  ): ClientAuthResult {
     this.assertInitialized();
+    if (typeof bearerToken !== 'string' || bearerToken.length === 0) {
+      return { ok: false, reason: 'missing' };
+    }
+
+    const tokenFingerprint = this.fingerprintToken(bearerToken);
     if (
-      typeof bearerToken !== 'string' ||
       !bearerToken.startsWith(CLIENT_TOKEN_PREFIX) ||
       bearerToken.length <= CLIENT_TOKEN_PREFIX.length ||
       bearerToken.length > 256
     ) {
-      return null;
+      return { ok: false, reason: 'malformed', tokenFingerprint };
     }
 
     const candidateDigest = sha256Buffer(bearerToken);
@@ -315,16 +339,33 @@ export class AuthStore {
       }
     }
 
-    if (!matched || !isLeaseActive(matched, nowMs)) {
-      return null;
+    if (!matched) {
+      return { ok: false, reason: 'unknown-token', tokenFingerprint };
     }
-    if (requiredScope !== undefined && !matched.scopes.includes(requiredScope)) {
-      return null;
+
+    if (matched.revokedAtMs !== null) {
+      return { ok: false, reason: 'revoked', lease: toPublicLease(matched), tokenFingerprint };
+    }
+
+    if (matched.expiresAtMs !== null && nowMs >= matched.expiresAtMs) {
+      return { ok: false, reason: 'expired', lease: toPublicLease(matched), tokenFingerprint };
+    }
+
+    if (
+      matched.scopes.length === 0 ||
+      (requiredScope !== undefined && !matched.scopes.includes(requiredScope))
+    ) {
+      return { ok: false, reason: 'insufficient-scope', lease: toPublicLease(matched), tokenFingerprint };
     }
 
     matched.lastUsedAtMs = nowMs;
     this.scheduleLastUsedFlush();
-    return toPublicLease(matched);
+    return { ok: true, lease: toPublicLease(matched) };
+  }
+
+  verifyClientToken(bearerToken: string, requiredScope?: ClientScope): ClientLease | null {
+    const auth = this.authenticateClientToken(bearerToken, requiredScope);
+    return auth.ok ? auth.lease : null;
   }
 
   async flush(): Promise<void> {
