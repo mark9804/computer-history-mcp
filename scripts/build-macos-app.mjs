@@ -142,7 +142,7 @@ function resolveSigningPlan(requested, noTimestamp) {
   };
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   let outPath = null;
   let install = false;
   let sign = process.env.COMPUTER_HISTORY_CODESIGN_IDENTITY?.trim() || 'auto';
@@ -151,7 +151,10 @@ function parseCliArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--out') {
+    if (arg === '--') {
+      // pnpm forwards `--` verbatim into package scripts (e.g. `pnpm build:macos-app -- --install`).
+      continue;
+    } else if (arg === '--out') {
       const val = argv[++i];
       if (!val || val.startsWith('--')) throw new Error('missing value for --out');
       outPath = resolve(val);

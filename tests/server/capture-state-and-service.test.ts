@@ -1075,3 +1075,38 @@ test('openExistingStoreIfPresent stays inert on missing/uninitialized dirs, stop
     await verifyReopenSvc.close();
   }
 });
+
+test('runCli and runMacosServiceCli tolerate pnpm-forwarded leading -- separators', async (t) => {
+  const serveOut = new PassThrough();
+  let serveHelp = '';
+  serveOut.on('data', (c: Buffer) => (serveHelp += c.toString('utf8')));
+  assert.equal(
+    await runCli(['--', 'serve', '--', '--help'], {
+      stdout: serveOut,
+      stderr: new PassThrough(),
+    }),
+    0,
+  );
+  assert.match(serveHelp, /computer-history-mcp serve/);
+
+  const homeDir = await makeTempDir(t, 'ch-cli-dd-');
+  const statusOut = new PassThrough();
+  let statusJsonText = '';
+  statusOut.on('data', (c: Buffer) => (statusJsonText += c.toString('utf8')));
+  assert.equal(
+    await runMacosServiceCli(['--', 'status', '--', '--json'], {
+      platform: 'darwin',
+      uid: process.getuid?.() ?? 501,
+      homeDir,
+      stdout: statusOut,
+      stderr: new PassThrough(),
+      runCommand: () => ({ status: 1, stdout: '', stderr: 'not loaded' }),
+      probeLockHeld: async () => false,
+      probeLiveServer: async () => ({ reachable: false }),
+    }),
+    0,
+  );
+  const parsedStatus = JSON.parse(statusJsonText) as { label: string; plistInstalled: boolean };
+  assert.equal(parsedStatus.label, LAUNCH_AGENT_LABEL);
+  assert.equal(parsedStatus.plistInstalled, false);
+});

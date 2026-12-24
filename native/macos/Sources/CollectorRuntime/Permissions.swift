@@ -36,17 +36,22 @@ func runPermissionAction(_ action: PermissionAction) -> Int32 {
         trusted = AXIsProcessTrusted()
     }
     var opened = false
-    if action == .openAccessibilitySettings {
+    // Registering via AXIsProcessTrustedWithOptions pre-populates the app in TCC, but macOS
+    // (including macOS 27 per-app-access under background LaunchAgent helpers) may suppress the
+    // legacy alert without opening System Settings. Open the Privacy_Accessibility pane directly
+    // whenever a request leaves Accessibility not-granted.
+    if action == .openAccessibilitySettings || (prompt && !trusted) {
         opened = NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
     let inputPrompt = action == .requestInputMonitoring
     // Independent Input Monitoring grant. No event tap is created by onboarding.
     if inputPrompt { _ = CGRequestListenEventAccess() }
+    let inputGranted = CGPreflightListenEventAccess()
     var inputSettingsOpened = false
-    if action == .openInputMonitoringSettings {
+    if action == .openInputMonitoringSettings || (inputPrompt && !inputGranted) {
         inputSettingsOpened = NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")!)
     }
-    let input = OptionalGrantPermission(state: CGPreflightListenEventAccess() ? "granted" : "not-granted",
+    let input = OptionalGrantPermission(state: inputGranted ? "granted" : "not-granted",
         promptRequested: inputPrompt, settingsOpened: inputSettingsOpened)
     let screenPrompt = action == .requestScreenRecording
     // Independent Screen Recording grant for opt-in Layer 1 visual OCR. No pixels are captured here.
