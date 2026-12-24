@@ -395,6 +395,7 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
     };
 
     const hasIpcChannel = isWorker && typeof process.send === 'function';
+    const watchParentLifeline = env.COMPUTER_HISTORY_PARENT_LIFELINE === '1';
     let exitCode = 0;
     let stopping = false;
     let parentShutdownRequested = false;
@@ -413,6 +414,12 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
       if (hasIpcChannel) {
         process.off('message', onParentMessage);
         process.off('disconnect', onParentDisconnect);
+      }
+      if (watchParentLifeline) {
+        stdin.off('end', onParentDisconnect);
+        stdin.off('close', onParentDisconnect);
+        stdin.off('error', onParentDisconnect);
+        stdin.pause();
       }
       runtime.signal?.removeEventListener('abort', onAbort);
     };
@@ -461,6 +468,16 @@ export async function runCli(argv: string[], runtime: CliRuntimeOptions = {}): P
         process.on('message', onParentMessage);
         process.on('disconnect', onParentDisconnect);
         if (!process.connected) {
+          parentShutdownRequested = true;
+        }
+      }
+      if (watchParentLifeline) {
+        stdin.on('end', onParentDisconnect);
+        stdin.on('close', onParentDisconnect);
+        stdin.on('error', onParentDisconnect);
+        stdin.resume();
+        (stdin as { unref?: () => void }).unref?.();
+        if (stdin.readableEnded || stdin.destroyed) {
           parentShutdownRequested = true;
         }
       }

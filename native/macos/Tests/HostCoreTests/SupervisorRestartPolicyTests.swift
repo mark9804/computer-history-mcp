@@ -80,4 +80,26 @@ final class SupervisorRestartPolicyTests: XCTestCase {
             .stop
         )
     }
+
+    func testBackoffSpacedCrashStormLatchesFaultedState() {
+        var policy = SupervisorRestartPolicy()
+        var now: Int64 = 10_000
+        for attempt in 1...8 {
+            policy.recordStart(atMs: now)
+            now += 200
+            let decision = policy.decideOnExit(exitCode: 1, terminatedBySignal: false, atMs: now, shuttingDown: false)
+            if case .respawnAfter(let delayMs) = decision {
+                now += delayMs
+            } else {
+                XCTFail("Expected respawnAfter on attempt \(attempt)")
+            }
+        }
+        policy.recordStart(atMs: now)
+        now += 200
+        XCTAssertEqual(
+            policy.decideOnExit(exitCode: 1, terminatedBySignal: false, atMs: now, shuttingDown: false),
+            .faulted(exitCode: 1, terminatedBySignal: false)
+        )
+        XCTAssertTrue(policy.isFaulted)
+    }
 }

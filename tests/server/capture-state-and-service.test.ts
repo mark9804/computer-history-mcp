@@ -1110,3 +1110,129 @@ test('runCli and runMacosServiceCli tolerate pnpm-forwarded leading -- separator
   assert.equal(parsedStatus.label, LAUNCH_AGENT_LABEL);
   assert.equal(parsedStatus.plistInstalled, false);
 });
+
+test('COMPUTER_HISTORY_PARENT_LIFELINE=1 exits serve --worker on stdin EOF and service install aborts if store.lock stays held after bootout', async (t) => {
+  const base = await makeTempDir(t, 'ch-lifeline-');
+  const collectorPath = await createFakeSignedBinaryDir(t);
+  const keyProvider = new MemoryKeyProvider();
+  await keyProvider.getOrCreateKey();
+
+  const dataRoot = join(base, 'data');
+  const svc = createHistoryService({
+    dataRoot,
+    deviceId: 'test-dev',
+    collectorPath,
+    keyProvider,
+    spawn: createFakeCollectorSpawn(),
+  });
+  await svc.initializeKey();
+  await svc.close();
+
+  // 1. Closing parent lifeline stdin immediately shuts down serve --worker and releases store.lock.
+  const lifelineStdin = new PassThrough();
+  const out = new PassThrough();
+  let readyResolve!: () => void;
+  const readyPromise = new Promise<void>((r) => {
+    readyResolve = r;
+  });
+  let outBuf = '';
+  out.on('data', (c: Buffer) => {
+    outBuf += c.toString('utf8');
+    if (outBuf.includes('MCP HTTP:')) readyResolve();
+  });
+
+  const workerSvc = createHistoryService({
+    dataRoot,
+    deviceId: 'test-dev',
+    collectorPath,
+    keyProvider,
+    spawn: createFakeCollectorSpawn(),
+  });
+  const cliPromise = runCli(['serve', '--worker', '--port', '0', '--data-dir', dataRoot], {
+    env: { ...process.env, COMPUTER_HISTORY_PARENT_LIFELINE: '1' },
+    stdin: lifelineStdin,
+    stdout: out,
+    stderr: new PassThrough(),
+    createService: () => workerSvc,
+  });
+
+  await readyPromise;
+  lifelineStdin.end();
+  assert.equal(await cliPromise, 0);
+
+  // Confirm store.lock was released by reopening immediately.
+  const verifySvc = createHistoryService({
+    dataRoot,
+    deviceId: 'test-dev',
+    collectorPath,
+    keyProvider,
+    spawn: createFakeCollectorSpawn(),
+  });
+  try {
+    const st = await verifySvc.openExistingStoreIfPresent!();
+    assert.equal(st.storage?.state, 'open');
+  } finally {
+    await verifySvc.close();
+  }
+
+  // 2. If an orphaned worker still holds store.lock after bootout releases host-app.lock,
+  // service install refuses to bootstrap a duplicate host into an EADDRINUSE loop.
+  if (process.platform === 'darwin') {
+    const homeDir = join(base, 'home');
+    const appPath = join(homeDir, 'Applications', 'ComputerHistoryHost.app');
+    const hostExe = join(appPath, 'Contents', 'MacOS', 'ComputerHistoryHost');
+    await mkdir(join(appPath, 'Contents', 'MacOS'), { recursive: true, mode: 0o755 });
+    await writeFile(hostExe, '#!/bin/sh\n', { mode: 0o755 });
+
+    let loaded = true;
+    let hostHeld = true;
+    const orphanStoreHeld = true;
+    const calls: string[][] = [];
+    const errOut = new PassThrough();
+    let errText = '';
+    errOut.on('data', (c: Buffer) => (errText += c.toString('utf8')));
+
+    const exitCode = await runMacosServiceCli(['install', '--data-dir', dataRoot], {
+      platform: 'darwin',
+      uid: process.getuid?.() ?? 501,
+      homeDir,
+      stdout: new PassThrough(),
+      stderr: errOut,
+      probeLockHeld: async (p) => (p.endsWith('store.lock') ? orphanStoreHeld : hostHeld),
+      sleepMs: async () => {},
+      runCommand: (exe, args) => {
+        if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+        if (exe === '/usr/bin/plutil') return { status: 0, stdout: 'OK', stderr: '' };
+        if (exe === hostExe && args[0] === '--print-layout') {
+          return {
+            status: 0,
+            stdout: JSON.stringify({ hostExecutablePath: hostExe }),
+            stderr: '',
+          };
+        }
+        if (exe === '/bin/launchctl') {
+          calls.push([...args]);
+          if (args[0] === 'print') {
+            return loaded
+              ? { status: 0, stdout: 'state = running\npid = 4242\n', stderr: '' }
+              : { status: 113, stdout: '', stderr: 'not found' };
+          }
+          if (args[0] === 'bootout') {
+            loaded = false;
+            hostHeld = false;
+            return { status: 0, stdout: '', stderr: '' };
+          }
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+
+    assert.equal(exitCode, 1);
+    assert.match(errText, /store\.lock/);
+    assert.equal(
+      calls.some((args) => args[0] === 'bootstrap'),
+      false,
+      'must not bootstrap while orphaned worker still holds store.lock',
+    );
+  }
+});

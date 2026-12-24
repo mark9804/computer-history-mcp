@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import HostCore
 
@@ -85,12 +86,24 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         terminationStarted = true
         Task { @MainActor [weak self] in
-            guard let self else {
-                NSApp.reply(toApplicationShouldTerminate: true)
-                return
+            if let self {
+                await self.performGracefulShutdown()
             }
-            await self.performGracefulShutdown()
             NSApp.reply(toApplicationShouldTerminate: true)
+            // Wake NSApplication's event loop immediately so idle accessory runs do not stall exit.
+            if let wakeEvent = NSEvent.otherEvent(
+                with: .applicationDefined,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: 0,
+                context: nil,
+                subtype: 0,
+                data1: 0,
+                data2: 0
+            ) {
+                NSApp.postEvent(wakeEvent, atStart: true)
+            }
         }
         return .terminateLater
     }
@@ -388,6 +401,18 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.terminate(nil)
     }
 
+    private func initiateSignalShutdown(signal sig: Int32) {
+        guard !terminationStarted else { return }
+        terminationStarted = true
+        logWriter.append(rawText: "[host] received signal \(sig); shutting down\n")
+        Task { @MainActor [weak self] in
+            if let self {
+                await self.performGracefulShutdown()
+            }
+            Darwin.exit(0)
+        }
+    }
+
     private func installSignalHandlers() {
         // Ignore default disposition BEFORE activating DispatchSourceSignal so handlers run reliably.
         for sig in [SIGTERM, SIGINT] {
@@ -395,9 +420,9 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler { [weak self] in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.terminationStarted else { return }
-                    self.logWriter.append(rawText: "[host] received signal \(sig); shutting down\n")
-                    NSApp.terminate(nil)
+                    // Bypass NSApp.terminate(nil), which can stall in an idle accessory event loop
+                    // until launchd hits its 5s ExitTimeOut and sends SIGKILL.
+                    self?.initiateSignalShutdown(signal: sig)
                 }
             }
             source.resume()
@@ -420,7 +445,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         signalSources.removeAll()
 
         if let supervisor {
-            await supervisor.shutdown(graceTimeoutSeconds: 4.0)
+            await supervisor.shutdown(graceTimeoutSeconds: 3.0)
         }
         instanceLock.release()
     }

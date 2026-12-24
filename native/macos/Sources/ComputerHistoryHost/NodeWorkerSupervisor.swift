@@ -128,6 +128,7 @@ final class NodeWorkerSupervisor {
 
     private var restartPolicy = SupervisorRestartPolicy()
     private var currentProcess: Process?
+    private var currentLifelineWriteHandle: FileHandle?
     private var activeReaders: [UUID: PipeLogReader] = [:]
     private var runGeneration: UInt64 = 0
     private var respawnTask: Task<Void, Never>?
@@ -171,10 +172,16 @@ final class NodeWorkerSupervisor {
         }
     }
 
+    private func closeLifeline() {
+        try? currentLifelineWriteHandle?.close()
+        currentLifelineWriteHandle = nil
+    }
+
     func shutdown(graceTimeoutSeconds: TimeInterval = 4.0) async {
         shuttingDown = true
         respawnTask?.cancel()
         respawnTask = nil
+        closeLifeline()
 
         if let child = currentProcess {
             let pid = child.processIdentifier
@@ -243,9 +250,13 @@ final class NodeWorkerSupervisor {
             dataDir: options.dataDir
         )
 
+        closeLifeline()
+        let lifelinePipe = Pipe()
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
-        process.standardInput = FileHandle.nullDevice
+        // Keep a parent-owned stdin pipe open for the worker's lifetime: if the host is
+        // SIGKILLed, the kernel immediately closes the write end and delivers EOF so Node exits.
+        process.standardInput = lifelinePipe.fileHandleForReading
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
@@ -283,13 +294,17 @@ final class NodeWorkerSupervisor {
 
         do {
             try process.run()
-            // Close parent-side write ends immediately after spawn so child exit delivers natural EOF.
+            // Close parent-side read end of stdin lifeline and write ends of stdout/stderr immediately.
+            try? lifelinePipe.fileHandleForReading.close()
+            currentLifelineWriteHandle = lifelinePipe.fileHandleForWriting
             try? stdoutPipe.fileHandleForWriting.close()
             try? stderrPipe.fileHandleForWriting.close()
             restartPolicy.recordStart(atMs: Self.monotonicNowMs())
             workerState = .running
             logWriter.append(rawText: "[host] started node worker pid \(process.processIdentifier) on 127.0.0.1:\(options.port)\n")
         } catch {
+            try? lifelinePipe.fileHandleForReading.close()
+            try? lifelinePipe.fileHandleForWriting.close()
             try? stdoutPipe.fileHandleForWriting.close()
             try? stderrPipe.fileHandleForWriting.close()
             stdoutReader?.cancel()
@@ -304,6 +319,7 @@ final class NodeWorkerSupervisor {
         guard generation == runGeneration else { return }
 
         // Readers drain remaining buffered output naturally to EOF and self-cancel safely on their serial queues.
+        closeLifeline()
         currentProcess = nil
 
         if !shutdownContinuations.isEmpty {

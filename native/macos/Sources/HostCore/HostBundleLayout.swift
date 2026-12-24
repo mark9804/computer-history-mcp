@@ -282,6 +282,7 @@ public struct HostBundlePaths: Sendable, Equatable, Codable {
         env["COMPUTER_HISTORY_NATIVE_MANIFEST_DIR"] = paths.nativeManifestDir
         env["COMPUTER_HISTORY_STORAGE_LOCK_PATH"] = paths.storageLockPath
         env["COMPUTER_HISTORY_STORAGE_LOCK_MANIFEST_PATH"] = paths.storageLockManifestPath
+        env["COMPUTER_HISTORY_PARENT_LIFELINE"] = "1"
         return env
     }
 

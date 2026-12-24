@@ -571,11 +571,14 @@ export async function runMacosServiceCli(argv: string[], runtime: ServiceCliRunt
       const drainDataDirs = [...new Set([dataDir, ...(existingPlistConfig.dataDir ? [existingPlistConfig.dataDir] : [])])];
       if (alreadyLoaded) {
         runCommand('/bin/launchctl', ['bootout', serviceTarget]);
-        for (let attempt = 0; attempt < 50; attempt++) {
+        for (let attempt = 0; attempt < 60; attempt++) {
           const stillLoaded = runCommand('/bin/launchctl', ['print', serviceTarget]).status === 0;
           let stillLocked = false;
           for (const dir of drainDataDirs) {
-            if (await probeLockHeld(join(dir, 'host-app.lock'))) {
+            if (
+              (await probeLockHeld(join(dir, 'host-app.lock'))) ||
+              (await probeLockHeld(join(dir, 'store.lock')))
+            ) {
               stillLocked = true;
               break;
             }
@@ -583,6 +586,13 @@ export async function runMacosServiceCli(argv: string[], runtime: ServiceCliRunt
           if (!stillLoaded && !stillLocked) break;
           await sleepMs(100);
         }
+      }
+
+      if (await probeLockHeld(join(dataDir, 'store.lock'))) {
+        stderr.write(
+          `Another computer-history-mcp worker still holds ${join(dataDir, 'store.lock')} after stopping the LaunchAgent. Stop that process first, then re-run service install.\n`,
+        );
+        return 1;
       }
 
       runCommand('/bin/launchctl', ['enable', serviceTarget]);
@@ -666,9 +676,11 @@ export async function runMacosServiceCli(argv: string[], runtime: ServiceCliRunt
       } else {
         bootedOut = true;
       }
-      for (let attempt = 0; attempt < 50; attempt++) {
+      for (let attempt = 0; attempt < 60; attempt++) {
         const stillLoaded = runCommand('/bin/launchctl', ['print', serviceTarget]).status === 0;
-        const stillLocked = await probeLockHeld(join(dataDir, 'host-app.lock'));
+        const stillLocked =
+          (await probeLockHeld(join(dataDir, 'host-app.lock'))) ||
+          (await probeLockHeld(join(dataDir, 'store.lock')));
         if (!stillLoaded && !stillLocked) break;
         await sleepMs(100);
       }

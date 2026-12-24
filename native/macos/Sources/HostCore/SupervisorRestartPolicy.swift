@@ -11,7 +11,8 @@ public struct SupervisorRestartPolicy: Sendable, Equatable {
     public static let restartExitCode: Int32 = 75
     public static let backoffScheduleMs: [Int64] = [1_000, 2_000, 4_000, 8_000, 15_000]
     public static let healthyUptimeResetMs: Int64 = 30_000
-    public static let crashWindowMs: Int64 = 60_000
+    // Wide enough for 9 consecutive crashes spaced by backoffScheduleMs (~75s) to latch faulted.
+    public static let crashWindowMs: Int64 = 120_000
     public static let maxCrashesInWindow: Int = 8
 
     public private(set) var lastStartMs: Int64?

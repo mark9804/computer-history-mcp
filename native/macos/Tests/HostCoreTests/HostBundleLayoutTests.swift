@@ -150,6 +150,7 @@ final class HostBundleLayoutTests: XCTestCase {
         XCTAssertEqual(childEnv["COMPUTER_HISTORY_NATIVE_MANIFEST_DIR"], paths.nativeManifestDir)
         XCTAssertEqual(childEnv["COMPUTER_HISTORY_STORAGE_LOCK_PATH"], paths.storageLockPath)
         XCTAssertEqual(childEnv["COMPUTER_HISTORY_STORAGE_LOCK_MANIFEST_PATH"], paths.storageLockManifestPath)
+        XCTAssertEqual(childEnv["COMPUTER_HISTORY_PARENT_LIFELINE"], "1")
         XCTAssertNil(childEnv["AWS_SECRET_ACCESS_KEY"])
         XCTAssertNil(childEnv["OPENAI_API_KEY"])
 
