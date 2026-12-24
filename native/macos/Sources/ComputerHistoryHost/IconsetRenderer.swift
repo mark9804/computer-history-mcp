@@ -69,8 +69,13 @@ enum IconsetRenderer {
             ctx.imageInterpolation = .high
             NSColor.clear.setFill()
             NSRect(x: 0, y: 0, width: entry.pixels, height: entry.pixels).fill()
+            // Scale icon.svg (whose squircle occupies 60/64 of the viewBox) so the
+            // rendered squircle matches macOS HIG's 824x824 body inside a 1024x1024 canvas.
+            let drawScale: CGFloat = 824.0 / 960.0
+            let drawSide = CGFloat(entry.pixels) * drawScale
+            let drawOrigin = (CGFloat(entry.pixels) - drawSide) * 0.5
             image.draw(
-                in: NSRect(x: 0, y: 0, width: entry.pixels, height: entry.pixels),
+                in: NSRect(x: drawOrigin, y: drawOrigin, width: drawSide, height: drawSide),
                 from: .zero,
                 operation: .sourceOver,
                 fraction: 1.0
