@@ -48,14 +48,24 @@ let package = Package(
             name: "ComputerHistoryCollector",
             dependencies: ["CollectorRuntime"]
         ),
+        .binaryTarget(
+            name: "Sparkle",
+            url: "https://github.com/sparkle-project/Sparkle/releases/download/2.11.1/Sparkle-for-Swift-Package-Manager.zip",
+            checksum: "a2117a9371eae8058cee212525e16c0613b553ab068e66e70642e3b0a3ef9628"
+        ),
         .target(
-            name: "HostCore"
+            name: "HostCore",
+            linkerSettings: [
+                .linkedFramework("Security"),
+            ]
         ),
         .executableTarget(
             name: "ComputerHistoryHost",
-            dependencies: ["HostCore"],
+            dependencies: ["HostCore", "Sparkle"],
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("Security"),
+                .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
             ]
         ),
         .testTarget(

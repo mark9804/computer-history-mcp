@@ -72,6 +72,13 @@ final class LaunchAgentManagerTests: XCTestCase {
         try manager.setEnabled(true, hostExecutablePath: hostExe, options: options)
         XCTAssertTrue(manager.isEnabled(expectedHostExecutablePath: hostExe))
         XCTAssertFalse(manager.isEnabled(expectedHostExecutablePath: "/Other/ComputerHistoryHost.app/Contents/MacOS/ComputerHistoryHost"))
+        XCTAssertEqual(
+            manager.readInstalledOptions(expectedHostExecutablePath: hostExe),
+            InstalledLaunchAgentOptions(port: 43188, dataDir: options.dataDir, debugTrace: true)
+        )
+        XCTAssertNil(
+            manager.readInstalledOptions(expectedHostExecutablePath: "/Other/ComputerHistoryHost.app/Contents/MacOS/ComputerHistoryHost")
+        )
 
         // Existing 0700 LaunchAgents dir mode must be preserved; plist must be 0644.
         var dirStat = stat()
@@ -169,5 +176,45 @@ final class LaunchAgentManagerTests: XCTestCase {
                 return XCTFail("Expected unsafePath, got \(error)")
             }
         }
+        XCTAssertNil(manager.readInstalledOptions(expectedHostExecutablePath: hostExe))
+    }
+
+    func testReadInstalledOptionsRejectsUnsafePermissionsDisabledRunAtLoadAndMalformedValues() throws {
+        let home = try makeTempHome()
+        let launchAgents = home.appendingPathComponent("Library/LaunchAgents")
+        try FileManager.default.createDirectory(
+            at: launchAgents,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o755]
+        )
+        let manager = LaunchAgentManager(homeDirectory: home.path, uid: geteuid(), launchctlRunner: { _ in 0 })
+        let hostExe = "/Applications/ComputerHistoryHost.app/Contents/MacOS/ComputerHistoryHost"
+
+        // 1. Malformed port (99999) and relative --data-dir are dropped safely while valid flags stay.
+        let malformedDict: [String: Any] = [
+            "Label": LaunchAgentManager.agentLabel,
+            "RunAtLoad": true,
+            "ProgramArguments": [hostExe, "--launched-by-agent", "--port", "99999", "--data-dir", "relative/dir", "--debug-trace"],
+        ]
+        let malformedData = try PropertyListSerialization.data(fromPropertyList: malformedDict, format: .xml, options: 0)
+        try malformedData.write(to: URL(fileURLWithPath: manager.plistPath))
+        XCTAssertEqual(chmod(manager.plistPath, mode_t(0o644)), 0)
+        XCTAssertEqual(
+            manager.readInstalledOptions(expectedHostExecutablePath: hostExe),
+            InstalledLaunchAgentOptions(port: nil, dataDir: nil, debugTrace: true)
+        )
+
+        // 2. World-writable plist (0o666) is rejected completely.
+        XCTAssertEqual(chmod(manager.plistPath, mode_t(0o666)), 0)
+        XCTAssertNil(manager.readInstalledOptions(expectedHostExecutablePath: hostExe))
+        XCTAssertEqual(chmod(manager.plistPath, mode_t(0o644)), 0)
+
+        // 3. RunAtLoad = false is treated as disabled and returns nil.
+        var disabledDict = malformedDict
+        disabledDict["RunAtLoad"] = false
+        let disabledData = try PropertyListSerialization.data(fromPropertyList: disabledDict, format: .xml, options: 0)
+        try disabledData.write(to: URL(fileURLWithPath: manager.plistPath))
+        XCTAssertEqual(chmod(manager.plistPath, mode_t(0o644)), 0)
+        XCTAssertNil(manager.readInstalledOptions(expectedHostExecutablePath: hostExe))
     }
 }

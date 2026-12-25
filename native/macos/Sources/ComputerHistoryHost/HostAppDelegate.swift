@@ -11,6 +11,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let logWriter: BoundedLogWriter
     private let client: LoopbackAdminClient
     private let launchAgentManager = LaunchAgentManager()
+    private let updaterController: HostUpdaterController
 
     private var supervisor: NodeWorkerSupervisor?
     private var statusItem: NSStatusItem?
@@ -26,6 +27,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let copyMcpItem = NSMenuItem(title: "Copy MCP Endpoint URL", action: #selector(copyMcpEndpointClicked), keyEquivalent: "")
     private let reloadCollectorItem = NSMenuItem(title: "Reload Collector", action: #selector(reloadCollectorClicked), keyEquivalent: "")
     private let launchAtLoginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLoginClicked), keyEquivalent: "")
+    private let checkForUpdatesItem = NSMenuItem(title: "Check for Updates...", action: #selector(checkForUpdatesClicked), keyEquivalent: "")
     private let quitItem = NSMenuItem(title: "Quit Computer History", action: #selector(quitClicked), keyEquivalent: "q")
 
     private var workerState: WorkerRuntimeState = .starting
@@ -50,13 +52,25 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.instanceLock = instanceLock
         self.logWriter = logWriter
         self.client = LoopbackAdminClient(port: options.port, dataDir: options.dataDir)
-        self.currentProjection = MenuProjection.project(workerState: .starting, status: nil, port: options.port)
+        let updater = HostUpdaterController(executablePath: paths.hostExecutablePath, logWriter: logWriter)
+        self.updaterController = updater
+        self.currentProjection = MenuProjection.project(
+            workerState: .starting,
+            status: nil,
+            port: options.port,
+            updateState: updater.menuState
+        )
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installSignalHandlers()
+        updaterController.onStateChange = { [weak self] _ in
+            self?.applyProjection()
+        }
         setupStatusBar()
+        updaterController.start()
+        applyProjection()
         observeSystemWake()
 
         let sup = NodeWorkerSupervisor(
@@ -132,6 +146,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             copyMcpItem,
             reloadCollectorItem,
             launchAtLoginItem,
+            checkForUpdatesItem,
             quitItem,
         ] {
             actionItem.target = self
@@ -149,6 +164,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(copyMcpItem)
         menu.addItem(reloadCollectorItem)
         menu.addItem(launchAtLoginItem)
+        menu.addItem(checkForUpdatesItem)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(quitItem)
 
@@ -162,13 +178,18 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let projection = MenuProjection.project(
             workerState: workerState,
             status: observedStatus,
-            port: options.port
+            port: options.port,
+            updateState: updaterController.menuState
         )
         currentProjection = projection
 
         if let button = statusItem?.button {
-            button.image = MenuBarIconRenderer.image(for: projection.badgeState)
-            button.toolTip = "Computer History - \(projection.headlineText)"
+            button.image = MenuBarIconRenderer.image(
+                for: projection.badgeState,
+                hasUpdate: projection.hasPendingUpdate
+            )
+            let updateSuffix = projection.hasPendingUpdate ? " (Update Available)" : ""
+            button.toolTip = "Computer History - \(projection.headlineText)\(updateSuffix)"
         }
 
         headlineItem.title = projection.headlineText
@@ -198,6 +219,9 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         copyMcpItem.isEnabled = true
         reloadCollectorItem.isEnabled = !actionInFlight && projection.canReloadCollector
         syncLaunchAtLoginState()
+        checkForUpdatesItem.title = projection.updateMenuTitle
+        checkForUpdatesItem.isEnabled = !terminationStarted && projection.canCheckForUpdates
+        checkForUpdatesItem.toolTip = projection.updateDisabledReason
         quitItem.isEnabled = !terminationStarted
     }
 
@@ -397,6 +421,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         syncLaunchAtLoginState()
     }
 
+    @objc private func checkForUpdatesClicked() {
+        guard !terminationStarted else { return }
+        updaterController.checkForUpdates()
+    }
+
     @objc private func quitClicked() {
         NSApp.terminate(nil)
     }
@@ -431,6 +460,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func performGracefulShutdown() async {
+        updaterController.stop()
         startupPollTask?.cancel()
         startupPollTask = nil
         pollTimer?.invalidate()

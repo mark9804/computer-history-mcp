@@ -62,9 +62,16 @@ private func runHost() -> Int32 {
             return 1
         }
 
+        // When launched via LaunchServices (Finder or Sparkle relaunch after update), inherit
+        // custom port/data-dir/debug-trace settings from the installed LaunchAgent plist unless
+        // explicitly overridden on the command line or environment.
+        let installedAgentOptions = LaunchAgentManager()
+            .readInstalledOptions(expectedHostExecutablePath: paths.hostExecutablePath)
+        let effectiveOptions = options.hydratingInstalledAgentDefaults(installedAgentOptions)
+
         let lockOutcome: SingleInstanceOutcome
         do {
-            lockOutcome = try SingleInstanceLock.acquire(dataDir: options.dataDir, port: options.port)
+            lockOutcome = try SingleInstanceLock.acquire(dataDir: effectiveOptions.dataDir, port: effectiveOptions.port)
         } catch {
             writeStderr("ComputerHistoryHost: single-instance lock failed: \(error)")
             return 1
@@ -72,20 +79,20 @@ private func runHost() -> Int32 {
 
         switch lockOutcome {
         case .alreadyRunning(let existingPort):
-            if !options.launchedByAgent {
-                let token = AdminTokenReader.readToken(dataDir: options.dataDir)
+            if !effectiveOptions.launchedByAgent {
+                let token = AdminTokenReader.readToken(dataDir: effectiveOptions.dataDir)
                 let url = AdminTokenReader.controlPanelURL(port: existingPort, adminToken: token)
                 NSWorkspace.shared.open(url)
             }
             return 0
 
         case .acquired(let instanceLock):
-            let logWriter = BoundedLogWriter(dataDir: options.dataDir)
+            let logWriter = BoundedLogWriter(dataDir: effectiveOptions.dataDir)
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
             let delegate = HostAppDelegate(
                 paths: paths,
-                options: options,
+                options: effectiveOptions,
                 instanceLock: instanceLock,
                 logWriter: logWriter
             )

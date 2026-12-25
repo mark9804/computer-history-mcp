@@ -18,6 +18,18 @@ public enum LaunchAgentError: Error, Sendable, Equatable, CustomStringConvertibl
     }
 }
 
+public struct InstalledLaunchAgentOptions: Sendable, Equatable {
+    public let port: UInt16?
+    public let dataDir: String?
+    public let debugTrace: Bool
+
+    public init(port: UInt16?, dataDir: String?, debugTrace: Bool) {
+        self.port = port
+        self.dataDir = dataDir
+        self.debugTrace = debugTrace
+    }
+}
+
 /// Manages the per-user Aqua `LaunchAgent` plist (`~/Library/LaunchAgents/com.computer-history.mcp.host.plist`)
 /// for the Menu Bar `"Launch at Login"` toggle without disrupting an already-running host instance.
 public final class LaunchAgentManager: Sendable {
@@ -104,15 +116,15 @@ public final class LaunchAgentManager: Sendable {
         ].joined(separator: "\n")
     }
 
-    public func isEnabled(expectedHostExecutablePath: String? = nil) -> Bool {
+    private func readValidatedProgramArguments(expectedHostExecutablePath: String?) -> [String]? {
         guard isSafeExistingDirectory(homeDirectory),
               isSafeExistingDirectory(libraryDirPath),
               isSafeExistingDirectory(launchAgentsDirPath) else {
-            return false
+            return nil
         }
 
         let fd = open(plistPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { return nil }
         defer { _ = close(fd) }
 
         var st = stat()
@@ -122,7 +134,7 @@ public final class LaunchAgentManager: Sendable {
               (st.st_mode & 0o022) == 0,
               st.st_size > 0,
               st.st_size <= 65_536 else {
-            return false
+            return nil
         }
 
         var buffer = [UInt8](repeating: 0, count: Int(st.st_size))
@@ -135,12 +147,12 @@ public final class LaunchAgentManager: Sendable {
             }
             if n < 0 {
                 if errno == EINTR { continue }
-                return false
+                return nil
             }
             if n == 0 { break }
             offset += n
         }
-        guard offset > 0 else { return false }
+        guard offset > 0 else { return nil }
 
         let data = Data(buffer.prefix(offset))
         guard let rawObj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
@@ -150,13 +162,51 @@ public final class LaunchAgentManager: Sendable {
               let programArgs = dict["ProgramArguments"] as? [String],
               let firstArg = programArgs.first,
               !firstArg.isEmpty else {
-            return false
+            return nil
         }
 
-        if let expected = expectedHostExecutablePath {
-            return firstArg == expected
+        if let expected = expectedHostExecutablePath, firstArg != expected {
+            return nil
         }
-        return true
+        return programArgs
+    }
+
+    public func isEnabled(expectedHostExecutablePath: String? = nil) -> Bool {
+        readValidatedProgramArguments(expectedHostExecutablePath: expectedHostExecutablePath) != nil
+    }
+
+    /// Reads custom port/dataDir/debugTrace arguments from an installed LaunchAgent plist matching
+    /// `expectedHostExecutablePath` so LaunchServices / Sparkle relaunches preserve agent settings.
+    public func readInstalledOptions(expectedHostExecutablePath: String) -> InstalledLaunchAgentOptions? {
+        guard let programArgs = readValidatedProgramArguments(expectedHostExecutablePath: expectedHostExecutablePath) else {
+            return nil
+        }
+
+        var port: UInt16? = nil
+        var dataDir: String? = nil
+        var debugTrace = false
+        var index = 1
+        while index < programArgs.count {
+            let token = programArgs[index]
+            if token == "--port", index + 1 < programArgs.count {
+                if let parsed = Int(programArgs[index + 1]), parsed >= 1, parsed <= 65535 {
+                    port = UInt16(parsed)
+                }
+                index += 2
+            } else if token == "--data-dir", index + 1 < programArgs.count {
+                let candidate = programArgs[index + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if candidate.hasPrefix("/") {
+                    dataDir = URL(fileURLWithPath: candidate).standardizedFileURL.path
+                }
+                index += 2
+            } else if token == "--debug-trace" {
+                debugTrace = true
+                index += 1
+            } else {
+                index += 1
+            }
+        }
+        return InstalledLaunchAgentOptions(port: port, dataDir: dataDir, debugTrace: debugTrace)
     }
 
     public func setEnabled(

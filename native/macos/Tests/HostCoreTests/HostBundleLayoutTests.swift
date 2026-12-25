@@ -22,6 +22,7 @@ final class HostBundleLayoutTests: XCTestCase {
         let app = root.appendingPathComponent("ComputerHistoryHost.app")
         let dirs = [
             app.appendingPathComponent("Contents/MacOS"),
+            app.appendingPathComponent("Contents/Frameworks/Sparkle.framework"),
             app.appendingPathComponent("Contents/Helpers"),
             app.appendingPathComponent("Contents/PlugIns"),
             app.appendingPathComponent("Contents/Resources/manifests"),
@@ -38,6 +39,8 @@ final class HostBundleLayoutTests: XCTestCase {
         for parent in [
             app,
             app.appendingPathComponent("Contents"),
+            app.appendingPathComponent("Contents/Frameworks"),
+            app.appendingPathComponent("Contents/Frameworks/Sparkle.framework"),
             app.appendingPathComponent("Contents/Resources"),
             app.appendingPathComponent("Contents/Resources/runtime"),
             app.appendingPathComponent("Contents/Resources/runtime/dist"),
@@ -126,6 +129,8 @@ final class HostBundleLayoutTests: XCTestCase {
 
         let paths = try HostBundlePaths.resolveAndVerify(executablePath: hostExe)
         XCTAssertEqual(paths.bundleRoot, app.path)
+        XCTAssertEqual(paths.frameworksDir, app.appendingPathComponent("Contents/Frameworks").path)
+        XCTAssertEqual(paths.sparkleFrameworkPath, app.appendingPathComponent("Contents/Frameworks/Sparkle.framework").path)
         XCTAssertEqual(paths.nodeExecutablePath, app.appendingPathComponent("Contents/Helpers/node").path)
         XCTAssertEqual(paths.nativeBinDir, app.appendingPathComponent("Contents/Helpers").path)
         XCTAssertEqual(paths.nativeManifestDir, app.appendingPathComponent("Contents/Resources/manifests").path)
@@ -181,8 +186,77 @@ final class HostBundleLayoutTests: XCTestCase {
         try FileManager.default.removeItem(at: serverDir)
         try FileManager.default.moveItem(at: movedServerDir, to: serverDir)
 
+        // Symlinked Frameworks directory is rejected.
+        let frameworksDir = app.appendingPathComponent("Contents/Frameworks")
+        let movedFrameworks = root.appendingPathComponent("moved-frameworks")
+        try FileManager.default.moveItem(at: frameworksDir, to: movedFrameworks)
+        try FileManager.default.createSymbolicLink(at: frameworksDir, withDestinationURL: movedFrameworks)
+        XCTAssertThrowsError(try HostBundlePaths.resolveAndVerify(executablePath: hostExe))
+        try FileManager.default.removeItem(at: frameworksDir)
+        try FileManager.default.moveItem(at: movedFrameworks, to: frameworksDir)
+
+        // Symlinked or missing Sparkle.framework is rejected.
+        let sparkleDir = frameworksDir.appendingPathComponent("Sparkle.framework")
+        let movedSparkle = root.appendingPathComponent("moved-sparkle-framework")
+        try FileManager.default.moveItem(at: sparkleDir, to: movedSparkle)
+        XCTAssertThrowsError(try HostBundlePaths.resolveAndVerify(executablePath: hostExe))
+        try FileManager.default.createSymbolicLink(at: sparkleDir, withDestinationURL: movedSparkle)
+        XCTAssertThrowsError(try HostBundlePaths.resolveAndVerify(executablePath: hostExe))
+        try FileManager.default.removeItem(at: sparkleDir)
+        try FileManager.default.moveItem(at: movedSparkle, to: sparkleDir)
+
         // Missing manifest.json is rejected.
         try FileManager.default.removeItem(at: app.appendingPathComponent("Contents/Resources/manifests/manifest.json"))
         XCTAssertThrowsError(try HostBundlePaths.resolveAndVerify(executablePath: hostExe))
+    }
+
+    func testHydratingInstalledAgentDefaultsRespectsExplicitCliAndEnvOverrides() throws {
+        let installed = InstalledLaunchAgentOptions(
+            port: 43195,
+            dataDir: "/Users/synthetic/custom-agent-data",
+            debugTrace: true
+        )
+
+        // Finder / Sparkle LaunchServices relaunch with no CLI flags inherits all agent plist settings.
+        let bare = try HostLaunchOptions.parse(
+            arguments: ["host", "-psn_0_999"],
+            environment: [:],
+            homeDirectory: "/Users/synthetic"
+        )
+        let hydrated = bare.hydratingInstalledAgentDefaults(installed)
+        XCTAssertEqual(hydrated.port, 43195)
+        XCTAssertEqual(hydrated.dataDir, "/Users/synthetic/custom-agent-data")
+        XCTAssertTrue(hydrated.debugTrace)
+
+        // Isolated explicit --data-dir / env targeting a different directory must NOT inherit
+        // the production LaunchAgent port or debugTrace flag (prevents EADDRINUSE collisions).
+        let isolated = try HostLaunchOptions.parse(
+            arguments: ["host", "--data-dir", "/tmp/isolated-data"],
+            environment: [:],
+            homeDirectory: "/Users/synthetic"
+        )
+        let hydratedIsolated = isolated.hydratingInstalledAgentDefaults(installed)
+        XCTAssertEqual(hydratedIsolated.port, HostLaunchOptions.defaultPort)
+        XCTAssertEqual(hydratedIsolated.dataDir, "/tmp/isolated-data")
+        XCTAssertFalse(hydratedIsolated.debugTrace)
+
+        // Explicit --port matching the installed dataDir still overrides port while keeping debugTrace.
+        let sameDirExplicitPort = try HostLaunchOptions.parse(
+            arguments: ["host", "--port", "43201", "--data-dir", "/Users/synthetic/custom-agent-data"],
+            environment: [:],
+            homeDirectory: "/Users/synthetic"
+        )
+        let hydratedSameDir = sameDirExplicitPort.hydratingInstalledAgentDefaults(installed)
+        XCTAssertEqual(hydratedSameDir.port, 43201)
+        XCTAssertEqual(hydratedSameDir.dataDir, "/Users/synthetic/custom-agent-data")
+        XCTAssertTrue(hydratedSameDir.debugTrace)
+
+        // --launched-by-agent uses its exact passed arguments without re-hydrating.
+        let agentLaunched = try HostLaunchOptions.parse(
+            arguments: ["host", "--launched-by-agent"],
+            environment: [:],
+            homeDirectory: "/Users/synthetic"
+        )
+        XCTAssertEqual(agentLaunched.hydratingInstalledAgentDefaults(installed).port, HostLaunchOptions.defaultPort)
     }
 }

@@ -159,6 +159,28 @@ public enum StatusResponseParser {
     }
 }
 
+public struct HostUpdateMenuState: Sendable, Equatable {
+    public static let unavailable = HostUpdateMenuState(
+        canCheckForUpdates: false,
+        pendingVersion: nil,
+        disabledReason: HostUpdaterDisableReason.unsignedOrAdHocBuild.menuTooltip
+    )
+
+    public let canCheckForUpdates: Bool
+    public let pendingVersion: String?
+    public let disabledReason: String?
+
+    public init(
+        canCheckForUpdates: Bool,
+        pendingVersion: String? = nil,
+        disabledReason: String? = nil
+    ) {
+        self.canCheckForUpdates = canCheckForUpdates
+        self.pendingVersion = pendingVersion
+        self.disabledReason = disabledReason
+    }
+}
+
 public struct MenuProjection: Sendable, Equatable {
     public let badgeState: HostBadgeState
     public let headlineText: String
@@ -169,6 +191,10 @@ public struct MenuProjection: Sendable, Equatable {
     public let canReloadCollector: Bool
     public let showRestartServer: Bool
     public let mcpEndpointURL: String
+    public let canCheckForUpdates: Bool
+    public let hasPendingUpdate: Bool
+    public let updateMenuTitle: String
+    public let updateDisabledReason: String?
 
     private static let benignPausedReasons: Set<String> = [
         "",
@@ -178,12 +204,27 @@ public struct MenuProjection: Sendable, Equatable {
         "ready",
     ]
 
+    private static func formatUpdateTitle(pendingVersion: String?) -> String {
+        guard let raw = pendingVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return "Check for Updates..."
+        }
+        let formattedVersion = (raw.hasPrefix("v") || raw.hasPrefix("V")) ? raw : "v\(raw)"
+        return "Update Available (\(formattedVersion))..."
+    }
+
     public static func project(
         workerState: WorkerRuntimeState,
         status: ObservedStatus?,
-        port: UInt16
+        port: UInt16,
+        updateState: HostUpdateMenuState = .unavailable
     ) -> MenuProjection {
         let mcpURL = "http://127.0.0.1:\(port)/mcp"
+        let trimmedPending = updateState.pendingVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedPending = (trimmedPending?.isEmpty == false) ? trimmedPending : nil
+        let hasPendingUpdate = updateState.canCheckForUpdates && normalizedPending != nil
+        let updateMenuTitle = formatUpdateTitle(pendingVersion: hasPendingUpdate ? normalizedPending : nil)
+        let updateDisabledReason = updateState.canCheckForUpdates ? nil : updateState.disabledReason
 
         if workerState == .faulted {
             return MenuProjection(
@@ -195,7 +236,11 @@ public struct MenuProjection: Sendable, Equatable {
                 canStopCapture: false,
                 canReloadCollector: false,
                 showRestartServer: true,
-                mcpEndpointURL: mcpURL
+                mcpEndpointURL: mcpURL,
+                canCheckForUpdates: updateState.canCheckForUpdates,
+                hasPendingUpdate: hasPendingUpdate,
+                updateMenuTitle: updateMenuTitle,
+                updateDisabledReason: updateDisabledReason
             )
         }
 
@@ -209,7 +254,11 @@ public struct MenuProjection: Sendable, Equatable {
                 canStopCapture: false,
                 canReloadCollector: false,
                 showRestartServer: false,
-                mcpEndpointURL: mcpURL
+                mcpEndpointURL: mcpURL,
+                canCheckForUpdates: updateState.canCheckForUpdates,
+                hasPendingUpdate: hasPendingUpdate,
+                updateMenuTitle: updateMenuTitle,
+                updateDisabledReason: updateDisabledReason
             )
         }
 
@@ -287,7 +336,11 @@ public struct MenuProjection: Sendable, Equatable {
             canStopCapture: status.state == "running" || status.state == "paused",
             canReloadCollector: workerState == .running,
             showRestartServer: false,
-            mcpEndpointURL: mcpURL
+            mcpEndpointURL: mcpURL,
+            canCheckForUpdates: updateState.canCheckForUpdates,
+            hasPendingUpdate: hasPendingUpdate,
+            updateMenuTitle: updateMenuTitle,
+            updateDisabledReason: updateDisabledReason
         )
     }
 }

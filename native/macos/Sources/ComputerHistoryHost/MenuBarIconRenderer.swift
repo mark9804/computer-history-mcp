@@ -3,7 +3,7 @@ import HostCore
 
 @MainActor
 enum MenuBarIconRenderer {
-    static func image(for badge: HostBadgeState) -> NSImage {
+    static func image(for badge: HostBadgeState, hasUpdate: Bool = false) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let img = NSImage(size: size, flipped: true) { _ in
             let primaryAlpha: CGFloat = (badge == .idle) ? 0.52 : 1.0
@@ -49,6 +49,19 @@ enum MenuBarIconRenderer {
             case .attention:
                 NSBezierPath(roundedRect: NSRect(x: 8.15, y: 4.3, width: 1.7, height: 3.6), xRadius: 0.85, yRadius: 0.85).fill()
                 NSBezierPath(ovalIn: NSRect(x: 8.1, y: 8.7, width: 1.8, height: 1.8)).fill()
+            }
+
+            if hasUpdate {
+                // Carve a knockout ring before filling the bottom-right dot so the update badge
+                // stays crisp against the monitor corner while preserving macOS template vibrancy.
+                if let cgContext = NSGraphicsContext.current?.cgContext {
+                    cgContext.saveGState()
+                    cgContext.setBlendMode(.clear)
+                    NSBezierPath(ovalIn: NSRect(x: 12.55, y: 12.15, width: 5.7, height: 5.7)).fill()
+                    cgContext.restoreGState()
+                }
+                NSColor.black.withAlphaComponent(1.0).setFill()
+                NSBezierPath(ovalIn: NSRect(x: 13.5, y: 13.1, width: 3.8, height: 3.8)).fill()
             }
 
             return true
