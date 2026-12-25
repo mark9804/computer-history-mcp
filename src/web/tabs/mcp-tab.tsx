@@ -76,6 +76,7 @@ type McpTabProps = {
   onDismissCreated: () => void;
   onCreateLease: (req: CreateLeaseRequest) => void;
   onRevokeLease: (id: string) => void;
+  onViewAuditForLease?: ((leaseId: string) => void) | undefined;
   onNotify: (message: string, tone?: 'info' | 'danger') => void;
   busy: boolean;
   t: Translate;
@@ -88,6 +89,7 @@ export function McpTab({
   onDismissCreated,
   onCreateLease,
   onRevokeLease,
+  onViewAuditForLease,
   onNotify,
   busy,
   t,
@@ -266,17 +268,27 @@ export function McpTab({
                       </td>
                       <td>{lease.lastUsedAtMs ? formatTime(lease.lastUsedAtMs) : t('never')}</td>
                       <td>
-                        {st === 'active' ? (
-                          <Button
-                            variant="danger"
-                            disabled={busy}
-                            onClick={() => onRevokeLease(lease.id)}
-                          >
-                            {t('revokeBtn')}
-                          </Button>
-                        ) : (
-                          '-'
-                        )}
+                        <div className="chmcp-actions" style={{ marginTop: 0 }}>
+                          {onViewAuditForLease ? (
+                            <Button
+                              disabled={busy}
+                              onClick={() => onViewAuditForLease(lease.id)}
+                            >
+                              {t('viewLeaseAuditBtn')}
+                            </Button>
+                          ) : null}
+                          {st === 'active' ? (
+                            <Button
+                              variant="danger"
+                              disabled={busy}
+                              onClick={() => onRevokeLease(lease.id)}
+                            >
+                              {t('revokeBtn')}
+                            </Button>
+                          ) : !onViewAuditForLease ? (
+                            '-'
+                          ) : null}
+                        </div>
                       </td>
                     </tr>
                   );

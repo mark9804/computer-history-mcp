@@ -1,5 +1,9 @@
 import * as React from 'react';
 import type {
+  AuditEvent,
+  AuditLogLevel,
+  AuditQuery,
+  AuditQueryResult,
   ClientLease,
   CreateLeaseRequest,
   CreateLeaseResponse,
@@ -15,12 +19,14 @@ import type {
 import { defaultCaptureStartOptions } from '../shared/app-policy.ts';
 import type { Observation } from '../shared/protocol/generated.ts';
 import { ApiError, api, clearAdminToken, getAdminToken, setAdminToken } from './api.ts';
+import { createDefaultAuditQuery } from './audit-format.ts';
 import {
   AUTO_REFRESH_OPTIONS,
   createAutoRefreshLoop,
   initialAutoRefreshMs,
   parseAutoRefreshMs,
   persistAutoRefreshMs,
+  shouldAutoRefreshAudit,
   shouldAutoRefreshHistory,
   storageWatermarkOf,
   type AutoRefreshIntervalMs,
@@ -29,13 +35,14 @@ import { formatClockTime } from './format.ts';
 import { createTranslator, initialLanguage, persistLanguage, type Language, type MessageKey } from './i18n.ts';
 import { INITIAL_KEY_PROGRESS } from './init-progress.ts';
 import { mergeLayoutPages } from './layout-visual.ts';
+import { AuditTab } from './tabs/audit-tab.tsx';
 import { HistoryTab } from './tabs/history-tab.tsx';
 import { McpTab } from './tabs/mcp-tab.tsx';
 import { OverviewTab } from './tabs/overview-tab.tsx';
 import { ScopeTab } from './tabs/scope-tab.tsx';
 import { Button, Field, Input, Tabs } from './ui.tsx';
 
-type TabKey = 'overview' | 'scope' | 'mcp' | 'history';
+type TabKey = 'overview' | 'scope' | 'mcp' | 'audit' | 'history';
 type Notice = { text: string; tone: 'info' | 'danger' | 'warn'; source?: 'poll' };
 
 const AUTO_REFRESH_LABEL_KEY: Record<AutoRefreshIntervalMs, MessageKey> = {
@@ -85,6 +92,11 @@ export function App() {
   const [leases, setLeases] = React.useState<ClientLease[]>([]);
   const [createdToken, setCreatedToken] = React.useState<CreateLeaseResponse | null>(null);
 
+  const [activeAuditQuery, setActiveAuditQuery] = React.useState<AuditQuery>(() => createDefaultAuditQuery());
+  const [auditCursorStack, setAuditCursorStack] = React.useState<(string | undefined)[]>([undefined]);
+  const [auditResult, setAuditResult] = React.useState<AuditQueryResult | null>(null);
+  const [inspectedAuditEvent, setInspectedAuditEvent] = React.useState<AuditEvent | null>(null);
+
   const [activeQuery, setActiveQuery] = React.useState<HistoryQuery>({
     kind: 'all',
     limit: 25,
@@ -99,6 +111,9 @@ export function App() {
   const sessionEpochRef = React.useRef(0);
   const syncEpochRef = React.useRef(0);
   const inspectorEpochRef = React.useRef(0);
+  const auditEpochRef = React.useRef(0);
+  const historyEpochRef = React.useRef(0);
+  const auditInFlightRef = React.useRef(false);
   const pendingActionsRef = React.useRef(0);
   const lastHistoryWatermarkRef = React.useRef<string | null>(null);
   const initPollStopRef = React.useRef<(() => void) | null>(null);
@@ -119,16 +134,25 @@ export function App() {
     sessionEpochRef.current += 1;
     syncEpochRef.current += 1;
     inspectorEpochRef.current += 1;
+    auditEpochRef.current += 1;
+    historyEpochRef.current += 1;
+    auditInFlightRef.current = false;
     initPollStopRef.current?.();
     initPollStopRef.current = null;
     clearAdminToken();
     setAuthenticated(false);
+    setTab('overview');
+    setLeases([]);
     setInitializingKey(false);
     setInitProgress(null);
     setStatus(null);
     setPermissions(null);
     setLastUpdatedAtMs(null);
     setCreatedToken(null);
+    setActiveAuditQuery(createDefaultAuditQuery());
+    setAuditCursorStack([undefined]);
+    setAuditResult(null);
+    setInspectedAuditEvent(null);
     setHistoryResult(null);
     setInspectedRecord(null);
     setLayoutResult(null);
@@ -143,6 +167,9 @@ export function App() {
     activeQuery,
     cursorStack,
     inspectorOpen: inspectedRecord !== null || layoutResult !== null,
+    activeAuditQuery,
+    auditCursorStack,
+    auditInspectorOpen: inspectedAuditEvent !== null,
     busy,
     storageWatermark: storageWatermarkOf(status?.storage),
   });
@@ -151,6 +178,9 @@ export function App() {
     activeQuery,
     cursorStack,
     inspectorOpen: inspectedRecord !== null || layoutResult !== null,
+    activeAuditQuery,
+    auditCursorStack,
+    auditInspectorOpen: inspectedAuditEvent !== null,
     busy,
     storageWatermark: storageWatermarkOf(status?.storage),
   };
@@ -209,6 +239,8 @@ export function App() {
         return;
       }
       const sessionEpoch = sessionEpochRef.current;
+      const auditEpoch = auditEpochRef.current;
+      const historyEpoch = historyEpochRef.current;
       syncEpochRef.current += 1;
       beginBusy();
       try {
@@ -220,7 +252,24 @@ export function App() {
         setLeases(leaseList);
         setNotice((prev) => (prev?.source === 'poll' ? null : prev));
 
-        if (!fromLogin && liveViewRef.current.tab === 'history') {
+        if (!fromLogin && liveViewRef.current.tab === 'audit' && auditEpoch === auditEpochRef.current) {
+          const stack = liveViewRef.current.auditCursorStack;
+          const currentCursor = stack[stack.length - 1];
+          const req: AuditQuery = { ...liveViewRef.current.activeAuditQuery };
+          if (currentCursor !== undefined) req.cursor = currentCursor;
+          else delete req.cursor;
+          const nextAudit = await api.queryAudit(req);
+          if (
+            sessionEpoch !== sessionEpochRef.current ||
+            auditEpoch !== auditEpochRef.current ||
+            !getAdminToken()
+          ) {
+            return;
+          }
+          setAuditResult(nextAudit);
+        }
+
+        if (!fromLogin && liveViewRef.current.tab === 'history' && historyEpoch === historyEpochRef.current) {
           if (statusRes.status.storage) {
             const stack = liveViewRef.current.cursorStack;
             const currentCursor = stack[stack.length - 1];
@@ -228,7 +277,13 @@ export function App() {
             if (currentCursor !== undefined) req.cursor = currentCursor;
             else delete req.cursor;
             const searchRes = await api.searchHistory(req);
-            if (sessionEpoch !== sessionEpochRef.current || !getAdminToken()) return;
+            if (
+              sessionEpoch !== sessionEpochRef.current ||
+              historyEpoch !== historyEpochRef.current ||
+              !getAdminToken()
+            ) {
+              return;
+            }
             setHistoryResult(searchRes);
             if (currentCursor === undefined) {
               lastHistoryWatermarkRef.current = storageWatermarkOf(statusRes.status.storage);
@@ -254,12 +309,21 @@ export function App() {
     if (!getAdminToken() || pendingActionsRef.current > 0 || liveViewRef.current.busy) return;
     const sessionEpoch = sessionEpochRef.current;
     const syncEpoch = syncEpochRef.current;
-    const fetchLeases = liveViewRef.current.tab === 'mcp';
+    const auditEpoch = auditEpochRef.current;
+    const fetchLeases = liveViewRef.current.tab === 'mcp' || liveViewRef.current.tab === 'audit';
+    const fetchAudit = shouldAutoRefreshAudit({
+      tab: liveViewRef.current.tab,
+      cursorDepth: liveViewRef.current.auditCursorStack.length,
+      inspectorOpen: liveViewRef.current.auditInspectorOpen,
+    });
+    const auditReq: AuditQuery | null = fetchAudit ? { ...liveViewRef.current.activeAuditQuery } : null;
+    if (auditReq) delete auditReq.cursor;
 
     try {
-      const [statusRes, leaseList] = await Promise.all([
+      const [statusRes, leaseList, polledAudit] = await Promise.all([
         api.getStatus({ includePermissions: false }),
         fetchLeases ? api.getLeases() : Promise.resolve(null),
+        auditReq ? api.queryAudit(auditReq) : Promise.resolve(null),
       ]);
       if (sessionEpoch !== sessionEpochRef.current || syncEpoch !== syncEpochRef.current || !getAdminToken()) {
         return;
@@ -267,6 +331,17 @@ export function App() {
       applyStatusResponse(statusRes);
       if (leaseList !== null) {
         setLeases(leaseList);
+      }
+      if (
+        polledAudit !== null &&
+        auditEpoch === auditEpochRef.current &&
+        shouldAutoRefreshAudit({
+          tab: liveViewRef.current.tab,
+          cursorDepth: liveViewRef.current.auditCursorStack.length,
+          inspectorOpen: liveViewRef.current.auditInspectorOpen,
+        })
+      ) {
+        setAuditResult(polledAudit);
       }
       setNotice((prev) => (prev?.source === 'poll' ? null : prev));
 
@@ -418,13 +493,105 @@ export function App() {
     }
   };
 
+  const executeAuditQuery = async (
+    query: AuditQuery,
+    cursor: string | undefined,
+    nextStack: (string | undefined)[],
+  ) => {
+    const auditEpoch = ++auditEpochRef.current;
+    auditInFlightRef.current = true;
+    try {
+      await runAction(async (isCurrentSession) => {
+        const req: AuditQuery = { ...query };
+        if (cursor !== undefined) req.cursor = cursor;
+        else delete req.cursor;
+        const res = await api.queryAudit(req);
+        if (!isCurrentSession() || auditEpoch !== auditEpochRef.current) return;
+        setActiveAuditQuery(query);
+        setAuditCursorStack(nextStack);
+        setAuditResult(res);
+        setLastUpdatedAtMs(Date.now());
+      });
+    } finally {
+      if (auditEpoch === auditEpochRef.current) {
+        auditInFlightRef.current = false;
+      }
+    }
+  };
+
+  const handleViewAuditForLease = (leaseId: string) => {
+    const nextQuery = createDefaultAuditQuery({ category: 'mcp', leaseId });
+    setActiveAuditQuery(nextQuery);
+    setAuditCursorStack([undefined]);
+    setInspectedAuditEvent(null);
+    setTab('audit');
+    void executeAuditQuery(nextQuery, undefined, [undefined]);
+  };
+
+  const handleInspectHistoryId = (id: string) => {
+    if (!status?.storage) {
+      setNotice({ text: t('storageUninitialized'), tone: 'warn' });
+      return;
+    }
+    const epoch = ++inspectorEpochRef.current;
+    const shouldLoadHistory = historyResult === null;
+    const historyEpoch = shouldLoadHistory ? ++historyEpochRef.current : historyEpochRef.current;
+    setTab('history');
+    void runAction(async (isCurrentSession) => {
+      const [readOutcome, historyOutcome] = await Promise.allSettled([
+        api.readHistory(id),
+        shouldLoadHistory ? api.searchHistory(activeQuery) : Promise.resolve(null),
+      ]);
+      if (!isCurrentSession()) return;
+
+      if (
+        shouldLoadHistory &&
+        historyOutcome.status === 'fulfilled' &&
+        historyOutcome.value !== null &&
+        historyEpoch === historyEpochRef.current
+      ) {
+        setCursorStack([undefined]);
+        setHistoryResult(historyOutcome.value);
+        lastHistoryWatermarkRef.current = liveViewRef.current.storageWatermark;
+      }
+
+      if (epoch !== inspectorEpochRef.current || liveViewRef.current.tab !== 'history') return;
+
+      if (readOutcome.status === 'rejected') {
+        const err = readOutcome.reason;
+        if (err instanceof ApiError && err.status === 401) {
+          throw err;
+        }
+        setInspectedRecord(null);
+        setLayoutResult(null);
+        const msg = err instanceof Error ? err.message : String(err);
+        setNotice({
+          text: msg === 'snapshot-ambiguous' ? `${t('layoutUnavailable')}: ${msg}` : msg,
+          tone: msg === 'snapshot-ambiguous' ? 'warn' : 'danger',
+        });
+        return;
+      }
+
+      const readRes = readOutcome.value;
+      if (readRes.found && readRes.record) {
+        setLayoutResult(null);
+        setInspectedRecord(readRes.record);
+      } else {
+        setInspectedRecord(null);
+        setLayoutResult(null);
+        setNotice({ text: t('auditReferencedNotFoundNotice'), tone: 'warn' });
+      }
+    });
+  };
+
   const executeSearch = async (query: HistoryQuery, cursor: string | undefined, nextStack: (string | undefined)[]) => {
+    const historyEpoch = ++historyEpochRef.current;
     await runAction(async (isCurrentSession) => {
       const req: HistoryQuery = { ...query };
       if (cursor !== undefined) req.cursor = cursor;
       else delete req.cursor;
       const res = await api.searchHistory(req);
-      if (!isCurrentSession()) return;
+      if (!isCurrentSession() || historyEpoch !== historyEpochRef.current) return;
       setActiveQuery(query);
       setCursorStack(nextStack);
       setHistoryResult(res);
@@ -612,7 +779,13 @@ export function App() {
           value={tab}
           onValueChange={(next) => {
             const nextTab = next as TabKey;
+            if (tab === 'history' && nextTab !== 'history') {
+              inspectorEpochRef.current += 1;
+            }
             setTab(nextTab);
+            if (nextTab === 'audit' && auditResult === null && !auditInFlightRef.current) {
+              void executeAuditQuery(activeAuditQuery, undefined, [undefined]);
+            }
             if (
               nextTab === 'history' &&
               status.storage &&
@@ -639,6 +812,9 @@ export function App() {
             </Tabs.Tab>
             <Tabs.Tab value="mcp" className="chmcp-tab">
               {t('tabMcp')}
+            </Tabs.Tab>
+            <Tabs.Tab value="audit" className="chmcp-tab">
+              {t('tabAudit')}
             </Tabs.Tab>
             <Tabs.Tab value="history" className="chmcp-tab">
               {t('tabHistory')}
@@ -778,6 +954,71 @@ export function App() {
                   setLeases(await api.getLeases());
                 })
               }
+              onViewAuditForLease={handleViewAuditForLease}
+            />
+          </Tabs.Panel>
+
+          <Tabs.Panel value="audit">
+            <AuditTab
+              result={auditResult}
+              leases={leases}
+              activeQuery={activeAuditQuery}
+              inspectedEvent={inspectedAuditEvent}
+              canPrevPage={auditCursorStack.length > 1}
+              busy={busy}
+              t={t}
+              onQuery={(query) => {
+                setInspectedAuditEvent(null);
+                void executeAuditQuery(query, undefined, [undefined]);
+              }}
+              onPrevPage={() => {
+                if (auditCursorStack.length <= 1) return;
+                const nextStack = auditCursorStack.slice(0, -1);
+                setInspectedAuditEvent(null);
+                void executeAuditQuery(activeAuditQuery, nextStack[nextStack.length - 1], nextStack);
+              }}
+              onNextPage={() => {
+                if (!auditResult?.nextCursor) return;
+                const nextCursor = auditResult.nextCursor;
+                setInspectedAuditEvent(null);
+                void executeAuditQuery(activeAuditQuery, nextCursor, [...auditCursorStack, nextCursor]);
+              }}
+              onSelectEvent={setInspectedAuditEvent}
+              onChangeLogLevel={(nextLevel: AuditLogLevel) => {
+                const auditEpoch = ++auditEpochRef.current;
+                void runAction(async (isCurrentSession) => {
+                  await api.setAuditConfig(nextLevel);
+                  const req: AuditQuery = { ...activeAuditQuery };
+                  delete req.cursor;
+                  const refreshed = await api.queryAudit(req);
+                  if (!isCurrentSession() || auditEpoch !== auditEpochRef.current) return;
+                  setAuditCursorStack([undefined]);
+                  setAuditResult(refreshed);
+                  setLastUpdatedAtMs(Date.now());
+                  setNotice({
+                    text: `${t('auditLevelSavedNotice')}: ${nextLevel}`,
+                    tone: 'info',
+                  });
+                });
+              }}
+              onClearAudit={() => {
+                const auditEpoch = ++auditEpochRef.current;
+                void runAction(async (isCurrentSession) => {
+                  const res = await api.clearAudit();
+                  if (!isCurrentSession() || auditEpoch !== auditEpochRef.current) return;
+                  setInspectedAuditEvent(null);
+                  setAuditCursorStack([undefined]);
+                  setAuditResult({
+                    events: [],
+                    hasMore: false,
+                    config: { logLevel: res.status.logLevel },
+                    status: res.status,
+                  });
+                  setLastUpdatedAtMs(Date.now());
+                  setNotice({ text: t('auditClearedNotice'), tone: 'info' });
+                });
+              }}
+              onInspectHistoryId={handleInspectHistoryId}
             />
           </Tabs.Panel>
 
