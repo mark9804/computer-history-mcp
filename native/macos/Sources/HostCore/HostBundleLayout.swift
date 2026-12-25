@@ -34,6 +34,8 @@ public struct HostLaunchOptions: Sendable, Equatable {
     public let dataDir: String
     public let debugTrace: Bool
     public let launchedByAgent: Bool
+    public let hasExplicitPort: Bool
+    public let hasExplicitDataDir: Bool
     public let mode: HostLaunchMode
 
     public init(
@@ -41,13 +43,39 @@ public struct HostLaunchOptions: Sendable, Equatable {
         dataDir: String,
         debugTrace: Bool,
         launchedByAgent: Bool = false,
+        hasExplicitPort: Bool = false,
+        hasExplicitDataDir: Bool = false,
         mode: HostLaunchMode
     ) {
         self.port = port
         self.dataDir = dataDir
         self.debugTrace = debugTrace
         self.launchedByAgent = launchedByAgent
+        self.hasExplicitPort = hasExplicitPort
+        self.hasExplicitDataDir = hasExplicitDataDir
         self.mode = mode
+    }
+
+    public func hydratingInstalledAgentDefaults(_ installed: InstalledLaunchAgentOptions?) -> HostLaunchOptions {
+        guard !launchedByAgent, let installed else {
+            return self
+        }
+        // When the caller explicitly targets a different data directory (e.g. an isolated
+        // test/debug instance), never inherit the production LaunchAgent port or trace flag.
+        if hasExplicitDataDir,
+           let installedDataDir = installed.dataDir,
+           installedDataDir != dataDir {
+            return self
+        }
+        return HostLaunchOptions(
+            port: hasExplicitPort ? port : (installed.port ?? port),
+            dataDir: hasExplicitDataDir ? dataDir : (installed.dataDir ?? dataDir),
+            debugTrace: debugTrace || installed.debugTrace,
+            launchedByAgent: launchedByAgent,
+            hasExplicitPort: hasExplicitPort,
+            hasExplicitDataDir: hasExplicitDataDir,
+            mode: mode
+        )
     }
 
     public static func defaultDataDir(environment: [String: String], homeDirectory: String) -> String {
@@ -68,9 +96,13 @@ public struct HostLaunchOptions: Sendable, Equatable {
         homeDirectory: String = NSHomeDirectory()
     ) throws -> HostLaunchOptions {
         var port = Self.defaultPort
+        let envDataDirOverride = environment["COMPUTER_HISTORY_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasEnvDataDir = envDataDirOverride != nil && !(envDataDirOverride?.isEmpty ?? true)
         var dataDir = Self.defaultDataDir(environment: environment, homeDirectory: homeDirectory)
         var debugTrace = false
         var launchedByAgent = false
+        var hasExplicitPort = false
+        var hasExplicitDataDir = hasEnvDataDir
         var mode: HostLaunchMode = .runApp
 
         var index = 1
@@ -92,6 +124,7 @@ public struct HostLaunchOptions: Sendable, Equatable {
                     throw HostLaunchError.invalidPort(rawPort)
                 }
                 port = UInt16(parsed)
+                hasExplicitPort = true
                 index += 2
 
             case "--data-dir":
@@ -103,6 +136,7 @@ public struct HostLaunchOptions: Sendable, Equatable {
                     throw HostLaunchError.invalidArguments("empty value for --data-dir")
                 }
                 dataDir = URL(fileURLWithPath: rawDir).standardizedFileURL.path
+                hasExplicitDataDir = true
                 index += 2
 
             case "--debug-trace":
@@ -142,6 +176,8 @@ public struct HostLaunchOptions: Sendable, Equatable {
             dataDir: dataDir,
             debugTrace: debugTrace,
             launchedByAgent: launchedByAgent,
+            hasExplicitPort: hasExplicitPort,
+            hasExplicitDataDir: hasExplicitDataDir,
             mode: mode
         )
     }
@@ -151,6 +187,8 @@ public struct HostBundlePaths: Sendable, Equatable, Codable {
     public let bundleRoot: String
     public let contentsDir: String
     public let hostExecutablePath: String
+    public let frameworksDir: String
+    public let sparkleFrameworkPath: String
     public let nodeExecutablePath: String
     public let nativeBinDir: String
     public let collectorExecutablePath: String
@@ -166,6 +204,8 @@ public struct HostBundlePaths: Sendable, Equatable, Codable {
         bundleRoot: String,
         contentsDir: String,
         hostExecutablePath: String,
+        frameworksDir: String,
+        sparkleFrameworkPath: String,
         nodeExecutablePath: String,
         nativeBinDir: String,
         collectorExecutablePath: String,
@@ -180,6 +220,8 @@ public struct HostBundlePaths: Sendable, Equatable, Codable {
         self.bundleRoot = bundleRoot
         self.contentsDir = contentsDir
         self.hostExecutablePath = hostExecutablePath
+        self.frameworksDir = frameworksDir
+        self.sparkleFrameworkPath = sparkleFrameworkPath
         self.nodeExecutablePath = nodeExecutablePath
         self.nativeBinDir = nativeBinDir
         self.collectorExecutablePath = collectorExecutablePath
@@ -201,6 +243,8 @@ public struct HostBundlePaths: Sendable, Equatable, Codable {
         let contentsDir = URL(fileURLWithPath: macOSDir).deletingLastPathComponent().path
         let bundleRoot = URL(fileURLWithPath: contentsDir).deletingLastPathComponent().path
 
+        let frameworksDir = (contentsDir as NSString).appendingPathComponent("Frameworks")
+        let sparkleFrameworkPath = (frameworksDir as NSString).appendingPathComponent("Sparkle.framework")
         let helpersDir = (contentsDir as NSString).appendingPathComponent("Helpers")
         let plugInsDir = (contentsDir as NSString).appendingPathComponent("PlugIns")
         let resourcesDir = (contentsDir as NSString).appendingPathComponent("Resources")
@@ -221,6 +265,8 @@ public struct HostBundlePaths: Sendable, Equatable, Codable {
             bundleRoot,
             contentsDir,
             macOSDir,
+            frameworksDir,
+            sparkleFrameworkPath,
             helpersDir,
             plugInsDir,
             resourcesDir,
@@ -242,6 +288,8 @@ public struct HostBundlePaths: Sendable, Equatable, Codable {
             bundleRoot: bundleRoot,
             contentsDir: contentsDir,
             hostExecutablePath: normalizedExe,
+            frameworksDir: frameworksDir,
+            sparkleFrameworkPath: sparkleFrameworkPath,
             nodeExecutablePath: nodeExecutablePath,
             nativeBinDir: helpersDir,
             collectorExecutablePath: collectorExecutablePath,

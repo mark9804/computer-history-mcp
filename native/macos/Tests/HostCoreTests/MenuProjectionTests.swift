@@ -105,6 +105,56 @@ final class MenuProjectionTests: XCTestCase {
         XCTAssertEqual(stopped.badgeState, .idle)
         XCTAssertEqual(stopped.primaryCaptureAction, .start)
         XCTAssertFalse(stopped.canStopCapture)
+        XCTAssertFalse(stopped.canCheckForUpdates)
+        XCTAssertFalse(stopped.hasPendingUpdate)
+        XCTAssertEqual(stopped.updateMenuTitle, "Check for Updates...")
+        XCTAssertNotNil(stopped.updateDisabledReason)
+    }
+
+    func testProjectionsPreserveUpdateStateAcrossNormalPendingAndFaultedStates() {
+        let enabledIdle = MenuProjection.project(
+            workerState: .running,
+            status: ObservedStatus(state: "running", reason: ""),
+            port: 43180,
+            updateState: HostUpdateMenuState(canCheckForUpdates: true)
+        )
+        XCTAssertTrue(enabledIdle.canCheckForUpdates)
+        XCTAssertFalse(enabledIdle.hasPendingUpdate)
+        XCTAssertEqual(enabledIdle.updateMenuTitle, "Check for Updates...")
+        XCTAssertNil(enabledIdle.updateDisabledReason)
+
+        let pendingPlain = MenuProjection.project(
+            workerState: .running,
+            status: ObservedStatus(state: "running", reason: ""),
+            port: 43180,
+            updateState: HostUpdateMenuState(canCheckForUpdates: true, pendingVersion: "0.3.0")
+        )
+        XCTAssertTrue(pendingPlain.canCheckForUpdates)
+        XCTAssertTrue(pendingPlain.hasPendingUpdate)
+        XCTAssertEqual(pendingPlain.updateMenuTitle, "Update Available (v0.3.0)...")
+
+        let pendingPrefixed = MenuProjection.project(
+            workerState: .starting,
+            status: nil,
+            port: 43180,
+            updateState: HostUpdateMenuState(canCheckForUpdates: true, pendingVersion: "v0.3.1")
+        )
+        XCTAssertTrue(pendingPrefixed.canCheckForUpdates)
+        XCTAssertTrue(pendingPrefixed.hasPendingUpdate)
+        XCTAssertEqual(pendingPrefixed.updateMenuTitle, "Update Available (v0.3.1)...")
+
+        // Even if the Node worker crash-loops, the user must still be able to update out of the bug.
+        let faultedWithUpdate = MenuProjection.project(
+            workerState: .faulted,
+            status: nil,
+            port: 43180,
+            updateState: HostUpdateMenuState(canCheckForUpdates: true, pendingVersion: "0.3.2")
+        )
+        XCTAssertEqual(faultedWithUpdate.badgeState, .attention)
+        XCTAssertTrue(faultedWithUpdate.showRestartServer)
+        XCTAssertTrue(faultedWithUpdate.canCheckForUpdates)
+        XCTAssertTrue(faultedWithUpdate.hasPendingUpdate)
+        XCTAssertEqual(faultedWithUpdate.updateMenuTitle, "Update Available (v0.3.2)...")
     }
 
     func testStatusResponseParserPreservesOpaqueActiveScopeJSON() throws {

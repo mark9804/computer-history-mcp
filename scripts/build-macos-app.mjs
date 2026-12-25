@@ -10,6 +10,41 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const BUNDLE_ID = 'com.computer-history.mcp.host';
 const APP_NAME = 'ComputerHistoryHost.app';
 
+export const DEFAULT_SPARKLE_FEED_URL =
+  'https://github.com/mark9804/computer-history-mcp/releases/latest/download/appcast.xml';
+export const DEFAULT_SPARKLE_PUBLIC_ED_KEY = '';
+export const SPARKLE_WEEKLY_CHECK_INTERVAL = 604800;
+
+export function validateSparkleFeedUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    throw new Error('invalid-sparkle-feed-url: must be a non-empty https:// URL');
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`invalid-sparkle-feed-url: ${trimmed}`);
+  }
+  if (parsed.protocol !== 'https:' || !parsed.host) {
+    throw new Error(`invalid-sparkle-feed-url: must use https:// with host (${trimmed})`);
+  }
+  return parsed.href;
+}
+
+export function validateSparklePublicEdKey(rawKey) {
+  const trimmed = String(rawKey || '').trim();
+  if (!trimmed) return '';
+  if (!/^[A-Za-z0-9+/]+=*$/.test(trimmed)) {
+    throw new Error('invalid-sparkle-public-ed-key: expected Base64-encoded 32-byte Ed25519 public key');
+  }
+  const decoded = Buffer.from(trimmed, 'base64');
+  if (decoded.length !== 32 || decoded.toString('base64') !== trimmed) {
+    throw new Error('invalid-sparkle-public-ed-key: expected canonical Base64-encoded 32-byte Ed25519 public key');
+  }
+  return trimmed;
+}
+
 const MACHO_MAGICS = new Set([
   0xfeedface,
   0xcefaedfe,
@@ -148,6 +183,9 @@ export function parseCliArgs(argv) {
   let sign = process.env.COMPUTER_HISTORY_CODESIGN_IDENTITY?.trim() || 'auto';
   let noTimestamp = false;
   let printResultJson = false;
+  let sparkleFeedUrl = process.env.COMPUTER_HISTORY_SPARKLE_FEED_URL?.trim() || DEFAULT_SPARKLE_FEED_URL;
+  let sparklePublicEdKey = process.env.COMPUTER_HISTORY_SPARKLE_PUBLIC_ED_KEY?.trim() || DEFAULT_SPARKLE_PUBLIC_ED_KEY;
+  let buildVersion = process.env.COMPUTER_HISTORY_BUILD_VERSION?.trim() || null;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -168,6 +206,18 @@ export function parseCliArgs(argv) {
       noTimestamp = true;
     } else if (arg === '--print-result-json') {
       printResultJson = true;
+    } else if (arg === '--sparkle-feed-url') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('missing value for --sparkle-feed-url');
+      sparkleFeedUrl = val;
+    } else if (arg === '--sparkle-public-ed-key') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('missing value for --sparkle-public-ed-key');
+      sparklePublicEdKey = val;
+    } else if (arg === '--build-version') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--') || !val.trim()) throw new Error('missing value for --build-version');
+      buildVersion = val.trim();
     } else if (arg === '--help' || arg === '-h') {
       console.log(
         [
@@ -176,6 +226,9 @@ export function parseCliArgs(argv) {
           '  --install                                Atomically install to ~/Applications/ComputerHistoryHost.app',
           '  --sign <auto|ad-hoc|identity>            Code signing mode (default: auto)',
           '  --no-timestamp                           Disable Apple secure timestamping',
+          '  --sparkle-feed-url <https-url>           Override Sparkle appcast SUFeedURL',
+          '  --sparkle-public-ed-key <base64>         Set Sparkle SUPublicEDKey (32-byte Ed25519 Base64)',
+          '  --build-version <version>                Override CFBundleVersion (defaults to package.json version)',
           '  --print-result-json                      Print machine-readable build summary JSON',
         ].join('\n'),
       );
@@ -184,7 +237,16 @@ export function parseCliArgs(argv) {
       throw new Error(`unknown option: ${arg}`);
     }
   }
-  return { outPath, install, sign, noTimestamp, printResultJson };
+  return {
+    outPath,
+    install,
+    sign,
+    noTimestamp,
+    printResultJson,
+    sparkleFeedUrl: validateSparkleFeedUrl(sparkleFeedUrl),
+    sparklePublicEdKey: validateSparklePublicEdKey(sparklePublicEdKey),
+    buildVersion,
+  };
 }
 
 function runTool(file, args, options = {}) {
@@ -256,9 +318,17 @@ function xmlEscape(value) {
     .replaceAll("'", '&apos;');
 }
 
-function buildInfoPlist(version) {
-  const safeVersion = xmlEscape(version);
-  return [
+function buildInfoPlist({
+  shortVersion,
+  buildVersion,
+  sparkleFeedUrl,
+  sparklePublicEdKey,
+  enableAutomaticChecks,
+}) {
+  const safeShortVersion = xmlEscape(shortVersion);
+  const safeBuildVersion = xmlEscape(buildVersion);
+  const safeFeedUrl = xmlEscape(sparkleFeedUrl);
+  const lines = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
     '<plist version="1.0">',
@@ -280,9 +350,9 @@ function buildInfoPlist(version) {
     '  <key>CFBundlePackageType</key>',
     '  <string>APPL</string>',
     '  <key>CFBundleShortVersionString</key>',
-    `  <string>${safeVersion}</string>`,
+    `  <string>${safeShortVersion}</string>`,
     '  <key>CFBundleVersion</key>',
-    `  <string>${safeVersion}</string>`,
+    `  <string>${safeBuildVersion}</string>`,
     '  <key>LSMinimumSystemVersion</key>',
     '  <string>15.0</string>',
     '  <key>LSUIElement</key>',
@@ -291,10 +361,297 @@ function buildInfoPlist(version) {
     '  <true/>',
     '  <key>NSAppleEventsUsageDescription</key>',
     '  <string>Computer History inspects browser tabs only when browser capture is explicitly enabled to avoid private browsing windows.</string>',
+    '  <key>SUFeedURL</key>',
+    `  <string>${safeFeedUrl}</string>`,
+  ];
+  if (sparklePublicEdKey) {
+    lines.push('  <key>SUPublicEDKey</key>', `  <string>${xmlEscape(sparklePublicEdKey)}</string>`);
+  }
+  lines.push(
+    '  <key>SUEnableAutomaticChecks</key>',
+    enableAutomaticChecks ? '  <true/>' : '  <false/>',
+    '  <key>SUScheduledCheckInterval</key>',
+    `  <integer>${SPARKLE_WEEKLY_CHECK_INTERVAL}</integer>`,
+    '  <key>SUAutomaticallyUpdate</key>',
+    '  <false/>',
+    '  <key>SUAllowsAutomaticUpdates</key>',
+    '  <false/>',
     '</dict>',
     '</plist>',
     '',
-  ].join('\n');
+  );
+  return lines.join('\n');
+}
+
+async function findBuildRootFromBinDir(macosPackageDir, swiftBinDir) {
+  if (swiftBinDir) {
+    let cursor = resolve(swiftBinDir);
+    for (let depth = 0; depth < 6; depth++) {
+      try {
+        const st = await lstat(join(cursor, 'workspace-state.json'));
+        if (st.isFile() && !st.isSymbolicLink()) {
+          return cursor;
+        }
+      } catch {
+        // Keep climbing toward SwiftPM build root.
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  }
+  return join(macosPackageDir, '.build');
+}
+
+async function resolveSparkleSliceFromXcframework(xcframeworkDir) {
+  const sparkleRoot = dirname(xcframeworkDir);
+  const slices = await readdir(xcframeworkDir, { withFileTypes: true });
+  const macSlices = [];
+  for (const slice of slices) {
+    if (!slice.isDirectory() || slice.isSymbolicLink() || !slice.name.startsWith('macos')) {
+      continue;
+    }
+    const frameworkDir = join(xcframeworkDir, slice.name, 'Sparkle.framework');
+    try {
+      const st = await lstat(frameworkDir);
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        macSlices.push(frameworkDir);
+      }
+    } catch {
+      continue;
+    }
+  }
+  if (macSlices.length !== 1) {
+    throw new Error(`expected exactly 1 macOS Sparkle.framework slice in ${xcframeworkDir}, found ${macSlices.length}`);
+  }
+  const licensePath = join(sparkleRoot, 'LICENSE');
+  const licStat = await lstat(licensePath).catch(() => null);
+  if (!licStat || !licStat.isFile() || licStat.isSymbolicLink()) {
+    throw new Error(`missing-sparkle-license: expected regular LICENSE file at ${licensePath}`);
+  }
+  return { frameworkSource: macSlices[0], licensePath };
+}
+
+async function resolveSparkleArtifacts(macosPackageDir, swiftBinDir) {
+  const buildRoot = await findBuildRootFromBinDir(macosPackageDir, swiftBinDir);
+
+  // Prefer SwiftPM's authoritative workspace-state.json artifact table (immune to stale CI cache dirs
+  // and custom SWIFT_BUILD_PATH locations), falling back to artifacts directory scan only if absent.
+  try {
+    const stateRaw = await readFile(join(buildRoot, 'workspace-state.json'), 'utf8');
+    const state = JSON.parse(stateRaw);
+    const artifacts = state?.object?.artifacts;
+    if (Array.isArray(artifacts)) {
+      const sparkleArtifact = artifacts.find(
+        (entry) => entry && entry.targetName === 'Sparkle' && typeof entry.path === 'string',
+      );
+      if (sparkleArtifact) {
+        return await resolveSparkleSliceFromXcframework(sparkleArtifact.path);
+      }
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') {
+      throw error;
+    }
+  }
+
+  const artifactsRoot = join(buildRoot, 'artifacts');
+  const matches = [];
+  for (const pkgEntry of await readdir(artifactsRoot, { withFileTypes: true })) {
+    if (!pkgEntry.isDirectory() || pkgEntry.isSymbolicLink() || pkgEntry.name === 'extract') {
+      continue;
+    }
+    const xcframeworkDir = join(artifactsRoot, pkgEntry.name, 'Sparkle', 'Sparkle.xcframework');
+    try {
+      const st = await lstat(xcframeworkDir);
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        matches.push(await resolveSparkleSliceFromXcframework(xcframeworkDir));
+      }
+    } catch {
+      continue;
+    }
+  }
+  if (matches.length !== 1) {
+    throw new Error(`expected exactly 1 Sparkle.framework slice under ${artifactsRoot}, found ${matches.length}`);
+  }
+  return matches[0];
+}
+
+async function stripGroupWorldWriteBitsRecursively(rootDir) {
+  async function visit(current) {
+    const st = await lstat(current);
+    if (st.isSymbolicLink()) return;
+    const sanitizedMode = st.mode & ~0o022 & 0o7777;
+    if (sanitizedMode !== (st.mode & 0o7777)) {
+      await chmod(current, sanitizedMode);
+    }
+    if (st.isDirectory()) {
+      for (const entry of await readdir(current, { withFileTypes: true })) {
+        await visit(join(current, entry.name));
+      }
+    }
+  }
+  await visit(rootDir);
+}
+
+async function signSparkleFrameworkInsideOut(sparkleFrameworkDir, plan) {
+  const versionsB = join(sparkleFrameworkDir, 'Versions', 'B');
+  const mainFrameworkBinary = join(versionsB, 'Sparkle');
+
+  // 1. Sign standalone Mach-O helpers inside Versions/B (such as Autoupdate) without --identifier
+  // or --entitlements so Autoupdate's upstream ad-hoc application-identifier entitlement is stripped
+  // cleanly while XPC/app bundles below derive identifiers from their own Info.plist files.
+  for (const searchDir of [versionsB, join(versionsB, 'Resources')]) {
+    let entries = [];
+    try {
+      entries = await readdir(searchDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isSymbolicLink() || !entry.isFile()) continue;
+      const fullPath = join(searchDir, entry.name);
+      if (fullPath === mainFrameworkBinary) continue;
+      if (await isMachOFile(fullPath)) {
+        codesignBinary(fullPath, plan, { identifier: undefined, entitlementsPath: undefined });
+      }
+    }
+  }
+
+  // 2. Sign nested XPC services (Downloader.xpc, Installer.xpc).
+  const xpcDir = join(versionsB, 'XPCServices');
+  try {
+    const xpcEntries = await readdir(xpcDir, { withFileTypes: true });
+    for (const entry of xpcEntries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isSymbolicLink() || !entry.isDirectory() || !entry.name.endsWith('.xpc')) continue;
+      codesignBinary(join(xpcDir, entry.name), plan, { identifier: undefined, entitlementsPath: undefined });
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+
+  // 3. Sign nested helper apps (Updater.app).
+  for (const searchDir of [versionsB, join(versionsB, 'Resources')]) {
+    let entries = [];
+    try {
+      entries = await readdir(searchDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isSymbolicLink() || !entry.isDirectory() || !entry.name.endsWith('.app')) continue;
+      codesignBinary(join(searchDir, entry.name), plan, { identifier: undefined, entitlementsPath: undefined });
+    }
+  }
+
+  // 4. Sign the framework bundle itself.
+  codesignBinary(sparkleFrameworkDir, plan, { identifier: undefined, entitlementsPath: undefined });
+}
+
+function inspectCodesignDetails(targetPath) {
+  const res = spawnSync('/usr/bin/codesign', ['-dvv', targetPath], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  if (res.status !== 0) {
+    throw new Error(`codesign-inspect-failed: ${targetPath} (${res.stderr || res.stdout})`);
+  }
+  return `${res.stdout || ''}\n${res.stderr || ''}`;
+}
+
+async function verifySparkleFramework(appPath, sparkleFrameworkDir, plan) {
+  const frameworksDir = dirname(sparkleFrameworkDir);
+  for (const dir of [frameworksDir, sparkleFrameworkDir]) {
+    const st = await lstat(dir);
+    if (st.isSymbolicLink() || !st.isDirectory() || (st.mode & 0o022) !== 0) {
+      throw new Error(`unsafe-framework-dir: ${dir}`);
+    }
+  }
+
+  const realFrameworkRoot = await realpath(sparkleFrameworkDir);
+  async function visit(current) {
+    for (const entry of await readdir(current, { withFileTypes: true })) {
+      const fullPath = join(current, entry.name);
+      if (entry.isSymbolicLink()) {
+        const resolvedTarget = await realpath(fullPath);
+        if (resolvedTarget !== realFrameworkRoot && !resolvedTarget.startsWith(`${realFrameworkRoot}/`)) {
+          throw new Error(`symlink-escapes-framework: ${fullPath} -> ${resolvedTarget}`);
+        }
+        continue;
+      }
+      const st = await lstat(fullPath);
+      if ((st.mode & 0o022) !== 0) {
+        throw new Error(`unsafe-framework-permissions: ${fullPath}`);
+      }
+      if (entry.isDirectory()) {
+        await visit(fullPath);
+      }
+    }
+  }
+  await visit(sparkleFrameworkDir);
+
+  const versionsB = join(sparkleFrameworkDir, 'Versions', 'B');
+  const autoupdateBin = join(versionsB, 'Autoupdate');
+  const updaterApp = join(versionsB, 'Updater.app');
+  const downloaderXpc = join(versionsB, 'XPCServices', 'Downloader.xpc');
+  const installerXpc = join(versionsB, 'XPCServices', 'Installer.xpc');
+
+  for (const requiredBin of [
+    join(versionsB, 'Sparkle'),
+    autoupdateBin,
+    join(updaterApp, 'Contents', 'MacOS', 'Updater'),
+    join(downloaderXpc, 'Contents', 'MacOS', 'Downloader'),
+    join(installerXpc, 'Contents', 'MacOS', 'Installer'),
+  ]) {
+    if (!(await isMachOFile(requiredBin))) {
+      throw new Error(`missing-or-invalid-sparkle-binary: ${requiredBin}`);
+    }
+  }
+
+  runTool('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=2', sparkleFrameworkDir]);
+
+  // Confirm Autoupdate does not retain Sparkle's upstream ad-hoc application-identifier entitlement.
+  const autoupdateEntitlements = spawnSync('/usr/bin/codesign', ['-d', '--entitlements', '-', '--xml', autoupdateBin], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  if (autoupdateEntitlements.status === 0 && autoupdateEntitlements.stdout.includes('com.apple.application-identifier')) {
+    throw new Error(`sparkle-autoupdate-unexpected-application-identifier: ${autoupdateBin}`);
+  }
+
+  if (plan.mode === 'certificate') {
+    const outerDetails = inspectCodesignDetails(appPath);
+    const outerTeamMatch = /^TeamIdentifier=([^\r\n]+)$/m.exec(outerDetails);
+    const expectedTeam = outerTeamMatch ? outerTeamMatch[1].trim() : null;
+    if (!expectedTeam || expectedTeam === 'not set') {
+      throw new Error(`outer-app-missing-team-identifier: ${appPath}`);
+    }
+    for (const target of [autoupdateBin, downloaderXpc, installerXpc, updaterApp, sparkleFrameworkDir]) {
+      const details = inspectCodesignDetails(target);
+      if (!/^CodeDirectory\b.*\bflags=.*\(runtime\)/m.test(details)) {
+        throw new Error(`sparkle-component-missing-hardened-runtime: ${target}`);
+      }
+      const teamMatch = /^TeamIdentifier=([^\r\n]+)$/m.exec(details);
+      if (!teamMatch || teamMatch[1].trim() !== expectedTeam) {
+        throw new Error(`sparkle-component-team-mismatch: ${target}`);
+      }
+      if (plan.useTimestamp && !/^Timestamp=/m.test(details)) {
+        throw new Error(`sparkle-component-missing-timestamp: ${target}`);
+      }
+    }
+  }
+
+  const hostExe = join(appPath, 'Contents', 'MacOS', 'ComputerHistoryHost');
+  const linkedLibs = runTool('/usr/bin/otool', ['-L', hostExe]);
+  if (!linkedLibs.includes('@rpath/Sparkle.framework/Versions/B/Sparkle')) {
+    throw new Error('host-missing-sparkle-link: expected @rpath/Sparkle.framework/Versions/B/Sparkle');
+  }
+  const loadCommands = runTool('/usr/bin/otool', ['-l', hostExe]);
+  if (!loadCommands.includes('@executable_path/../Frameworks')) {
+    throw new Error('host-missing-frameworks-rpath: expected @executable_path/../Frameworks');
+  }
 }
 
 function buildNodeEntitlementsPlist() {
@@ -342,7 +699,7 @@ function codesignBinary(targetPath, plan, { identifier, entitlementsPath }) {
   runTool('/usr/bin/codesign', args);
 }
 
-async function verifyBundleContents(appPath, stageRoot) {
+async function verifyBundleContents(appPath, stageRoot, signingPlan) {
   runTool('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=2', appPath]);
 
   const contentsDir = join(appPath, 'Contents');
@@ -367,10 +724,14 @@ async function verifyBundleContents(appPath, stageRoot) {
     }
   }
 
+  await verifySparkleFramework(appPath, join(contentsDir, 'Frameworks', 'Sparkle.framework'), signingPlan);
+
   const hostExe = join(contentsDir, 'MacOS', 'ComputerHistoryHost');
   const layoutOut = runTool(hostExe, ['--print-layout']);
   const layout = JSON.parse(layoutOut);
   assert.equal(layout.bundleRoot, appPath);
+  assert.equal(layout.frameworksDir, join(contentsDir, 'Frameworks'));
+  assert.equal(layout.sparkleFrameworkPath, join(contentsDir, 'Frameworks', 'Sparkle.framework'));
   assert.equal(layout.nodeExecutablePath, join(contentsDir, 'Helpers', 'node'));
   assert.equal(layout.nativeBinDir, join(contentsDir, 'Helpers'));
   assert.equal(layout.nativeManifestDir, join(contentsDir, 'Resources', 'manifests'));
@@ -476,6 +837,7 @@ export async function buildMacosApp(rawArgs = process.argv.slice(2)) {
     const stagedApp = join(stageRoot, APP_NAME);
     const contentsDir = join(stagedApp, 'Contents');
     const macOSDir = join(contentsDir, 'MacOS');
+    const frameworksDir = join(contentsDir, 'Frameworks');
     const helpersDir = join(contentsDir, 'Helpers');
     const plugInsDir = join(contentsDir, 'PlugIns');
     const resourcesDir = join(contentsDir, 'Resources');
@@ -483,7 +845,7 @@ export async function buildMacosApp(rawArgs = process.argv.slice(2)) {
     const runtimeRoot = join(resourcesDir, 'runtime');
     const runtimeDist = join(runtimeRoot, 'dist');
 
-    for (const dir of [stagedApp, contentsDir, macOSDir, helpersDir, plugInsDir, resourcesDir, manifestsDir, runtimeRoot, runtimeDist]) {
+    for (const dir of [stagedApp, contentsDir, macOSDir, frameworksDir, helpersDir, plugInsDir, resourcesDir, manifestsDir, runtimeRoot, runtimeDist]) {
       await mkdir(dir, { recursive: true, mode: 0o755 });
       await chmod(dir, 0o755);
     }
@@ -552,6 +914,20 @@ export async function buildMacosApp(rawArgs = process.argv.slice(2)) {
     await chmod(stagedCollector, 0o755);
     await chmod(stagedKeyStore, 0o755);
 
+    // 5b. Embed Sparkle.framework via ditto BEFORE executing stagedHostExe (--render-iconset)
+    // so @executable_path/../Frameworks/Sparkle.framework resolves at build time.
+    const sparkleArtifacts = await resolveSparkleArtifacts(join(ROOT, 'native', 'macos'), swiftBinDir);
+    const stagedSparkleFramework = join(frameworksDir, 'Sparkle.framework');
+    runTool('/usr/bin/ditto', [sparkleArtifacts.frameworkSource, stagedSparkleFramework]);
+    await stripGroupWorldWriteBitsRecursively(stagedSparkleFramework);
+    const existingNotices = await readFile(join(runtimeRoot, 'THIRD_PARTY_NOTICES.txt'), 'utf8');
+    const sparkleLicense = (await readFile(sparkleArtifacts.licensePath, 'utf8')).trim();
+    await writeFile(
+      join(runtimeRoot, 'THIRD_PARTY_NOTICES.txt'),
+      `${existingNotices.trimEnd()}\n\n================================================================================\nSparkle (https://sparkle-project.org)\n================================================================================\n\n${sparkleLicense}\n`,
+      { encoding: 'utf8', mode: 0o644 },
+    );
+
     // 6. Bundle self-contained Node runtime and verify it links only Apple system libraries.
     const realNodePath = await realpath(process.execPath);
     const stagedNode = join(helpersDir, 'node');
@@ -574,7 +950,19 @@ export async function buildMacosApp(rawArgs = process.argv.slice(2)) {
 
     // 8. Write and lint Info.plist.
     const infoPlistPath = join(contentsDir, 'Info.plist');
-    await writeFile(infoPlistPath, buildInfoPlist(pkgJson.version), { encoding: 'utf8', mode: 0o644 });
+    const buildVersion = args.buildVersion || pkgJson.version;
+    const enableAutomaticChecks = signingPlan.mode === 'certificate' && Boolean(args.sparklePublicEdKey);
+    await writeFile(
+      infoPlistPath,
+      buildInfoPlist({
+        shortVersion: pkgJson.version,
+        buildVersion,
+        sparkleFeedUrl: args.sparkleFeedUrl,
+        sparklePublicEdKey: args.sparklePublicEdKey,
+        enableAutomaticChecks,
+      }),
+      { encoding: 'utf8', mode: 0o644 },
+    );
     await chmod(infoPlistPath, 0o644);
     runTool('/usr/bin/plutil', ['-lint', infoPlistPath]);
 
@@ -586,6 +974,8 @@ export async function buildMacosApp(rawArgs = process.argv.slice(2)) {
     const emptyEntitlementsPath = join(stageRoot, 'empty-entitlements.plist');
     await writeFile(nodeEntitlementsPath, buildNodeEntitlementsPlist(), { encoding: 'utf8', mode: 0o600 });
     await writeFile(emptyEntitlementsPath, buildEmptyEntitlementsPlist(), { encoding: 'utf8', mode: 0o600 });
+
+    await signSparkleFrameworkInsideOut(stagedSparkleFramework, signingPlan);
 
     codesignBinary(stagedLockAddon, signingPlan, {
       identifier: 'com.computer-history.mcp.storage-lock',
@@ -635,7 +1025,7 @@ export async function buildMacosApp(rawArgs = process.argv.slice(2)) {
     });
 
     // 13. Run full built-in bundle verification before moving out of staging.
-    const verification = await verifyBundleContents(stagedApp, stageRoot);
+    const verification = await verifyBundleContents(stagedApp, stageRoot, signingPlan);
 
     const targets = [];
     if (args.outPath) {

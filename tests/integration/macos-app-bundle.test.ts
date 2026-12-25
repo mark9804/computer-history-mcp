@@ -1,18 +1,25 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { lstat, mkdtemp, open, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 interface MacosAppBuildModule {
+  DEFAULT_SPARKLE_FEED_URL: string;
+  SPARKLE_WEEKLY_CHECK_INTERVAL: number;
+  validateSparkleFeedUrl(rawUrl: string): string;
+  validateSparklePublicEdKey(rawKey: string): string;
   parseCliArgs(argv: string[]): {
     outPath: string | null;
     install: boolean;
     sign: string;
     noTimestamp: boolean;
     printResultJson: boolean;
+    sparkleFeedUrl: string;
+    sparklePublicEdKey: string;
+    buildVersion: string | null;
   };
   parseCodeSigningIdentities(stdout: string): Array<{ sha1: string; name: string }>;
   selectAutoSigningIdentity(stdout: string): {
@@ -28,23 +35,58 @@ interface MacosAppBuildModule {
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const onlyMac = { skip: process.platform !== 'darwin' };
 
-test('parseCliArgs tolerates pnpm-forwarded -- separator while still validating option values', async () => {
-  const { parseCliArgs } = (await import(
+test('parseCliArgs tolerates pnpm-forwarded -- separator while still validating Sparkle and option values', async () => {
+  const {
+    DEFAULT_SPARKLE_FEED_URL,
+    parseCliArgs,
+    validateSparkleFeedUrl,
+    validateSparklePublicEdKey,
+  } = (await import(
     pathToFileURL(join(ROOT, 'scripts/build-macos-app.mjs')).href,
   )) as MacosAppBuildModule;
 
-  const withSeparator = parseCliArgs(['--', '--install', '--no-timestamp', '--sign', 'ad-hoc']);
+  const syntheticEdKey = Buffer.alloc(32, 0x11).toString('base64');
+  const withSeparator = parseCliArgs([
+    '--',
+    '--install',
+    '--no-timestamp',
+    '--sign',
+    'ad-hoc',
+    '--sparkle-feed-url',
+    'https://updates.example.com/appcast.xml',
+    '--sparkle-public-ed-key',
+    syntheticEdKey,
+    '--build-version',
+    '42',
+  ]);
   assert.equal(withSeparator.install, true);
   assert.equal(withSeparator.noTimestamp, true);
   assert.equal(withSeparator.sign, 'ad-hoc');
   assert.equal(withSeparator.outPath, null);
+  assert.equal(withSeparator.sparkleFeedUrl, 'https://updates.example.com/appcast.xml');
+  assert.equal(withSeparator.sparklePublicEdKey, syntheticEdKey);
+  assert.equal(withSeparator.buildVersion, '42');
 
   const direct = parseCliArgs(['--install']);
   assert.equal(direct.install, true);
   assert.equal(direct.noTimestamp, false);
+  assert.equal(direct.sparkleFeedUrl, DEFAULT_SPARKLE_FEED_URL);
+  assert.equal(direct.sparklePublicEdKey, '');
+  assert.equal(direct.buildVersion, null);
+
+  assert.equal(validateSparkleFeedUrl(DEFAULT_SPARKLE_FEED_URL), DEFAULT_SPARKLE_FEED_URL);
+  assert.equal(validateSparklePublicEdKey(''), '');
+  assert.equal(validateSparklePublicEdKey(syntheticEdKey), syntheticEdKey);
+  assert.throws(() => validateSparkleFeedUrl('http://insecure.example.com/appcast.xml'), /https/);
+  assert.throws(() => validateSparklePublicEdKey('not-valid-key'), /32-byte Ed25519/);
+  assert.throws(() => validateSparklePublicEdKey(Buffer.alloc(16, 1).toString('base64')), /32-byte Ed25519/);
 
   assert.throws(() => parseCliArgs(['--out', '--']), /missing value for --out/);
   assert.throws(() => parseCliArgs(['--sign', '--']), /missing value for --sign/);
+  assert.throws(() => parseCliArgs(['--sparkle-feed-url', '--']), /missing value for --sparkle-feed-url/);
+  assert.throws(() => parseCliArgs(['--sparkle-public-ed-key', '--']), /missing value for --sparkle-public-ed-key/);
+  assert.throws(() => parseCliArgs(['--build-version', '--']), /missing value for --build-version/);
+  assert.throws(() => parseCliArgs(['--build-version', '   ']), /missing value for --build-version/);
   assert.throws(() => parseCliArgs(['--', '--bogus-flag']), /unknown option: --bogus-flag/);
 });
 
@@ -135,6 +177,8 @@ test(
     }
 
     const appOut = join(workDir, 'ComputerHistoryHost.app');
+    const syntheticEdKey = Buffer.alloc(32, 0x33).toString('base64');
+    const customFeedUrl = 'https://github.com/mark9804/computer-history-mcp/releases/latest/download/appcast.xml';
     const buildRes = spawnSync(
       process.execPath,
       [
@@ -144,6 +188,12 @@ test(
         '--sign',
         'ad-hoc',
         '--no-timestamp',
+        '--sparkle-feed-url',
+        customFeedUrl,
+        '--sparkle-public-ed-key',
+        syntheticEdKey,
+        '--build-version',
+        '20261226',
         '--print-result-json',
       ],
       { cwd: ROOT, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
@@ -173,7 +223,7 @@ test(
     });
     assert.equal(verifySig.status, 0, verifySig.stderr || verifySig.stdout);
 
-    // Verify Info.plist keys via plutil.
+    // Verify Info.plist keys via plutil (including Sparkle 2 feed & policy keys).
     const plistJsonRes = spawnSync(
       '/usr/bin/plutil',
       ['-convert', 'json', '-o', '-', join(appOut, 'Contents', 'Info.plist')],
@@ -185,6 +235,50 @@ test(
     assert.equal(infoPlist.LSUIElement, true);
     assert.equal(infoPlist.LSMinimumSystemVersion, '15.0');
     assert.equal(infoPlist.CFBundleExecutable, 'ComputerHistoryHost');
+    assert.equal(infoPlist.SUFeedURL, customFeedUrl);
+    assert.equal(infoPlist.SUPublicEDKey, syntheticEdKey);
+    assert.equal(infoPlist.CFBundleVersion, '20261226');
+    assert.equal(infoPlist.SUScheduledCheckInterval, 604800);
+    assert.equal(infoPlist.SUAutomaticallyUpdate, false);
+    assert.equal(infoPlist.SUAllowsAutomaticUpdates, false);
+    assert.equal(infoPlist.SUEnableAutomaticChecks, false, 'ad-hoc dev build must keep SUEnableAutomaticChecks=false even when SUPublicEDKey is supplied');
+
+    // Verify embedded Sparkle.framework, all 5 nested components, stripped Autoupdate entitlement,
+    // deep signature, rpath linkage, and third-party license notice.
+    const sparkleFrameworkDir = join(appOut, 'Contents', 'Frameworks', 'Sparkle.framework');
+    const sparkleVersionsB = join(sparkleFrameworkDir, 'Versions', 'B');
+    assert.equal((await lstat(sparkleFrameworkDir)).isDirectory(), true);
+    for (const signedTarget of [
+      sparkleFrameworkDir,
+      join(sparkleVersionsB, 'Autoupdate'),
+      join(sparkleVersionsB, 'Updater.app'),
+      join(sparkleVersionsB, 'XPCServices', 'Downloader.xpc'),
+      join(sparkleVersionsB, 'XPCServices', 'Installer.xpc'),
+    ]) {
+      const verifyTarget = spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=2', signedTarget], {
+        encoding: 'utf8',
+      });
+      assert.equal(verifyTarget.status, 0, `${signedTarget}: ${verifyTarget.stderr || verifyTarget.stdout}`);
+    }
+    const autoupdateEnt = spawnSync(
+      '/usr/bin/codesign',
+      ['-d', '--entitlements', '-', '--xml', join(sparkleVersionsB, 'Autoupdate')],
+      { encoding: 'utf8' },
+    );
+    assert.equal(
+      autoupdateEnt.stdout.includes('com.apple.application-identifier'),
+      false,
+      'Autoupdate must strip upstream ad-hoc com.apple.application-identifier entitlement',
+    );
+    const otoolHost = spawnSync(
+      '/usr/bin/otool',
+      ['-L', join(appOut, 'Contents', 'MacOS', 'ComputerHistoryHost')],
+      { encoding: 'utf8' },
+    );
+    assert.equal(otoolHost.status, 0, otoolHost.stderr);
+    assert.match(otoolHost.stdout, /@rpath\/Sparkle\.framework\/Versions\/B\/Sparkle/);
+    const notices = await readFile(join(appOut, 'Contents', 'Resources', 'runtime', 'THIRD_PARTY_NOTICES.txt'), 'utf8');
+    assert.match(notices, /Sparkle/);
 
     // Verify AppIcon.icns starts with the Apple ICNS magic bytes ('icns' = 0x69636e73).
     const icnsPath = join(appOut, 'Contents', 'Resources', 'AppIcon.icns');
