@@ -1,4 +1,10 @@
 import type {
+  AuditConfig,
+  AuditLogLevel,
+  AuditQuery,
+  AuditQueryResult,
+  AuditReadResult,
+  AuditStoreStatus,
   CaptureStartOptions,
   ClientLease,
   CreateLeaseRequest,
@@ -101,4 +107,10 @@ export const api = {
   getHistoryLayout: (req: HistoryLayoutRequest) => request<HistoryLayoutResult>('/api/history/layout', 'POST', req),
   forgetHistory: (req: HistoryForgetRequest) => request<HistoryForgetResult>('/api/history/forget', 'POST', req),
   openSource: (req: OpenSourceRequest) => request<OpenSourceResult>('/api/source/open', 'POST', req),
+  getAuditConfig: () => request<{ config: AuditConfig; status: AuditStoreStatus }>('/api/audit/config'),
+  setAuditConfig: (logLevel: AuditLogLevel) =>
+    request<{ config: AuditConfig; status: AuditStoreStatus }>('/api/audit/config', 'POST', { logLevel }),
+  queryAudit: (query: AuditQuery) => request<AuditQueryResult>('/api/audit/query', 'POST', query),
+  readAudit: (id: string) => request<AuditReadResult>('/api/audit/read', 'POST', { id }),
+  clearAudit: () => request<{ cleared: true; status: AuditStoreStatus }>('/api/audit/clear', 'POST', {}),
 };

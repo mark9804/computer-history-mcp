@@ -26,6 +26,7 @@
   --chmcp-seg-active-fg: #cc5120;
   --chmcp-badge-brand-fg: #cc5120;
   --chmcp-badge-warn-fg: #a26d0a;
+  --chmcp-badge-danger-fg: #cb2634;
   --chmcp-role-input: #0d6b63;
   --chmcp-role-action: #1d4ed8;
   --chmcp-role-text: #a26d0a;
@@ -61,6 +62,7 @@
     --chmcp-seg-active-fg: #f9925a;
     --chmcp-badge-brand-fg: #f9925a;
     --chmcp-badge-warn-fg: #f9cc44;
+    --chmcp-badge-danger-fg: #fbaca3;
     --chmcp-role-input: #2dd4bf;
     --chmcp-role-action: #60a5fa;
     --chmcp-role-text: #f9cc44;
@@ -779,6 +781,38 @@ code, pre, .chmcp-mono {
   border-color: color-mix(in srgb, var(--chmcp-warn) 50%, var(--chmcp-border));
   color: var(--chmcp-badge-warn-fg);
   background: var(--chmcp-warn-soft);
+}
+
+.chmcp-badge--danger {
+  border-color: color-mix(in srgb, var(--chmcp-danger) 45%, var(--chmcp-border));
+  color: var(--chmcp-badge-danger-fg);
+  background: var(--chmcp-danger-soft);
+}
+
+.chmcp-audit-id-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--chmcp-border);
+  background: var(--chmcp-surface-2);
+  color: var(--chmcp-text);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.chmcp-audit-id-pill:hover:not(:disabled) {
+  border-color: var(--chmcp-brand-border);
+  background: var(--chmcp-brand-soft);
+  color: var(--chmcp-brand-text);
+}
+
+.chmcp-audit-id-pill:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .chmcp-layout-controls {

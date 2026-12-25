@@ -79,6 +79,14 @@ export function shouldAutoRefreshHistory(state: {
   );
 }
 
+export function shouldAutoRefreshAudit(state: {
+  tab: string;
+  cursorDepth: number;
+  inspectorOpen: boolean;
+}): boolean {
+  return state.tab === 'audit' && state.cursorDepth === 1 && !state.inspectorOpen;
+}
+
 /**
  * Visibility-aware single-flight polling loop.
  * Schedules the next tick only after the prior tick settles so slow requests never overlap,
