@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, posix, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, resolve } from 'node:path';
 import type { Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
 import { readCaptureState } from '../host/service/capture-state.ts';
@@ -15,6 +15,14 @@ export const LAUNCH_AGENT_LABEL = 'com.computer-history.mcp.host';
 export const LAUNCH_AGENT_PLIST_FILENAME = 'com.computer-history.mcp.host.plist';
 export const DEFAULT_APP_NAME = 'ComputerHistoryHost.app';
 export const LAUNCH_AGENT_THROTTLE_INTERVAL = 10;
+
+const HOST_EXECUTABLE_SUFFIX = '.app/Contents/MacOS/ComputerHistoryHost';
+const HOST_LOCK_MAX_BYTES = 512;
+const DRAIN_MAX_ATTEMPTS = 100;
+// HostAppDelegate graceful shutdown allows up to 3.0s before releasing host-app.lock;
+// wait past that window when launchctl bootout succeeded before sending a fallback SIGTERM.
+const LAUNCHD_BOOTED_OUT_GRACE_ATTEMPTS = 35;
+const LAUNCHD_BOOTOUT_FAILED_GRACE_ATTEMPTS = 5;
 
 export interface CommandOutput {
   status: number;
@@ -39,6 +47,7 @@ export interface ServiceCliRuntime {
   runCommand?: (executable: string, args: readonly string[]) => CommandOutput;
   probeLockHeld?: (lockPath: string) => Promise<boolean>;
   probeLiveServer?: (port: number, dataDir: string) => Promise<LiveServerProbe>;
+  signalProcess?: (pid: number, signal: NodeJS.Signals) => boolean;
   sleepMs?: (ms: number) => Promise<void>;
 }
 
@@ -146,6 +155,376 @@ function defaultRunCommand(executable: string, args: readonly string[]): Command
 
 function defaultSleepMs(ms: number): Promise<void> {
   return new Promise((resolveDone) => setTimeout(resolveDone, ms));
+}
+
+function defaultSignalProcess(pid: number, signal: NodeJS.Signals): boolean {
+  try {
+    process.kill(pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function verifyNoSymlinkChainForDir(targetDir: string): Promise<boolean> {
+  // Stop before root-level OS firmlinks such as /tmp -> private/tmp and /var -> private/var.
+  let current = targetDir;
+  while (true) {
+    const parent = dirname(current);
+    if (parent === current || parent === '/') {
+      break;
+    }
+    try {
+      const st = await lstat(current);
+      if (st.isSymbolicLink()) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+    current = parent;
+  }
+  return true;
+}
+
+async function readHostLockPidSafe(dataDir: string, uid: number): Promise<number | null> {
+  if (
+    typeof dataDir !== 'string' ||
+    dataDir.length === 0 ||
+    dataDir.length > 4096 ||
+    !dataDir.isWellFormed() ||
+    /[\u0000-\u001f\u007f]/.test(dataDir) ||
+    !isAbsolute(dataDir)
+  ) {
+    return null;
+  }
+  const normalizedDir = resolve(dataDir);
+  if (normalizedDir === dirname(normalizedDir)) {
+    return null;
+  }
+
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    if (typeof process.getuid === 'function' && uid === process.getuid()) {
+      await assertExistingSafeDirectory(normalizedDir, 'darwin');
+    } else if (!(await verifyNoSymlinkChainForDir(normalizedDir))) {
+      return null;
+    }
+
+    const dirStat = await lstat(normalizedDir);
+    if (
+      dirStat.isSymbolicLink() ||
+      !dirStat.isDirectory() ||
+      (Number(dirStat.mode) & 0o077) !== 0 ||
+      Number(dirStat.uid) !== uid
+    ) {
+      return null;
+    }
+
+    const lockPath = join(normalizedDir, 'host-app.lock');
+    const pathStat = await lstat(lockPath);
+    if (
+      pathStat.isSymbolicLink() ||
+      !pathStat.isFile() ||
+      Number(pathStat.nlink) !== 1 ||
+      Number(pathStat.uid) !== uid ||
+      (Number(pathStat.mode) & 0o077) !== 0 ||
+      pathStat.size <= 0 ||
+      pathStat.size > HOST_LOCK_MAX_BYTES
+    ) {
+      return null;
+    }
+
+    fh = await open(
+      lockPath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+    const openedStat = await fh.stat();
+    if (
+      openedStat.isSymbolicLink() ||
+      !openedStat.isFile() ||
+      Number(openedStat.nlink) !== 1 ||
+      Number(openedStat.uid) !== uid ||
+      (Number(openedStat.mode) & 0o077) !== 0 ||
+      openedStat.size <= 0 ||
+      openedStat.size > HOST_LOCK_MAX_BYTES ||
+      openedStat.dev !== pathStat.dev ||
+      openedStat.ino !== pathStat.ino
+    ) {
+      return null;
+    }
+
+    const buf = Buffer.alloc(HOST_LOCK_MAX_BYTES + 1);
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+    if (bytesRead <= 0 || bytesRead > HOST_LOCK_MAX_BYTES) {
+      return null;
+    }
+
+    const parsed = JSON.parse(buf.subarray(0, bytesRead).toString('utf8')) as unknown;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const pid = (parsed as { pid?: unknown }).pid;
+    if (
+      typeof pid !== 'number' ||
+      !Number.isInteger(pid) ||
+      pid <= 1 ||
+      pid > 0x7fffffff ||
+      pid === process.pid
+    ) {
+      return null;
+    }
+    return pid;
+  } catch {
+    return null;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+async function trySignalVerifiedHostPid(
+  dataDir: string,
+  pid: number,
+  uid: number,
+  probeLockHeld: (lockPath: string) => Promise<boolean>,
+  runCommand: (executable: string, args: readonly string[]) => CommandOutput,
+  signalProcess: (pid: number, signal: NodeJS.Signals) => boolean,
+): Promise<boolean> {
+  const lockPath = join(dataDir, 'host-app.lock');
+  if (!(await probeLockHeld(lockPath))) {
+    return false;
+  }
+
+  // Pass `-ww` so macOS BSD `ps` never truncates long executable paths in non-TTY pipes.
+  const ps = runCommand('/bin/ps', ['-ww', '-p', String(pid), '-o', 'uid=,comm=']);
+  if (ps.status !== 0) {
+    return false;
+  }
+
+  const nonEmptyLines = ps.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (nonEmptyLines.length !== 1) {
+    return false;
+  }
+
+  const match = /^(\d+)\s+(.+)$/.exec(nonEmptyLines[0]!);
+  if (!match) {
+    return false;
+  }
+  const procUid = Number(match[1]);
+  const comm = match[2]!.trim();
+  if (
+    !Number.isInteger(procUid) ||
+    procUid !== uid ||
+    !comm.startsWith('/') ||
+    !comm.endsWith(HOST_EXECUTABLE_SUFFIX) ||
+    comm.length <= HOST_EXECUTABLE_SUFFIX.length
+  ) {
+    return false;
+  }
+
+  // Re-verify lock occupancy and PID payload right before signaling to close the TOCTOU window
+  // against the non-unlinking lock file retaining a stale PID after the holder exits.
+  if (!(await probeLockHeld(lockPath))) {
+    return false;
+  }
+  const postPid = await readHostLockPidSafe(dataDir, uid);
+  if (postPid !== pid) {
+    return false;
+  }
+
+  return signalProcess(pid, 'SIGTERM');
+}
+
+interface StopAndDrainOptions {
+  serviceTarget: string;
+  drainDataDirs: readonly string[];
+  targetDataDir: string;
+  existingPlistDataDir: string | null;
+  uid: number;
+  mode: 'install' | 'uninstall';
+  stderr?: Writable;
+  runCommand: (executable: string, args: readonly string[]) => CommandOutput;
+  probeLockHeld: (lockPath: string) => Promise<boolean>;
+  signalProcess: (pid: number, signal: NodeJS.Signals) => boolean;
+  sleepMs: (ms: number) => Promise<void>;
+}
+
+interface StopAndDrainResult {
+  alreadyLoaded: boolean;
+  bootedOut: boolean;
+  launchdStillLoaded: boolean;
+  standaloneSignaledPids: number[];
+  remainingHostLockPaths: string[];
+  remainingStoreLockPaths: string[];
+}
+
+async function stopExistingHostAndDrainLocks(options: StopAndDrainOptions): Promise<StopAndDrainResult> {
+  const {
+    serviceTarget,
+    drainDataDirs,
+    targetDataDir,
+    existingPlistDataDir,
+    uid,
+    mode,
+    stderr,
+    runCommand,
+    probeLockHeld,
+    signalProcess,
+    sleepMs,
+  } = options;
+
+  const warnedLockErrors = new Set<string>();
+  const probeLock = async (lockPath: string): Promise<boolean> => {
+    try {
+      return await probeLockHeld(lockPath);
+    } catch (error) {
+      if (mode === 'uninstall') {
+        if (!warnedLockErrors.has(lockPath)) {
+          warnedLockErrors.add(lockPath);
+          stderr?.write(
+            `lock probe warning (${lockPath}): ${error instanceof Error ? error.message : String(error)}\n`,
+          );
+        }
+        return false;
+      }
+      throw error;
+    }
+  };
+
+  const initialPrint = runCommand('/bin/launchctl', ['print', serviceTarget]);
+  const alreadyLoaded = initialPrint.status === 0;
+  const initialLaunchdPid = alreadyLoaded ? parseLaunchctlPrintOutput(initialPrint.stdout).pid : null;
+  let bootedOut = false;
+
+  if (alreadyLoaded) {
+    const bootout = runCommand('/bin/launchctl', ['bootout', serviceTarget]);
+    if (bootout.status === 0) {
+      bootedOut = true;
+    } else if (stderr) {
+      stderr.write(
+        `launchctl bootout warning (${bootout.status}): ${bootout.stderr.trim() || bootout.stdout.trim()}\n`,
+      );
+    }
+  }
+
+  const waitStoreLockDirs = new Set<string>();
+  if (mode === 'install') {
+    waitStoreLockDirs.add(targetDataDir);
+  }
+  if (alreadyLoaded && initialLaunchdPid !== null) {
+    waitStoreLockDirs.add(existingPlistDataDir ?? targetDataDir);
+  }
+
+  if (!alreadyLoaded) {
+    let anyInitialHostLock = false;
+    for (const dir of drainDataDirs) {
+      if (await probeLock(join(dir, 'host-app.lock'))) {
+        anyInitialHostLock = true;
+        waitStoreLockDirs.add(dir);
+      }
+    }
+    const initialTargetStoreLock =
+      mode === 'install' ? await probeLock(join(targetDataDir, 'store.lock')) : false;
+    if (!anyInitialHostLock && !initialTargetStoreLock) {
+      return {
+        alreadyLoaded: false,
+        bootedOut: false,
+        launchdStillLoaded: false,
+        standaloneSignaledPids: [],
+        remainingHostLockPaths: [],
+        remainingStoreLockPaths: [],
+      };
+    }
+  }
+
+  let checkLaunchdLoaded = alreadyLoaded;
+  const launchdFallbackAttempts = bootedOut
+    ? LAUNCHD_BOOTED_OUT_GRACE_ATTEMPTS
+    : LAUNCHD_BOOTOUT_FAILED_GRACE_ATTEMPTS;
+  const attemptedPids = new Set<number>();
+  const standaloneSignaledPids = new Set<number>();
+  let drainedCleanly = false;
+
+  for (let attempt = 0; attempt < DRAIN_MAX_ATTEMPTS; attempt++) {
+    if (checkLaunchdLoaded) {
+      const stillLoaded = runCommand('/bin/launchctl', ['print', serviceTarget]).status === 0;
+      if (!stillLoaded) {
+        checkLaunchdLoaded = false;
+      }
+    }
+
+    let anyLocked = false;
+    for (const dir of drainDataDirs) {
+      const hostHeld = await probeLock(join(dir, 'host-app.lock'));
+      if (hostHeld) {
+        anyLocked = true;
+        waitStoreLockDirs.add(dir);
+        const candidatePid = await readHostLockPidSafe(dir, uid);
+        const isLaunchdPid = initialLaunchdPid !== null && candidatePid === initialLaunchdPid;
+        if (
+          candidatePid !== null &&
+          !attemptedPids.has(candidatePid) &&
+          (!isLaunchdPid || attempt >= launchdFallbackAttempts)
+        ) {
+          attemptedPids.add(candidatePid);
+          const signaled = await trySignalVerifiedHostPid(
+            dir,
+            candidatePid,
+            uid,
+            probeLock,
+            runCommand,
+            signalProcess,
+          );
+          if (signaled && !isLaunchdPid) {
+            standaloneSignaledPids.add(candidatePid);
+          }
+        }
+      }
+      if (waitStoreLockDirs.has(dir) && (await probeLock(join(dir, 'store.lock')))) {
+        anyLocked = true;
+      }
+    }
+
+    if (!checkLaunchdLoaded && !anyLocked) {
+      drainedCleanly = true;
+      break;
+    }
+    await sleepMs(100);
+  }
+
+  const remainingHostLockPaths: string[] = [];
+  const remainingStoreLockPaths: string[] = [];
+  if (!drainedCleanly) {
+    if (checkLaunchdLoaded) {
+      checkLaunchdLoaded = runCommand('/bin/launchctl', ['print', serviceTarget]).status === 0;
+    }
+    for (const dir of drainDataDirs) {
+      const hostLockPath = join(dir, 'host-app.lock');
+      if (await probeLock(hostLockPath)) {
+        remainingHostLockPaths.push(hostLockPath);
+      }
+    }
+    const storeCheckDirs =
+      mode === 'install' ? new Set([targetDataDir, ...waitStoreLockDirs]) : waitStoreLockDirs;
+    for (const dir of storeCheckDirs) {
+      const storeLockPath = join(dir, 'store.lock');
+      if (await probeLock(storeLockPath)) {
+        remainingStoreLockPaths.push(storeLockPath);
+      }
+    }
+  }
+
+  return {
+    alreadyLoaded,
+    bootedOut,
+    launchdStillLoaded: checkLaunchdLoaded,
+    standaloneSignaledPids: [...standaloneSignaledPids],
+    remainingHostLockPaths,
+    remainingStoreLockPaths,
+  };
 }
 
 export async function isLockFileHeld(lockPath: string): Promise<boolean> {
@@ -382,7 +761,7 @@ function parseProgramArgsFromPlist(programArgs: unknown): {
     } else if (token === '--data-dir' && typeof programArgs[i + 1] === 'string') {
       const candidate = (programArgs[i + 1] as string).trim();
       if (candidate && isAbsolute(candidate)) {
-        dataDir = candidate;
+        dataDir = resolve(candidate);
       }
       i += 1;
     } else if (token === '--debug-trace') {
@@ -475,6 +854,7 @@ export async function runMacosServiceCli(argv: string[], runtime: ServiceCliRunt
   const runCommand = runtime.runCommand ?? defaultRunCommand;
   const probeLockHeld = runtime.probeLockHeld ?? isLockFileHeld;
   const probeLiveServer = runtime.probeLiveServer ?? defaultProbeLiveServer;
+  const signalProcess = runtime.signalProcess ?? defaultSignalProcess;
   const sleepMs = runtime.sleepMs ?? defaultSleepMs;
   const domainTarget = `gui/${uid}`;
   const serviceTarget = `${domainTarget}/${LAUNCH_AGENT_LABEL}`;
@@ -515,12 +895,17 @@ export async function runMacosServiceCli(argv: string[], runtime: ServiceCliRunt
     }
 
     if (!noStart) {
-      const storeHeld = await probeLockHeld(join(dataDir, 'store.lock'));
-      const hostHeld = await probeLockHeld(join(dataDir, 'host-app.lock'));
-      if (storeHeld && !hostHeld) {
-        stderr.write(
-          `Another computer-history-mcp server currently holds ${join(dataDir, 'store.lock')} (likely a terminal 'serve' session). Stop it first so the LaunchAgent can take over cleanly, or pass --no-start to write the plist only.\n`,
-        );
+      try {
+        const storeHeld = await probeLockHeld(join(dataDir, 'store.lock'));
+        const hostHeld = await probeLockHeld(join(dataDir, 'host-app.lock'));
+        if (storeHeld && !hostHeld) {
+          stderr.write(
+            `Another computer-history-mcp server currently holds ${join(dataDir, 'store.lock')} (likely a terminal 'serve' session). Stop it first so the LaunchAgent can take over cleanly, or pass --no-start to write the plist only.\n`,
+          );
+          return 1;
+        }
+      } catch (error) {
+        stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
         return 1;
       }
     }
@@ -551,50 +936,75 @@ export async function runMacosServiceCli(argv: string[], runtime: ServiceCliRunt
       debugTrace,
     });
     const tmpPath = join(agentsDir, `.${LAUNCH_AGENT_PLIST_FILENAME}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`);
+    let tmpPresent = false;
+    let started = false;
     try {
       await writeFile(tmpPath, plistXml, { encoding: 'utf8', mode: 0o644, flag: 'wx' });
+      tmpPresent = true;
       await chmod(tmpPath, 0o644);
       const lint = runCommand('/usr/bin/plutil', ['-lint', tmpPath]);
       if (lint.status !== 0) {
         throw new Error(`plist-lint-failed: ${lint.stderr.trim() || lint.stdout.trim()}`);
       }
-      await rename(tmpPath, targetPlistPath);
-      await chmod(targetPlistPath, 0o644);
-    } catch (error) {
-      await rm(tmpPath, { force: true }).catch(() => {});
-      throw error;
-    }
 
-    let started = false;
-    if (!noStart) {
-      const alreadyLoaded = runCommand('/bin/launchctl', ['print', serviceTarget]).status === 0;
-      const drainDataDirs = [...new Set([dataDir, ...(existingPlistConfig.dataDir ? [existingPlistConfig.dataDir] : [])])];
-      if (alreadyLoaded) {
-        runCommand('/bin/launchctl', ['bootout', serviceTarget]);
-        for (let attempt = 0; attempt < 60; attempt++) {
-          const stillLoaded = runCommand('/bin/launchctl', ['print', serviceTarget]).status === 0;
-          let stillLocked = false;
-          for (const dir of drainDataDirs) {
-            if (
-              (await probeLockHeld(join(dir, 'host-app.lock'))) ||
-              (await probeLockHeld(join(dir, 'store.lock')))
-            ) {
-              stillLocked = true;
-              break;
-            }
-          }
-          if (!stillLoaded && !stillLocked) break;
-          await sleepMs(100);
+      if (!noStart) {
+        const drainDataDirs = [
+          ...new Set([dataDir, ...(existingPlistConfig.dataDir ? [existingPlistConfig.dataDir] : [])]),
+        ];
+        let drainResult: StopAndDrainResult;
+        try {
+          drainResult = await stopExistingHostAndDrainLocks({
+            serviceTarget,
+            drainDataDirs,
+            targetDataDir: dataDir,
+            existingPlistDataDir: existingPlistConfig.dataDir,
+            uid,
+            mode: 'install',
+            stderr,
+            runCommand,
+            probeLockHeld,
+            signalProcess,
+            sleepMs,
+          });
+        } catch (error) {
+          stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+          return 1;
+        }
+
+        if (drainResult.launchdStillLoaded) {
+          stderr.write(
+            `LaunchAgent ${serviceTarget} is still loaded after bootout. Unload it with "launchctl bootout ${serviceTarget}", then re-run service install.\n`,
+          );
+          return 1;
+        }
+
+        if (drainResult.remainingHostLockPaths.length > 0) {
+          stderr.write(
+            `Another ComputerHistoryHost instance still holds ${drainResult.remainingHostLockPaths[0]} after stopping existing instances. Quit ComputerHistoryHost first, then re-run service install.\n`,
+          );
+          return 1;
+        }
+
+        if (drainResult.remainingStoreLockPaths.length > 0) {
+          stderr.write(
+            `Another computer-history-mcp worker still holds ${drainResult.remainingStoreLockPaths[0]} after stopping the LaunchAgent. Stop that process first, then re-run service install.\n`,
+          );
+          return 1;
         }
       }
 
-      if (await probeLockHeld(join(dataDir, 'store.lock'))) {
-        stderr.write(
-          `Another computer-history-mcp worker still holds ${join(dataDir, 'store.lock')} after stopping the LaunchAgent. Stop that process first, then re-run service install.\n`,
-        );
-        return 1;
+      // Commit the validated plist only after existing instances and locks have drained so a
+      // failed install never leaves behind a stale RunAtLoad plist or forgets existingPlistConfig.dataDir.
+      await rename(tmpPath, targetPlistPath);
+      tmpPresent = false;
+      await chmod(targetPlistPath, 0o644);
+    } finally {
+      if (tmpPresent) {
+        await rm(tmpPath, { force: true }).catch(() => {});
       }
+    }
 
+    if (!noStart) {
       runCommand('/bin/launchctl', ['enable', serviceTarget]);
 
       const bootstrap = runCommand('/bin/launchctl', ['bootstrap', domainTarget, targetPlistPath]);
@@ -666,24 +1076,27 @@ export async function runMacosServiceCli(argv: string[], runtime: ServiceCliRunt
       values['data-dir'] !== undefined
         ? resolveServiceDataDir(values['data-dir'], env, homeDir)
         : (existingPlistConfig.dataDir ?? resolveServiceDataDir(undefined, env, homeDir));
-    let bootedOut = false;
-    if (runCommand('/bin/launchctl', ['print', serviceTarget]).status === 0) {
-      const bootout = runCommand('/bin/launchctl', ['bootout', serviceTarget]);
-      if (bootout.status !== 0) {
-        stderr.write(
-          `launchctl bootout warning (${bootout.status}): ${bootout.stderr.trim() || bootout.stdout.trim()}\n`,
-        );
-      } else {
-        bootedOut = true;
-      }
-      for (let attempt = 0; attempt < 60; attempt++) {
-        const stillLoaded = runCommand('/bin/launchctl', ['print', serviceTarget]).status === 0;
-        const stillLocked =
-          (await probeLockHeld(join(dataDir, 'host-app.lock'))) ||
-          (await probeLockHeld(join(dataDir, 'store.lock')));
-        if (!stillLoaded && !stillLocked) break;
-        await sleepMs(100);
-      }
+    const drainDataDirs = [...new Set([dataDir, ...(existingPlistConfig.dataDir ? [existingPlistConfig.dataDir] : [])])];
+    const drainResult = await stopExistingHostAndDrainLocks({
+      serviceTarget,
+      drainDataDirs,
+      targetDataDir: dataDir,
+      existingPlistDataDir: existingPlistConfig.dataDir,
+      uid,
+      mode: 'uninstall',
+      stderr,
+      runCommand,
+      probeLockHeld,
+      signalProcess,
+      sleepMs,
+    });
+    const bootedOut = drainResult.bootedOut;
+    const stoppedStandaloneHost =
+      drainResult.standaloneSignaledPids.length > 0 && drainResult.remainingHostLockPaths.length === 0;
+    if (drainResult.remainingHostLockPaths.length > 0) {
+      stderr.write(
+        `Warning: ComputerHistoryHost still holds ${drainResult.remainingHostLockPaths[0]} after stop attempt. Quit ComputerHistoryHost manually if it remains running.\n`,
+      );
     }
 
     let removedPlist = false;
@@ -711,15 +1124,21 @@ export async function runMacosServiceCli(argv: string[], runtime: ServiceCliRunt
       label: LAUNCH_AGENT_LABEL,
       plistPath,
       bootedOut,
+      stoppedStandaloneHost,
       removedPlist,
     };
     if (values.json) {
       stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     } else {
+      const stoppedLabel = bootedOut
+        ? 'yes'
+        : stoppedStandaloneHost
+          ? 'yes (standalone host)'
+          : 'no (not loaded)';
       stdout.write(
         [
           `LaunchAgent uninstalled (${LAUNCH_AGENT_LABEL}).`,
-          `Stopped running job: ${bootedOut ? 'yes' : 'no (not loaded)'}`,
+          `Stopped running job: ${stoppedLabel}`,
           `Removed plist: ${removedPlist ? plistPath : 'none (not present)'}`,
         ].join('\n') + '\n',
       );

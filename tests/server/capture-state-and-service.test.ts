@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmod, lstat, mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { writeFileSync } from 'node:fs';
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer as createNetServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -1236,3 +1237,1061 @@ test('COMPUTER_HISTORY_PARENT_LIFELINE=1 exits serve --worker on stdin EOF and s
     );
   }
 });
+
+test(
+  'macOS service install/uninstall safely takes over Finder-launched ComputerHistoryHost and fails closed on foreign or unsafe host-app.lock',
+  { skip: process.platform !== 'darwin' },
+  async (t) => {
+    const uid = process.getuid?.() ?? 501;
+    const base = await makeTempDir(t, 'ch-host-takeover-');
+    const homeDir = join(base, 'home');
+    const dataDir = join(base, 'data');
+    const appPath = join(homeDir, 'Applications', 'ComputerHistoryHost.app');
+    const hostExe = join(appPath, 'Contents', 'MacOS', 'ComputerHistoryHost');
+    await mkdir(homeDir, { recursive: true, mode: 0o700 });
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
+    await mkdir(join(appPath, 'Contents', 'MacOS'), { recursive: true, mode: 0o755 });
+    await chmod(appPath, 0o755);
+    await chmod(join(appPath, 'Contents'), 0o755);
+    await chmod(join(appPath, 'Contents', 'MacOS'), 0o755);
+    await writeFile(hostExe, '#!/bin/sh\n', { mode: 0o755 });
+
+    const plistPath = join(homeDir, 'Library', 'LaunchAgents', LAUNCH_AGENT_PLIST_FILENAME);
+    const hostLockPath = join(dataDir, 'host-app.lock');
+    const hostCommWithSpaces =
+      '/Users/test/Library/Application Support/My Apps/ComputerHistoryHost.app/Contents/MacOS/ComputerHistoryHost';
+
+    // 1a. Finder-launched host with LaunchAgent NOT loaded (`alreadyLoaded = false`),
+    // holding both host-app.lock and store.lock.
+    await writeFile(hostLockPath, `${JSON.stringify({ pid: 33029, port: 43188 })}\n`, { mode: 0o600 });
+    await chmod(hostLockPath, 0o600);
+    {
+      let launchdLoaded = false;
+      let hostLockHeld = true;
+      let storeLockHeld = true;
+      const signaled: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+      const psCalls: string[][] = [];
+      const launchctlCalls: string[][] = [];
+
+      const exitCode = await runMacosServiceCli(
+        ['install', '--port', '43188', '--data-dir', dataDir, '--json'],
+        {
+          platform: 'darwin',
+          uid,
+          homeDir,
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          probeLockHeld: async (p) => (p.endsWith('store.lock') ? storeLockHeld : hostLockHeld),
+          sleepMs: async () => {},
+          signalProcess: (pid, signal) => {
+            signaled.push({ pid, signal });
+            if (pid === 33029 && signal === 'SIGTERM') {
+              hostLockHeld = false;
+              storeLockHeld = false;
+              return true;
+            }
+            return false;
+          },
+          runCommand: (exe, args) => {
+            if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+            if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+            if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+            if (exe === '/usr/bin/plutil' && args[0] === '-convert') {
+              return { status: 1, stdout: '', stderr: 'no plist yet' };
+            }
+            if (exe === '/bin/ps') {
+              psCalls.push([...args]);
+              return { status: 0, stdout: `  ${uid} ${hostCommWithSpaces}\n`, stderr: '' };
+            }
+            if (exe === '/bin/launchctl') {
+              launchctlCalls.push([...args]);
+              if (args[0] === 'print') {
+                return launchdLoaded
+                  ? { status: 0, stdout: 'state = running\npid = 9999\n', stderr: '' }
+                  : { status: 113, stdout: '', stderr: 'Could not find service' };
+              }
+              if (args[0] === 'bootstrap') {
+                launchdLoaded = true;
+                return { status: 0, stdout: '', stderr: '' };
+              }
+              return { status: 0, stdout: '', stderr: '' };
+            }
+            return { status: 1, stdout: '', stderr: `unexpected command: ${exe}` };
+          },
+        },
+      );
+
+      assert.equal(exitCode, 0);
+      assert.deepEqual(signaled, [{ pid: 33029, signal: 'SIGTERM' }]);
+      assert.deepEqual(psCalls, [['-ww', '-p', '33029', '-o', 'uid=,comm=']]);
+      assert.deepEqual(
+        launchctlCalls.map((args) => args[0]),
+        ['print', 'enable', 'bootstrap', 'kickstart'],
+      );
+    }
+
+    // 1b. Finder-launched host while LaunchAgent IS loaded in launchd in idle state (`pid = null`,
+    // e.g. after Menu Bar Quit with KeepAlive.SuccessfulExit=false). `bootout` alone does not release locks!
+    await writeFile(hostLockPath, `${JSON.stringify({ pid: 33030, port: 43188 })}\n`, { mode: 0o600 });
+    await chmod(hostLockPath, 0o600);
+    {
+      let launchdLoaded = true;
+      let hostLockHeld = true;
+      let storeLockHeld = true;
+      const signaled: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+      const launchctlCalls: string[][] = [];
+
+      const exitCode = await runMacosServiceCli(
+        ['install', '--port', '43188', '--data-dir', dataDir, '--json'],
+        {
+          platform: 'darwin',
+          uid,
+          homeDir,
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          probeLockHeld: async (p) => (p.endsWith('store.lock') ? storeLockHeld : hostLockHeld),
+          sleepMs: async () => {},
+          signalProcess: (pid, signal) => {
+            signaled.push({ pid, signal });
+            if (pid === 33030 && signal === 'SIGTERM') {
+              hostLockHeld = false;
+              storeLockHeld = false;
+              return true;
+            }
+            return false;
+          },
+          runCommand: (exe, args) => {
+            if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+            if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+            if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+            if (exe === '/usr/bin/plutil' && args[0] === '-convert') {
+              return {
+                status: 0,
+                stdout: JSON.stringify({
+                  Label: LAUNCH_AGENT_LABEL,
+                  ProgramArguments: [hostExe, '--launched-by-agent', '--port', '43188', '--data-dir', dataDir],
+                }),
+                stderr: '',
+              };
+            }
+            if (exe === '/bin/ps') {
+              return { status: 0, stdout: `  ${uid} ${hostCommWithSpaces}\n`, stderr: '' };
+            }
+            if (exe === '/bin/launchctl') {
+              launchctlCalls.push([...args]);
+              if (args[0] === 'print') {
+                return launchdLoaded
+                  ? { status: 0, stdout: 'state = not running\n', stderr: '' }
+                  : { status: 113, stdout: '', stderr: 'Could not find service' };
+              }
+              if (args[0] === 'bootout') {
+                // Idle LaunchAgent bootout unloads the job without touching the Finder-launched host.
+                launchdLoaded = false;
+                return { status: 0, stdout: '', stderr: '' };
+              }
+              if (args[0] === 'bootstrap') {
+                launchdLoaded = true;
+                return { status: 0, stdout: '', stderr: '' };
+              }
+              return { status: 0, stdout: '', stderr: '' };
+            }
+            return { status: 1, stdout: '', stderr: `unexpected command: ${exe}` };
+          },
+        },
+      );
+
+      assert.equal(exitCode, 0);
+      assert.deepEqual(signaled, [{ pid: 33030, signal: 'SIGTERM' }]);
+      assert.deepEqual(
+        launchctlCalls.map((args) => args[0]),
+        ['print', 'bootout', 'print', 'enable', 'bootstrap', 'kickstart'],
+      );
+    }
+
+    // 1c. Pre-key-init Finder-launched host (`host-app.lock` held, `store.lock` NOT held yet).
+    await writeFile(hostLockPath, `${JSON.stringify({ pid: 33031, port: 43188 })}\n`, { mode: 0o600 });
+    await chmod(hostLockPath, 0o600);
+    {
+      let hostLockHeld = true;
+      const signaled: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+
+      const exitCode = await runMacosServiceCli(
+        ['install', '--port', '43188', '--data-dir', dataDir, '--json'],
+        {
+          platform: 'darwin',
+          uid,
+          homeDir,
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          probeLockHeld: async (p) => (p.endsWith('store.lock') ? false : hostLockHeld),
+          sleepMs: async () => {},
+          signalProcess: (pid, signal) => {
+            signaled.push({ pid, signal });
+            if (pid === 33031 && signal === 'SIGTERM') {
+              hostLockHeld = false;
+              return true;
+            }
+            return false;
+          },
+          runCommand: (exe, args) => {
+            if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+            if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+            if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+            if (exe === '/usr/bin/plutil' && args[0] === '-convert') return { status: 1, stdout: '', stderr: '' };
+            if (exe === '/bin/ps') return { status: 0, stdout: `  ${uid} ${hostCommWithSpaces}\n`, stderr: '' };
+            if (exe === '/bin/launchctl' && args[0] === 'print') {
+              return { status: 113, stdout: '', stderr: 'not found' };
+            }
+            return { status: 0, stdout: '', stderr: '' };
+          },
+        },
+      );
+
+      assert.equal(exitCode, 0);
+      assert.deepEqual(signaled, [{ pid: 33031, signal: 'SIGTERM' }]);
+    }
+
+    // 2a. PID-reuse guard: `/bin/ps` reports a foreign executable -> NEVER signaled, fails closed without bootstrap or writing plist.
+    await rm(plistPath, { force: true });
+    await writeFile(hostLockPath, `${JSON.stringify({ pid: 44444, port: 43188 })}\n`, { mode: 0o600 });
+    await chmod(hostLockPath, 0o600);
+    {
+      let signalCalls = 0;
+      let psCallCount = 0;
+      const launchctlCalls: string[][] = [];
+      const errOut = new PassThrough();
+      let errText = '';
+      errOut.on('data', (c: Buffer) => (errText += c.toString('utf8')));
+
+      const exitCode = await runMacosServiceCli(['install', '--port', '43188', '--data-dir', dataDir], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: new PassThrough(),
+        stderr: errOut,
+        probeLockHeld: async () => true,
+        sleepMs: async () => {},
+        signalProcess: () => {
+          signalCalls += 1;
+          return true;
+        },
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+          if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') return { status: 1, stdout: '', stderr: '' };
+          if (exe === '/bin/ps') {
+            psCallCount += 1;
+            return { status: 0, stdout: `  ${uid} /usr/bin/python3\n`, stderr: '' };
+          }
+          if (exe === '/bin/launchctl') {
+            launchctlCalls.push([...args]);
+            if (args[0] === 'print') return { status: 113, stdout: '', stderr: 'not found' };
+            return { status: 0, stdout: '', stderr: '' };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected command: ${exe}` };
+        },
+      });
+
+      assert.equal(exitCode, 1);
+      assert.equal(signalCalls, 0);
+      assert.equal(psCallCount, 1, 'should inspect foreign PID at most once across drain loop');
+      assert.match(errText, /host-app\.lock/);
+      assert.equal(launchctlCalls.some((args) => args[0] === 'bootstrap'), false);
+      await assert.rejects(lstat(plistPath), { code: 'ENOENT' }, 'failed install must not leave RunAtLoad plist behind');
+    }
+
+    // 2b. UID mismatch guard: `/bin/ps` reports different uid -> NEVER signaled, fails closed.
+    {
+      let signalCalls = 0;
+      const exitCode = await runMacosServiceCli(['install', '--port', '43188', '--data-dir', dataDir], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        probeLockHeld: async () => true,
+        sleepMs: async () => {},
+        signalProcess: () => {
+          signalCalls += 1;
+          return true;
+        },
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+          if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') return { status: 1, stdout: '', stderr: '' };
+          if (exe === '/bin/ps') return { status: 0, stdout: `  ${uid + 1} ${hostCommWithSpaces}\n`, stderr: '' };
+          if (exe === '/bin/launchctl' && args[0] === 'print') {
+            return { status: 113, stdout: '', stderr: 'not found' };
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      });
+      assert.equal(exitCode, 1);
+      assert.equal(signalCalls, 0);
+    }
+
+    // 2c. Unsafe host-app.lock (0644 mode and symlink) -> rejected before `/bin/ps` or `signalProcess`.
+    await chmod(hostLockPath, 0o644);
+    {
+      let psCalls = 0;
+      let signalCalls = 0;
+      const exitCode = await runMacosServiceCli(['install', '--port', '43188', '--data-dir', dataDir], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        probeLockHeld: async () => true,
+        sleepMs: async () => {},
+        signalProcess: () => {
+          signalCalls += 1;
+          return true;
+        },
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+          if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') return { status: 1, stdout: '', stderr: '' };
+          if (exe === '/bin/ps') {
+            psCalls += 1;
+            return { status: 0, stdout: `  ${uid} ${hostCommWithSpaces}\n`, stderr: '' };
+          }
+          if (exe === '/bin/launchctl' && args[0] === 'print') {
+            return { status: 113, stdout: '', stderr: 'not found' };
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      });
+      assert.equal(exitCode, 1);
+      assert.equal(psCalls, 0);
+      assert.equal(signalCalls, 0);
+    }
+
+    const decoyLockTarget = join(base, 'decoy-lock.json');
+    await writeFile(decoyLockTarget, `${JSON.stringify({ pid: 44445, port: 43188 })}\n`, { mode: 0o600 });
+    await rm(hostLockPath, { force: true });
+    await symlink(decoyLockTarget, hostLockPath);
+    {
+      let psCalls = 0;
+      let signalCalls = 0;
+      const exitCode = await runMacosServiceCli(['install', '--port', '43188', '--data-dir', dataDir], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        probeLockHeld: async () => true,
+        sleepMs: async () => {},
+        signalProcess: () => {
+          signalCalls += 1;
+          return true;
+        },
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+          if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') return { status: 1, stdout: '', stderr: '' };
+          if (exe === '/bin/ps') {
+            psCalls += 1;
+            return { status: 0, stdout: `  ${uid} ${hostCommWithSpaces}\n`, stderr: '' };
+          }
+          if (exe === '/bin/launchctl' && args[0] === 'print') {
+            return { status: 113, stdout: '', stderr: 'not found' };
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      });
+      assert.equal(exitCode, 1);
+      assert.equal(psCalls, 0);
+      assert.equal(signalCalls, 0);
+    }
+    await rm(hostLockPath, { force: true });
+
+    // 2d. Hung host ignoring SIGTERM (`host-app.lock` stays held while `store.lock` is false) -> fails closed.
+    await writeFile(hostLockPath, `${JSON.stringify({ pid: 44446, port: 43188 })}\n`, { mode: 0o600 });
+    await chmod(hostLockPath, 0o600);
+    {
+      const signaled: number[] = [];
+      const launchctlCalls: string[][] = [];
+      const errOut = new PassThrough();
+      let errText = '';
+      errOut.on('data', (c: Buffer) => (errText += c.toString('utf8')));
+
+      const exitCode = await runMacosServiceCli(['install', '--port', '43188', '--data-dir', dataDir], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: new PassThrough(),
+        stderr: errOut,
+        probeLockHeld: async (p) => !p.endsWith('store.lock'),
+        sleepMs: async () => {},
+        signalProcess: (pid) => {
+          signaled.push(pid);
+          return true;
+        },
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+          if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') return { status: 1, stdout: '', stderr: '' };
+          if (exe === '/bin/ps') return { status: 0, stdout: `  ${uid} ${hostCommWithSpaces}\n`, stderr: '' };
+          if (exe === '/bin/launchctl') {
+            launchctlCalls.push([...args]);
+            if (args[0] === 'print') return { status: 113, stdout: '', stderr: 'not found' };
+            return { status: 0, stdout: '', stderr: '' };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected command: ${exe}` };
+        },
+      });
+
+      assert.equal(exitCode, 1);
+      assert.deepEqual(signaled, [44446]);
+      assert.match(errText, /host-app\.lock/);
+      assert.equal(launchctlCalls.some((args) => args[0] === 'bootstrap'), false);
+      await assert.rejects(lstat(plistPath), { code: 'ENOENT' }, 'failed install must not leave RunAtLoad plist behind');
+    }
+
+    // 3a. `service uninstall` stops Finder-launched host holding host-app.lock + store.lock when launchd is not loaded.
+    await writeFile(
+      plistPath,
+      renderLaunchAgentPlist({ hostExecutablePath: hostExe, port: 43188, dataDir, debugTrace: false }),
+      { mode: 0o644 },
+    );
+    await writeFile(hostLockPath, `${JSON.stringify({ pid: 33032, port: 43188 })}\n`, { mode: 0o600 });
+    await chmod(hostLockPath, 0o600);
+    {
+      let hostLockHeld = true;
+      let storeLockHeld = true;
+      const signaled: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+      const out = new PassThrough();
+      let outText = '';
+      out.on('data', (c: Buffer) => (outText += c.toString('utf8')));
+
+      const exitCode = await runMacosServiceCli(['uninstall', '--data-dir', dataDir, '--json'], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: out,
+        stderr: new PassThrough(),
+        probeLockHeld: async (p) => (p.endsWith('store.lock') ? storeLockHeld : hostLockHeld),
+        sleepMs: async () => {},
+        signalProcess: (pid, signal) => {
+          signaled.push({ pid, signal });
+          if (pid === 33032 && signal === 'SIGTERM') {
+            hostLockHeld = false;
+            storeLockHeld = false;
+            return true;
+          }
+          return false;
+        },
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                Label: LAUNCH_AGENT_LABEL,
+                ProgramArguments: [hostExe, '--launched-by-agent', '--port', '43188', '--data-dir', dataDir],
+              }),
+              stderr: '',
+            };
+          }
+          if (exe === '/bin/ps') return { status: 0, stdout: `  ${uid} ${hostCommWithSpaces}\n`, stderr: '' };
+          if (exe === '/bin/launchctl' && args[0] === 'print') {
+            return { status: 113, stdout: '', stderr: 'not found' };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected command: ${exe}` };
+        },
+      });
+
+      assert.equal(exitCode, 0);
+      assert.deepEqual(signaled, [{ pid: 33032, signal: 'SIGTERM' }]);
+      const parsed = JSON.parse(outText) as {
+        ok: boolean;
+        bootedOut: boolean;
+        stoppedStandaloneHost: boolean;
+        removedPlist: boolean;
+      };
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.bootedOut, false);
+      assert.equal(parsed.stoppedStandaloneHost, true);
+      assert.equal(parsed.removedPlist, true);
+      await assert.rejects(lstat(plistPath), { code: 'ENOENT' });
+    }
+
+    // 3b. `service uninstall` does NOT stall or signal when a developer's terminal `serve` holds only store.lock.
+    await writeFile(
+      plistPath,
+      renderLaunchAgentPlist({ hostExecutablePath: hostExe, port: 43188, dataDir, debugTrace: false }),
+      { mode: 0o644 },
+    );
+    {
+      let sleepCalls = 0;
+      let signalCalls = 0;
+      const out = new PassThrough();
+      let outText = '';
+      out.on('data', (c: Buffer) => (outText += c.toString('utf8')));
+
+      const exitCode = await runMacosServiceCli(['uninstall', '--data-dir', dataDir, '--json'], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: out,
+        stderr: new PassThrough(),
+        probeLockHeld: async (p) => p.endsWith('store.lock'),
+        sleepMs: async () => {
+          sleepCalls += 1;
+        },
+        signalProcess: () => {
+          signalCalls += 1;
+          return true;
+        },
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                Label: LAUNCH_AGENT_LABEL,
+                ProgramArguments: [hostExe, '--launched-by-agent', '--port', '43188', '--data-dir', dataDir],
+              }),
+              stderr: '',
+            };
+          }
+          if (exe === '/bin/launchctl' && args[0] === 'print') {
+            return { status: 113, stdout: '', stderr: 'not found' };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected command: ${exe}` };
+        },
+      });
+
+      assert.equal(exitCode, 0);
+      assert.equal(sleepCalls, 0);
+      assert.equal(signalCalls, 0);
+      const parsed = JSON.parse(outText) as {
+        ok: boolean;
+        bootedOut: boolean;
+        stoppedStandaloneHost: boolean;
+        removedPlist: boolean;
+      };
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.bootedOut, false);
+      assert.equal(parsed.stoppedStandaloneHost, false);
+      assert.equal(parsed.removedPlist, true);
+      await assert.rejects(lstat(plistPath), { code: 'ENOENT' });
+    }
+
+    // 4a. Running LaunchAgent (`pid = 9191 === host-app.lock PID`) taking 10 drain iterations (1.0s, within 3.0s grace)
+    // must NOT trigger duplicate `/bin/ps` or `SIGTERM` and must report `stoppedStandaloneHost: false`.
+    await writeFile(
+      plistPath,
+      renderLaunchAgentPlist({ hostExecutablePath: hostExe, port: 43188, dataDir, debugTrace: false }),
+      { mode: 0o644 },
+    );
+    await writeFile(hostLockPath, `${JSON.stringify({ pid: 9191, port: 43188 })}\n`, { mode: 0o600 });
+    await chmod(hostLockPath, 0o600);
+    {
+      let launchdLoaded = true;
+      let shutdownPollsRemaining = 10;
+      let psCalls = 0;
+      let signalCalls = 0;
+      const out = new PassThrough();
+      let outText = '';
+      out.on('data', (c: Buffer) => (outText += c.toString('utf8')));
+
+      const exitCode = await runMacosServiceCli(['uninstall', '--data-dir', dataDir, '--json'], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: out,
+        stderr: new PassThrough(),
+        probeLockHeld: async () => shutdownPollsRemaining > 0,
+        sleepMs: async () => {
+          shutdownPollsRemaining -= 1;
+        },
+        signalProcess: () => {
+          signalCalls += 1;
+          return true;
+        },
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                Label: LAUNCH_AGENT_LABEL,
+                ProgramArguments: [hostExe, '--launched-by-agent', '--port', '43188', '--data-dir', dataDir],
+              }),
+              stderr: '',
+            };
+          }
+          if (exe === '/bin/ps') {
+            psCalls += 1;
+            return { status: 0, stdout: `  ${uid} ${hostCommWithSpaces}\n`, stderr: '' };
+          }
+          if (exe === '/bin/launchctl') {
+            if (args[0] === 'print') {
+              return launchdLoaded
+                ? { status: 0, stdout: 'state = running\npid = 9191\n', stderr: '' }
+                : { status: 113, stdout: '', stderr: 'not found' };
+            }
+            if (args[0] === 'bootout') {
+              launchdLoaded = false;
+              return { status: 0, stdout: '', stderr: '' };
+            }
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      });
+
+      assert.equal(exitCode, 0);
+      assert.equal(psCalls, 0);
+      assert.equal(signalCalls, 0);
+      const parsed = JSON.parse(outText) as {
+        bootedOut: boolean;
+        stoppedStandaloneHost: boolean;
+        removedPlist: boolean;
+      };
+      assert.equal(parsed.bootedOut, true);
+      assert.equal(parsed.stoppedStandaloneHost, false);
+      assert.equal(parsed.removedPlist, true);
+    }
+
+    // 4b. Running LaunchAgent (`pid = 9191`) while a DIFFERENT standalone host PID (`33040`) holds `host-app.lock`:
+    // standalone PID `33040` must be signaled immediately on attempt 0.
+    await writeFile(hostLockPath, `${JSON.stringify({ pid: 33040, port: 43188 })}\n`, { mode: 0o600 });
+    await chmod(hostLockPath, 0o600);
+    {
+      let launchdLoaded = true;
+      let hostLockHeld = true;
+      let sleepCallsBeforeSignal = 0;
+      const signaled: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+
+      const exitCode = await runMacosServiceCli(['install', '--port', '43188', '--data-dir', dataDir, '--json'], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        probeLockHeld: async (p) => (p.endsWith('store.lock') ? false : hostLockHeld),
+        sleepMs: async () => {
+          if (signaled.length === 0) sleepCallsBeforeSignal += 1;
+        },
+        signalProcess: (pid, signal) => {
+          signaled.push({ pid, signal });
+          hostLockHeld = false;
+          return true;
+        },
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+          if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') return { status: 1, stdout: '', stderr: '' };
+          if (exe === '/bin/ps') return { status: 0, stdout: `  ${uid} ${hostCommWithSpaces}\n`, stderr: '' };
+          if (exe === '/bin/launchctl') {
+            if (args[0] === 'print') {
+              return launchdLoaded
+                ? { status: 0, stdout: 'state = running\npid = 9191\n', stderr: '' }
+                : { status: 113, stdout: '', stderr: 'not found' };
+            }
+            if (args[0] === 'bootout') {
+              launchdLoaded = false;
+              return { status: 0, stdout: '', stderr: '' };
+            }
+            return { status: 0, stdout: '', stderr: '' };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected command: ${exe}` };
+        },
+      });
+
+      assert.equal(exitCode, 0);
+      assert.deepEqual(signaled, [{ pid: 33040, signal: 'SIGTERM' }]);
+      assert.equal(sleepCallsBeforeSignal, 0, 'mismatching standalone host PID must be signaled on attempt 0');
+    }
+
+    // 4c. If `launchctl bootout` fails and the job stays loaded, `install` fails closed without overwriting plist or calling bootstrap.
+    const originalPlistContent = renderLaunchAgentPlist({
+      hostExecutablePath: hostExe,
+      port: 43180,
+      dataDir,
+      debugTrace: false,
+    });
+    await writeFile(plistPath, originalPlistContent, { mode: 0o644 });
+    {
+      const launchctlCalls: string[][] = [];
+      const errOut = new PassThrough();
+      let errText = '';
+      errOut.on('data', (c: Buffer) => (errText += c.toString('utf8')));
+
+      const exitCode = await runMacosServiceCli(['install', '--port', '43199', '--data-dir', dataDir], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: new PassThrough(),
+        stderr: errOut,
+        probeLockHeld: async () => false,
+        sleepMs: async () => {},
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+          if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                Label: LAUNCH_AGENT_LABEL,
+                ProgramArguments: [hostExe, '--launched-by-agent', '--port', '43180', '--data-dir', dataDir],
+              }),
+              stderr: '',
+            };
+          }
+          if (exe === '/bin/launchctl') {
+            launchctlCalls.push([...args]);
+            if (args[0] === 'print') return { status: 0, stdout: 'state = not running\n', stderr: '' };
+            if (args[0] === 'bootout') return { status: 5, stdout: '', stderr: 'Input/output error' };
+            return { status: 0, stdout: '', stderr: '' };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected command: ${exe}` };
+        },
+      });
+
+      assert.equal(exitCode, 1);
+      assert.match(errText, /bootout warning/);
+      assert.match(errText, /still loaded after bootout/);
+      assert.equal(launchctlCalls.some((args) => args[0] === 'bootstrap'), false);
+      assert.equal(await readFile(plistPath, 'utf8'), originalPlistContent);
+    }
+
+    // 5a. Multi-directory switch (`oldDir` -> `newDir`): if old host released `oldDir/host-app.lock` but an orphaned
+    // worker still holds `oldDir/store.lock`, `install --data-dir newDir` fails closed AND preserves existing plist!
+    const oldDir = join(base, 'old-data');
+    const newDir = join(base, 'new-data');
+    await mkdir(oldDir, { recursive: true, mode: 0o700 });
+    await mkdir(newDir, { recursive: true, mode: 0o700 });
+    const oldDirPlistContent = renderLaunchAgentPlist({
+      hostExecutablePath: hostExe,
+      port: 43180,
+      dataDir: oldDir,
+      debugTrace: false,
+    });
+    await writeFile(plistPath, oldDirPlistContent, { mode: 0o644 });
+    {
+      let launchdLoaded = true;
+      let oldHostHeld = true;
+      const launchctlCalls: string[][] = [];
+      const errOut = new PassThrough();
+      let errText = '';
+      errOut.on('data', (c: Buffer) => (errText += c.toString('utf8')));
+
+      const exitCode = await runMacosServiceCli(['install', '--port', '43180', '--data-dir', newDir], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: new PassThrough(),
+        stderr: errOut,
+        probeLockHeld: async (p) => {
+          if (p === join(oldDir, 'host-app.lock')) return oldHostHeld;
+          if (p === join(oldDir, 'store.lock')) return true;
+          return false;
+        },
+        sleepMs: async () => {},
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+          if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                Label: LAUNCH_AGENT_LABEL,
+                // Trailing slash verifies `parseProgramArgsFromPlist` normalizes with `resolve()`.
+                ProgramArguments: [hostExe, '--launched-by-agent', '--port', '43180', '--data-dir', `${oldDir}/`],
+              }),
+              stderr: '',
+            };
+          }
+          if (exe === '/bin/launchctl') {
+            launchctlCalls.push([...args]);
+            if (args[0] === 'print') {
+              return launchdLoaded
+                ? { status: 0, stdout: 'state = running\npid = 7777\n', stderr: '' }
+                : { status: 113, stdout: '', stderr: 'not found' };
+            }
+            if (args[0] === 'bootout') {
+              launchdLoaded = false;
+              oldHostHeld = false;
+              return { status: 0, stdout: '', stderr: '' };
+            }
+            return { status: 0, stdout: '', stderr: '' };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected command: ${exe}` };
+        },
+      });
+
+      assert.equal(exitCode, 1);
+      assert.match(errText, /old-data\/store\.lock/);
+      assert.equal(launchctlCalls.some((args) => args[0] === 'bootstrap'), false);
+      assert.equal(
+        await readFile(plistPath, 'utf8'),
+        oldDirPlistContent,
+        'failed multi-dir cutover must preserve old plist so retries still remember oldDir',
+      );
+    }
+
+    // 5b. Multi-directory switch when launchd is NOT loaded and developer runs terminal `serve` in `oldDir`
+    // (only `oldDir/store.lock` held, no `oldDir/host-app.lock`): `install --data-dir newDir` succeeds with 0 sleeps!
+    {
+      let sleepCalls = 0;
+      const exitCode = await runMacosServiceCli(['install', '--port', '43180', '--data-dir', newDir, '--json'], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        probeLockHeld: async (p) => p === join(oldDir, 'store.lock'),
+        sleepMs: async () => {
+          sleepCalls += 1;
+        },
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+          if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                Label: LAUNCH_AGENT_LABEL,
+                ProgramArguments: [hostExe, '--launched-by-agent', '--port', '43180', '--data-dir', oldDir],
+              }),
+              stderr: '',
+            };
+          }
+          if (exe === '/bin/launchctl' && args[0] === 'print') {
+            return { status: 113, stdout: '', stderr: 'not found' };
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      });
+
+      assert.equal(exitCode, 0);
+      assert.equal(sleepCalls, 0);
+    }
+
+    // 6a. `service uninstall` facing a hung standalone host ignoring SIGTERM reports `stoppedStandaloneHost: false`,
+    // warns on stderr, and still removes plistPath.
+    await writeFile(hostLockPath, `${JSON.stringify({ pid: 44447, port: 43188 })}\n`, { mode: 0o600 });
+    await chmod(hostLockPath, 0o600);
+    await writeFile(
+      plistPath,
+      renderLaunchAgentPlist({ hostExecutablePath: hostExe, port: 43188, dataDir, debugTrace: false }),
+      { mode: 0o644 },
+    );
+    {
+      const out = new PassThrough();
+      let outText = '';
+      out.on('data', (c: Buffer) => (outText += c.toString('utf8')));
+      const errOut = new PassThrough();
+      let errText = '';
+      errOut.on('data', (c: Buffer) => (errText += c.toString('utf8')));
+
+      const exitCode = await runMacosServiceCli(['uninstall', '--data-dir', dataDir, '--json'], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: out,
+        stderr: errOut,
+        probeLockHeld: async (p) => p.endsWith('host-app.lock'),
+        sleepMs: async () => {},
+        signalProcess: () => true,
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                Label: LAUNCH_AGENT_LABEL,
+                ProgramArguments: [hostExe, '--launched-by-agent', '--port', '43188', '--data-dir', dataDir],
+              }),
+              stderr: '',
+            };
+          }
+          if (exe === '/bin/ps') return { status: 0, stdout: `  ${uid} ${hostCommWithSpaces}\n`, stderr: '' };
+          if (exe === '/bin/launchctl' && args[0] === 'print') {
+            return { status: 113, stdout: '', stderr: 'not found' };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected command: ${exe}` };
+        },
+      });
+
+      assert.equal(exitCode, 0);
+      assert.match(errText, /still holds .*host-app\.lock/);
+      const parsed = JSON.parse(outText) as {
+        bootedOut: boolean;
+        stoppedStandaloneHost: boolean;
+        removedPlist: boolean;
+      };
+      assert.equal(parsed.bootedOut, false);
+      assert.equal(parsed.stoppedStandaloneHost, false);
+      assert.equal(parsed.removedPlist, true);
+      await assert.rejects(lstat(plistPath), { code: 'ENOENT' });
+    }
+
+    // 6b. `service uninstall` using the REAL `isLockFileHeld` handles a symlinked `host-app.lock` gracefully:
+    // warns on stderr without throwing and still removes `plistPath`.
+    await rm(hostLockPath, { force: true });
+    await symlink(decoyLockTarget, hostLockPath);
+    await writeFile(
+      plistPath,
+      renderLaunchAgentPlist({ hostExecutablePath: hostExe, port: 43188, dataDir, debugTrace: false }),
+      { mode: 0o644 },
+    );
+    {
+      const out = new PassThrough();
+      let outText = '';
+      out.on('data', (c: Buffer) => (outText += c.toString('utf8')));
+      const errOut = new PassThrough();
+      let errText = '';
+      errOut.on('data', (c: Buffer) => (errText += c.toString('utf8')));
+
+      const exitCode = await runMacosServiceCli(['uninstall', '--data-dir', dataDir, '--json'], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: out,
+        stderr: errOut,
+        // Intentionally omit `probeLockHeld` so real `isLockFileHeld` executes against the symlink.
+        sleepMs: async () => {},
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                Label: LAUNCH_AGENT_LABEL,
+                ProgramArguments: [hostExe, '--launched-by-agent', '--port', '43188', '--data-dir', dataDir],
+              }),
+              stderr: '',
+            };
+          }
+          if (exe === '/bin/launchctl' && args[0] === 'print') {
+            return { status: 113, stdout: '', stderr: 'not found' };
+          }
+          return { status: 1, stdout: '', stderr: `unexpected command: ${exe}` };
+        },
+      });
+
+      assert.equal(exitCode, 0);
+      assert.match(errText, /lock probe warning/);
+      const parsed = JSON.parse(outText) as { removedPlist: boolean };
+      assert.equal(parsed.removedPlist, true);
+      await assert.rejects(lstat(plistPath), { code: 'ENOENT' });
+    }
+    await rm(hostLockPath, { force: true });
+
+    // 7. TOCTOU re-check & `readHostLockPidSafe` boundary guards:
+    // 7a. Lock payload PID changes while `/bin/ps` is running -> post-ps re-check aborts signaling!
+    await writeFile(hostLockPath, `${JSON.stringify({ pid: 44450, port: 43188 })}\n`, { mode: 0o600 });
+    await chmod(hostLockPath, 0o600);
+    {
+      const signaled: number[] = [];
+      let swapped = false;
+
+      const exitCode = await runMacosServiceCli(['install', '--port', '43188', '--data-dir', dataDir], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        probeLockHeld: async () => true,
+        sleepMs: async () => {},
+        signalProcess: (pid) => {
+          signaled.push(pid);
+          return true;
+        },
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+          if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') return { status: 1, stdout: '', stderr: '' };
+          if (exe === '/bin/ps') {
+            if (!swapped && args[2] === '44450') {
+              swapped = true;
+              // Simulate PID 44450 exiting and PID 44451 replacing host-app.lock mid-ps.
+              writeFileSync(hostLockPath, '{"pid":44451,"port":43188}\n', { mode: 0o600 });
+            }
+            if (args[2] === '44450') {
+              return { status: 0, stdout: `  ${uid} ${hostCommWithSpaces}\n`, stderr: '' };
+            }
+            return { status: 0, stdout: `  ${uid} /usr/bin/python3\n`, stderr: '' };
+          }
+          if (exe === '/bin/launchctl' && args[0] === 'print') {
+            return { status: 113, stdout: '', stderr: 'not found' };
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      });
+
+      assert.equal(exitCode, 1);
+      assert.deepEqual(signaled, [], 'must abort SIGTERM when lock PID changes during /bin/ps');
+    }
+
+    // 7b. Hardlinked lock file, oversized lock file (>512B), group-readable dataDir (0755), malformed JSON,
+    // and invalid PIDs (`1`, `process.pid`) are all rejected before calling `/bin/ps` or `signalProcess`.
+    const runRejectedLockProbe = async (): Promise<{ psCalls: number; signalCalls: number; exitCode: number }> => {
+      let psCalls = 0;
+      let signalCalls = 0;
+      const exitCode = await runMacosServiceCli(['install', '--port', '43188', '--data-dir', dataDir], {
+        platform: 'darwin',
+        uid,
+        homeDir,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        probeLockHeld: async () => true,
+        sleepMs: async () => {},
+        signalProcess: () => {
+          signalCalls += 1;
+          return true;
+        },
+        runCommand: (exe, args) => {
+          if (exe === '/usr/bin/codesign') return { status: 0, stdout: '', stderr: '' };
+          if (exe === hostExe && args[0] === '--print-layout') return { status: 0, stdout: '{}', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-lint') return { status: 0, stdout: 'OK', stderr: '' };
+          if (exe === '/usr/bin/plutil' && args[0] === '-convert') return { status: 1, stdout: '', stderr: '' };
+          if (exe === '/bin/ps') {
+            psCalls += 1;
+            return { status: 0, stdout: `  ${uid} ${hostCommWithSpaces}\n`, stderr: '' };
+          }
+          if (exe === '/bin/launchctl' && args[0] === 'print') {
+            return { status: 113, stdout: '', stderr: 'not found' };
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      });
+      return { psCalls, signalCalls, exitCode };
+    };
+
+    // Hardlink (nlink = 2)
+    const hardlinkAlias = join(base, 'host-lock-hardlink');
+    await writeFile(hostLockPath, `${JSON.stringify({ pid: 44460, port: 43188 })}\n`, { mode: 0o600 });
+    await chmod(hostLockPath, 0o600);
+    await link(hostLockPath, hardlinkAlias);
+    assert.deepEqual(await runRejectedLockProbe(), { psCalls: 0, signalCalls: 0, exitCode: 1 });
+    await rm(hardlinkAlias, { force: true });
+
+    // Oversized (>512 bytes)
+    await writeFile(hostLockPath, `${JSON.stringify({ pid: 44461, pad: 'x'.repeat(600) })}\n`, { mode: 0o600 });
+    await chmod(hostLockPath, 0o600);
+    assert.deepEqual(await runRejectedLockProbe(), { psCalls: 0, signalCalls: 0, exitCode: 1 });
+
+    // Malformed JSON and invalid PIDs (1, process.pid)
+    for (const badPayload of ['{not-json', '{"pid":1,"port":43188}\n', JSON.stringify({ pid: process.pid, port: 43188 })]) {
+      await writeFile(hostLockPath, badPayload, { mode: 0o600 });
+      await chmod(hostLockPath, 0o600);
+      assert.deepEqual(await runRejectedLockProbe(), { psCalls: 0, signalCalls: 0, exitCode: 1 });
+    }
+
+    // Group-readable dataDir (0755)
+    await writeFile(hostLockPath, `${JSON.stringify({ pid: 44462, port: 43188 })}\n`, { mode: 0o600 });
+    await chmod(hostLockPath, 0o600);
+    await chmod(dataDir, 0o755);
+    assert.deepEqual(await runRejectedLockProbe(), { psCalls: 0, signalCalls: 0, exitCode: 1 });
+    await chmod(dataDir, 0o700);
+  },
+);
