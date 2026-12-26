@@ -137,7 +137,7 @@ final class HostBundleLayoutTests: XCTestCase {
         XCTAssertEqual(paths.storageLockPath, app.appendingPathComponent("Contents/PlugIns/computer-history-storage-lock.node").path)
         XCTAssertEqual(paths.cliScriptPath, app.appendingPathComponent("Contents/Resources/runtime/dist/server/cli.js").path)
 
-        // Child environment sets all 5 COMPUTER_HISTORY_* vars and strips ambient secrets.
+        // Child environment sets all COMPUTER_HISTORY_* vars (including bundle version & default channel) and strips ambient secrets.
         let childEnv = HostBundlePaths.childEnvironment(
             parentEnv: [
                 "HOME": "/Users/synthetic",
@@ -146,7 +146,12 @@ final class HostBundleLayoutTests: XCTestCase {
                 "OPENAI_API_KEY": "must-not-leak",
             ],
             paths: paths,
-            dataDir: "/tmp/ch-data"
+            dataDir: "/tmp/ch-data",
+            infoDictionary: [
+                "CHDefaultUpdateChannel": "canary",
+                "CFBundleShortVersionString": "0.9.1-canary.2",
+                "CFBundleVersion": "0.9.1.2",
+            ]
         )
         XCTAssertEqual(childEnv["HOME"], "/Users/synthetic")
         XCTAssertEqual(childEnv["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -156,8 +161,26 @@ final class HostBundleLayoutTests: XCTestCase {
         XCTAssertEqual(childEnv["COMPUTER_HISTORY_STORAGE_LOCK_PATH"], paths.storageLockPath)
         XCTAssertEqual(childEnv["COMPUTER_HISTORY_STORAGE_LOCK_MANIFEST_PATH"], paths.storageLockManifestPath)
         XCTAssertEqual(childEnv["COMPUTER_HISTORY_PARENT_LIFELINE"], "1")
+        XCTAssertEqual(childEnv["COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL"], "canary")
+        XCTAssertEqual(childEnv["COMPUTER_HISTORY_APP_SHORT_VERSION"], "0.9.1-canary.2")
+        XCTAssertEqual(childEnv["COMPUTER_HISTORY_APP_BUILD_VERSION"], "0.9.1.2")
         XCTAssertNil(childEnv["AWS_SECRET_ACCESS_KEY"])
         XCTAssertNil(childEnv["OPENAI_API_KEY"])
+
+        // Invalid or absent CHDefaultUpdateChannel falls back to "stable"; blank versions are omitted.
+        let fallbackEnv = HostBundlePaths.childEnvironment(
+            parentEnv: [:],
+            paths: paths,
+            dataDir: "/tmp/ch-data",
+            infoDictionary: [
+                "CHDefaultUpdateChannel": "beta",
+                "CFBundleShortVersionString": "   ",
+                "CFBundleVersion": "",
+            ]
+        )
+        XCTAssertEqual(fallbackEnv["COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL"], "stable")
+        XCTAssertNil(fallbackEnv["COMPUTER_HISTORY_APP_SHORT_VERSION"])
+        XCTAssertNil(fallbackEnv["COMPUTER_HISTORY_APP_BUILD_VERSION"])
 
         // World-writable storage-lock.node is rejected.
         let lockAddon = app.appendingPathComponent("Contents/PlugIns/computer-history-storage-lock.node")

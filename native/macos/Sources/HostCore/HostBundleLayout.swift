@@ -306,7 +306,8 @@ public struct HostBundlePaths: Sendable, Equatable, Codable {
     public static func childEnvironment(
         parentEnv: [String: String],
         paths: HostBundlePaths,
-        dataDir: String
+        dataDir: String,
+        infoDictionary: [String: Any] = Bundle.main.infoDictionary ?? [:]
     ) -> [String: String] {
         let allowedParentKeys = [
             "HOME",
@@ -331,6 +332,21 @@ public struct HostBundlePaths: Sendable, Equatable, Codable {
         env["COMPUTER_HISTORY_STORAGE_LOCK_PATH"] = paths.storageLockPath
         env["COMPUTER_HISTORY_STORAGE_LOCK_MANIFEST_PATH"] = paths.storageLockManifestPath
         env["COMPUTER_HISTORY_PARENT_LIFELINE"] = "1"
+        let defaultChannel =
+            UpdateChannelStore.parseChannel(
+                infoDictionary[UpdateChannelStore.defaultChannelInfoKey] as? String
+            ) ?? .stable
+        env[UpdateChannelStore.defaultChannelEnvKey] = defaultChannel.rawValue
+        if let shortVersion = (infoDictionary["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !shortVersion.isEmpty {
+            env["COMPUTER_HISTORY_APP_SHORT_VERSION"] = shortVersion
+        }
+        if let buildVersion = (infoDictionary["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !buildVersion.isEmpty {
+            env["COMPUTER_HISTORY_APP_BUILD_VERSION"] = buildVersion
+        }
         return env
     }
 

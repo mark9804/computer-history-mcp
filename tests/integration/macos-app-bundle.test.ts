@@ -8,10 +8,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 interface MacosAppBuildModule {
   DEFAULT_SPARKLE_FEED_URL: string;
+  DEFAULT_SPARKLE_CANARY_FEED_URL: string;
   DEFAULT_SPARKLE_PUBLIC_ED_KEY: string;
   SPARKLE_WEEKLY_CHECK_INTERVAL: number;
   validateSparkleFeedUrl(rawUrl: string): string;
   validateSparklePublicEdKey(rawKey: string): string;
+  validateUpdateChannel(rawChannel: string): 'stable' | 'canary';
+  deriveCanaryFeedUrl(stableFeedUrl: string): string;
   parseCliArgs(
     argv: string[],
     env?: NodeJS.ProcessEnv,
@@ -21,7 +24,10 @@ interface MacosAppBuildModule {
     sign: string;
     noTimestamp: boolean;
     printResultJson: boolean;
+    channel: 'stable' | 'canary';
+    shortVersion: string | null;
     sparkleFeedUrl: string;
+    sparkleCanaryFeedUrl: string;
     sparklePublicEdKey: string;
     buildVersion: string | null;
   };
@@ -39,13 +45,16 @@ interface MacosAppBuildModule {
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const onlyMac = { skip: process.platform !== 'darwin' };
 
-test('parseCliArgs tolerates pnpm-forwarded -- separator while still validating Sparkle and option values', async () => {
+test('parseCliArgs tolerates pnpm-forwarded -- separator while still validating Sparkle, channel, and option values', async () => {
   const {
     DEFAULT_SPARKLE_FEED_URL,
+    DEFAULT_SPARKLE_CANARY_FEED_URL,
     DEFAULT_SPARKLE_PUBLIC_ED_KEY,
     parseCliArgs,
     validateSparkleFeedUrl,
     validateSparklePublicEdKey,
+    validateUpdateChannel,
+    deriveCanaryFeedUrl,
   } = (await import(
     pathToFileURL(join(ROOT, 'scripts/build-macos-app.mjs')).href,
   )) as MacosAppBuildModule;
@@ -58,12 +67,18 @@ test('parseCliArgs tolerates pnpm-forwarded -- separator while still validating 
       '--no-timestamp',
       '--sign',
       'ad-hoc',
+      '--channel',
+      'canary',
+      '--short-version',
+      '0.9.1-canary.2',
       '--sparkle-feed-url',
       'https://updates.example.com/appcast.xml',
+      '--sparkle-canary-feed-url',
+      'https://updates.example.com/canary/appcast.xml',
       '--sparkle-public-ed-key',
       syntheticEdKey,
       '--build-version',
-      '42',
+      '0.9.1.2',
     ],
     {},
   );
@@ -71,22 +86,46 @@ test('parseCliArgs tolerates pnpm-forwarded -- separator while still validating 
   assert.equal(withSeparator.noTimestamp, true);
   assert.equal(withSeparator.sign, 'ad-hoc');
   assert.equal(withSeparator.outPath, null);
+  assert.equal(withSeparator.channel, 'canary');
+  assert.equal(withSeparator.shortVersion, '0.9.1-canary.2');
   assert.equal(withSeparator.sparkleFeedUrl, 'https://updates.example.com/appcast.xml');
+  assert.equal(withSeparator.sparkleCanaryFeedUrl, 'https://updates.example.com/canary/appcast.xml');
   assert.equal(withSeparator.sparklePublicEdKey, syntheticEdKey);
-  assert.equal(withSeparator.buildVersion, '42');
+  assert.equal(withSeparator.buildVersion, '0.9.1.2');
 
   const direct = parseCliArgs(['--install'], {});
   assert.equal(direct.install, true);
   assert.equal(direct.noTimestamp, false);
+  assert.equal(direct.channel, 'stable');
+  assert.equal(direct.shortVersion, null);
   assert.equal(direct.sparkleFeedUrl, DEFAULT_SPARKLE_FEED_URL);
+  assert.equal(direct.sparkleCanaryFeedUrl, DEFAULT_SPARKLE_CANARY_FEED_URL);
   assert.equal(direct.sparklePublicEdKey, DEFAULT_SPARKLE_PUBLIC_ED_KEY);
   assert.equal(validateSparklePublicEdKey(DEFAULT_SPARKLE_PUBLIC_ED_KEY), DEFAULT_SPARKLE_PUBLIC_ED_KEY);
   assert.equal(direct.buildVersion, null);
+
+  // Fork GitHub stable URL derives matching fork canary URL automatically.
+  const forkArgs = parseCliArgs(
+    ['--sparkle-feed-url', 'https://github.com/acme-org/fork/releases/latest/download/appcast.xml'],
+    { COMPUTER_HISTORY_UPDATE_CHANNEL: 'canary' },
+  );
+  assert.equal(forkArgs.channel, 'canary');
+  assert.equal(
+    forkArgs.sparkleCanaryFeedUrl,
+    'https://github.com/acme-org/fork/releases/download/canary/appcast.xml',
+  );
+  assert.equal(
+    deriveCanaryFeedUrl('https://updates.example.com/custom.xml'),
+    DEFAULT_SPARKLE_CANARY_FEED_URL,
+  );
 
   // Explicit empty `--sparkle-public-ed-key ""` clears the baked default for unsigned/local experiments.
   const clearedKey = parseCliArgs(['--sparkle-public-ed-key', ''], {});
   assert.equal(clearedKey.sparklePublicEdKey, '');
 
+  assert.equal(validateUpdateChannel('stable'), 'stable');
+  assert.equal(validateUpdateChannel('canary'), 'canary');
+  assert.throws(() => validateUpdateChannel('beta'), /invalid-update-channel/);
   assert.equal(validateSparkleFeedUrl(DEFAULT_SPARKLE_FEED_URL), DEFAULT_SPARKLE_FEED_URL);
   assert.equal(validateSparklePublicEdKey(''), '');
   assert.equal(validateSparklePublicEdKey(syntheticEdKey), syntheticEdKey);
@@ -96,7 +135,11 @@ test('parseCliArgs tolerates pnpm-forwarded -- separator while still validating 
 
   assert.throws(() => parseCliArgs(['--out', '--']), /missing value for --out/);
   assert.throws(() => parseCliArgs(['--sign', '--']), /missing value for --sign/);
+  assert.throws(() => parseCliArgs(['--channel', 'nightly']), /invalid-update-channel/);
+  assert.throws(() => parseCliArgs(['--channel', '--']), /missing value for --channel/);
+  assert.throws(() => parseCliArgs(['--short-version', '--']), /missing value for --short-version/);
   assert.throws(() => parseCliArgs(['--sparkle-feed-url', '--']), /missing value for --sparkle-feed-url/);
+  assert.throws(() => parseCliArgs(['--sparkle-canary-feed-url', '--']), /missing value for --sparkle-canary-feed-url/);
   assert.throws(() => parseCliArgs(['--sparkle-public-ed-key', '--']), /missing value for --sparkle-public-ed-key/);
   assert.throws(() => parseCliArgs(['--build-version', '--']), /missing value for --build-version/);
   assert.throws(() => parseCliArgs(['--build-version', '   ']), /missing value for --build-version/);
@@ -201,12 +244,16 @@ test(
         '--sign',
         'ad-hoc',
         '--no-timestamp',
+        '--channel',
+        'canary',
+        '--short-version',
+        '0.9.1-canary.2',
         '--sparkle-feed-url',
         customFeedUrl,
         '--sparkle-public-ed-key',
         syntheticEdKey,
         '--build-version',
-        '20261226',
+        '0.9.1.2',
         '--print-result-json',
       ],
       { cwd: ROOT, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
@@ -248,9 +295,15 @@ test(
     assert.equal(infoPlist.LSUIElement, true);
     assert.equal(infoPlist.LSMinimumSystemVersion, '15.0');
     assert.equal(infoPlist.CFBundleExecutable, 'ComputerHistoryHost');
+    assert.equal(infoPlist.CFBundleShortVersionString, '0.9.1-canary.2');
+    assert.equal(infoPlist.CFBundleVersion, '0.9.1.2');
+    assert.equal(infoPlist.CHDefaultUpdateChannel, 'canary');
+    assert.equal(
+      infoPlist.CHCanaryFeedURL,
+      'https://github.com/mark9804/computer-history-mcp/releases/download/canary/appcast.xml',
+    );
     assert.equal(infoPlist.SUFeedURL, customFeedUrl);
     assert.equal(infoPlist.SUPublicEDKey, syntheticEdKey);
-    assert.equal(infoPlist.CFBundleVersion, '20261226');
     assert.equal(infoPlist.SUScheduledCheckInterval, 604800);
     assert.equal(infoPlist.SUAutomaticallyUpdate, false);
     assert.equal(infoPlist.SUAllowsAutomaticUpdates, false);
@@ -337,6 +390,9 @@ test(
           COMPUTER_HISTORY_NATIVE_MANIFEST_DIR: layout.nativeManifestDir,
           COMPUTER_HISTORY_STORAGE_LOCK_PATH: layout.storageLockPath,
           COMPUTER_HISTORY_STORAGE_LOCK_MANIFEST_PATH: layout.storageLockManifestPath,
+          COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL: 'canary',
+          COMPUTER_HISTORY_APP_SHORT_VERSION: '0.9.1-canary.2',
+          COMPUTER_HISTORY_APP_BUILD_VERSION: '0.9.1.2',
         },
       },
     );
@@ -373,8 +429,14 @@ test(
       const body = (await statusRes.json()) as {
         status: { state: string };
         stdioLauncher: { command: string; args: string[] };
+        appInfo?: { version: string; buildVersion?: string; updateChannel?: string };
       };
       assert.equal(body.status.state, 'not-initialized');
+      assert.deepEqual(body.appInfo, {
+        version: '0.9.1-canary.2',
+        buildVersion: '0.9.1.2',
+        updateChannel: 'canary',
+      });
       assert.equal(await realpath(body.stdioLauncher.command), await realpath(layout.nodeExecutablePath));
       assert.equal(await realpath(body.stdioLauncher.args[0]!), await realpath(layout.cliScriptPath));
       assert.equal(body.stdioLauncher.args[1], 'stdio');

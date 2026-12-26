@@ -29,7 +29,7 @@ import type { LayoutGuide, LayoutGuideStoreOptions } from './layout-guides.ts';
 
 export const MCP_SERVER_INFO = Object.freeze({
   name: 'computer-history-mcp',
-  version: '0.2.0',
+  version: '0.9.0',
 });
 
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'] as const;

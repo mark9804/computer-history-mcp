@@ -12,8 +12,32 @@ const APP_NAME = 'ComputerHistoryHost.app';
 
 export const DEFAULT_SPARKLE_FEED_URL =
   'https://github.com/mark9804/computer-history-mcp/releases/latest/download/appcast.xml';
+export const DEFAULT_SPARKLE_CANARY_FEED_URL =
+  'https://github.com/mark9804/computer-history-mcp/releases/download/canary/appcast.xml';
 export const DEFAULT_SPARKLE_PUBLIC_ED_KEY = 'LvXG+1XJ49hulYo95xiF/ek7Te9uwPb9AxsoM17KlbE=';
 export const SPARKLE_WEEKLY_CHECK_INTERVAL = 604800;
+
+const STABLE_APPCAST_PATH_SUFFIX = '/releases/latest/download/appcast.xml';
+const CANARY_APPCAST_PATH_SUFFIX = '/releases/download/canary/appcast.xml';
+
+export function validateUpdateChannel(rawChannel) {
+  const trimmed = String(rawChannel || '').trim();
+  if (trimmed === 'stable' || trimmed === 'canary') {
+    return trimmed;
+  }
+  throw new Error(`invalid-update-channel: expected 'stable' or 'canary' (got ${trimmed || '<empty>'})`);
+}
+
+export function deriveCanaryFeedUrl(stableFeedUrl) {
+  const validStable = validateSparkleFeedUrl(stableFeedUrl);
+  const parsed = new URL(validStable);
+  if (parsed.pathname.endsWith(STABLE_APPCAST_PATH_SUFFIX)) {
+    parsed.pathname =
+      parsed.pathname.slice(0, -STABLE_APPCAST_PATH_SUFFIX.length) + CANARY_APPCAST_PATH_SUFFIX;
+    return parsed.href;
+  }
+  return DEFAULT_SPARKLE_CANARY_FEED_URL;
+}
 
 export function validateSparkleFeedUrl(rawUrl) {
   const trimmed = String(rawUrl || '').trim();
@@ -183,7 +207,10 @@ export function parseCliArgs(argv, env = process.env) {
   let sign = env.COMPUTER_HISTORY_CODESIGN_IDENTITY?.trim() || 'auto';
   let noTimestamp = false;
   let printResultJson = false;
+  let channel = env.COMPUTER_HISTORY_UPDATE_CHANNEL?.trim() || 'stable';
+  let shortVersion = env.COMPUTER_HISTORY_SHORT_VERSION?.trim() || null;
   let sparkleFeedUrl = env.COMPUTER_HISTORY_SPARKLE_FEED_URL?.trim() || DEFAULT_SPARKLE_FEED_URL;
+  let explicitSparkleCanaryFeedUrl = env.COMPUTER_HISTORY_SPARKLE_CANARY_FEED_URL?.trim() || null;
   let sparklePublicEdKey =
     env.COMPUTER_HISTORY_SPARKLE_PUBLIC_ED_KEY !== undefined
       ? env.COMPUTER_HISTORY_SPARKLE_PUBLIC_ED_KEY.trim()
@@ -209,10 +236,22 @@ export function parseCliArgs(argv, env = process.env) {
       noTimestamp = true;
     } else if (arg === '--print-result-json') {
       printResultJson = true;
+    } else if (arg === '--channel') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--') || !val.trim()) throw new Error('missing value for --channel');
+      channel = val.trim();
+    } else if (arg === '--short-version') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--') || !val.trim()) throw new Error('missing value for --short-version');
+      shortVersion = val.trim();
     } else if (arg === '--sparkle-feed-url') {
       const val = argv[++i];
       if (!val || val.startsWith('--')) throw new Error('missing value for --sparkle-feed-url');
       sparkleFeedUrl = val;
+    } else if (arg === '--sparkle-canary-feed-url') {
+      const val = argv[++i];
+      if (!val || val.startsWith('--')) throw new Error('missing value for --sparkle-canary-feed-url');
+      explicitSparkleCanaryFeedUrl = val;
     } else if (arg === '--sparkle-public-ed-key') {
       const val = argv[++i];
       if (val === undefined || val.startsWith('--')) throw new Error('missing value for --sparkle-public-ed-key');
@@ -229,7 +268,10 @@ export function parseCliArgs(argv, env = process.env) {
           '  --install                                Atomically install to ~/Applications/ComputerHistoryHost.app',
           '  --sign <auto|ad-hoc|identity>            Code signing mode (default: auto)',
           '  --no-timestamp                           Disable Apple secure timestamping',
-          '  --sparkle-feed-url <https-url>           Override Sparkle appcast SUFeedURL',
+          '  --channel <stable|canary>                Default update channel baked into Info.plist (default: stable)',
+          '  --short-version <version>                Override CFBundleShortVersionString (defaults to package.json version)',
+          '  --sparkle-feed-url <https-url>           Override Sparkle stable appcast SUFeedURL',
+          '  --sparkle-canary-feed-url <https-url>    Override Sparkle canary appcast CHCanaryFeedURL',
           '  --sparkle-public-ed-key <base64>         Set Sparkle SUPublicEDKey (32-byte Ed25519 Base64)',
           '  --build-version <version>                Override CFBundleVersion (defaults to package.json version)',
           '  --print-result-json                      Print machine-readable build summary JSON',
@@ -240,13 +282,22 @@ export function parseCliArgs(argv, env = process.env) {
       throw new Error(`unknown option: ${arg}`);
     }
   }
+  const validatedChannel = validateUpdateChannel(channel);
+  const validatedFeedUrl = validateSparkleFeedUrl(sparkleFeedUrl);
+  const validatedCanaryFeedUrl = explicitSparkleCanaryFeedUrl
+    ? validateSparkleFeedUrl(explicitSparkleCanaryFeedUrl)
+    : deriveCanaryFeedUrl(validatedFeedUrl);
+
   return {
     outPath,
     install,
     sign,
     noTimestamp,
     printResultJson,
-    sparkleFeedUrl: validateSparkleFeedUrl(sparkleFeedUrl),
+    channel: validatedChannel,
+    shortVersion,
+    sparkleFeedUrl: validatedFeedUrl,
+    sparkleCanaryFeedUrl: validatedCanaryFeedUrl,
     sparklePublicEdKey: validateSparklePublicEdKey(sparklePublicEdKey),
     buildVersion,
   };
@@ -324,13 +375,17 @@ function xmlEscape(value) {
 function buildInfoPlist({
   shortVersion,
   buildVersion,
+  updateChannel,
   sparkleFeedUrl,
+  sparkleCanaryFeedUrl,
   sparklePublicEdKey,
   enableAutomaticChecks,
 }) {
   const safeShortVersion = xmlEscape(shortVersion);
   const safeBuildVersion = xmlEscape(buildVersion);
+  const safeUpdateChannel = xmlEscape(updateChannel);
   const safeFeedUrl = xmlEscape(sparkleFeedUrl);
+  const safeCanaryFeedUrl = xmlEscape(sparkleCanaryFeedUrl);
   const lines = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -364,6 +419,10 @@ function buildInfoPlist({
     '  <true/>',
     '  <key>NSAppleEventsUsageDescription</key>',
     '  <string>Computer History inspects browser tabs only when browser capture is explicitly enabled to avoid private browsing windows.</string>',
+    '  <key>CHDefaultUpdateChannel</key>',
+    `  <string>${safeUpdateChannel}</string>`,
+    '  <key>CHCanaryFeedURL</key>',
+    `  <string>${safeCanaryFeedUrl}</string>`,
     '  <key>SUFeedURL</key>',
     `  <string>${safeFeedUrl}</string>`,
   ];
@@ -1005,6 +1064,7 @@ export async function buildMacosApp(rawArgs = process.argv.slice(2), options = {
 
     // 8. Write and lint Info.plist.
     const infoPlistPath = join(contentsDir, 'Info.plist');
+    const shortVersion = args.shortVersion || pkgJson.version;
     const buildVersion = args.buildVersion || pkgJson.version;
     // Enable automatic update checks only for Developer ID / explicit release certificate builds
     // (never for ad-hoc or local Apple Development builds).
@@ -1015,9 +1075,11 @@ export async function buildMacosApp(rawArgs = process.argv.slice(2), options = {
     await writeFile(
       infoPlistPath,
       buildInfoPlist({
-        shortVersion: pkgJson.version,
+        shortVersion,
         buildVersion,
+        updateChannel: args.channel,
         sparkleFeedUrl: args.sparkleFeedUrl,
+        sparkleCanaryFeedUrl: args.sparkleCanaryFeedUrl,
         sparklePublicEdKey: args.sparklePublicEdKey,
         enableAutomaticChecks,
       }),
@@ -1103,7 +1165,12 @@ export async function buildMacosApp(rawArgs = process.argv.slice(2), options = {
     const summary = {
       ok: true,
       bundleId: BUNDLE_ID,
-      version: pkgJson.version,
+      version: shortVersion,
+      shortVersion,
+      buildVersion,
+      channel: args.channel,
+      sparkleFeedUrl: args.sparkleFeedUrl,
+      sparkleCanaryFeedUrl: args.sparkleCanaryFeedUrl,
       arch: process.arch,
       nodeVersion: process.versions.node,
       signingMode: signingPlan.mode,

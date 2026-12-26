@@ -1,5 +1,6 @@
 import * as React from 'react';
 import type {
+  AppBuildInfo,
   AuditEvent,
   AuditLogLevel,
   AuditQuery,
@@ -13,6 +14,7 @@ import type {
   NormalizedCaptureStartOptions,
   PermissionStatus,
   ServiceStatus,
+  StatusApiResponse,
   StdioLauncherSpec,
   StorageInitProgress,
 } from '../shared/api-types.ts';
@@ -84,6 +86,7 @@ export function App() {
   const [permissions, setPermissions] = React.useState<PermissionStatus | null>(null);
   const [dataRoot, setDataRoot] = React.useState('');
   const [stdioLauncher, setStdioLauncher] = React.useState<StdioLauncherSpec | undefined>(undefined);
+  const [appInfo, setAppInfo] = React.useState<AppBuildInfo | null>(null);
   const [draftScope, setDraftScope] = React.useState<NormalizedCaptureStartOptions>(() => cloneDefaultScope());
   const [dismissedOpaqueApps, setDismissedOpaqueApps] = React.useState<string[]>([]);
   const draftTouchedRef = React.useRef(false);
@@ -147,6 +150,7 @@ export function App() {
     setInitProgress(null);
     setStatus(null);
     setPermissions(null);
+    setAppInfo(null);
     setLastUpdatedAtMs(null);
     setCreatedToken(null);
     setActiveAuditQuery(createDefaultAuditQuery());
@@ -185,19 +189,14 @@ export function App() {
     storageWatermark: storageWatermarkOf(status?.storage),
   };
 
-  const applyStatusResponse = React.useCallback(
-    (statusRes: {
-      status: ServiceStatus;
-      permissions?: PermissionStatus;
-      dataRoot: string;
-      stdioLauncher?: StdioLauncherSpec;
-    }) => {
+  const applyStatusResponse = React.useCallback((statusRes: StatusApiResponse) => {
       setStatus(statusRes.status);
       if (statusRes.permissions !== undefined) {
         setPermissions(statusRes.permissions);
       }
       setDataRoot(statusRes.dataRoot);
       setStdioLauncher(statusRes.stdioLauncher);
+      setAppInfo(statusRes.appInfo ?? null);
       setLastUpdatedAtMs(Date.now());
       if (!draftTouchedRef.current) {
         if (statusRes.status.activeScope) {
@@ -690,7 +689,42 @@ export function App() {
         <div className="chmcp-brand">
           <img src="/icon.svg" alt="" />
           <div>
-            <h1>{t('appTitle')}</h1>
+            <div className="chmcp-brand-title-row">
+              <h1>{t('appTitle')}</h1>
+              {appInfo ? (
+                <div className="chmcp-brand-meta">
+                  <span
+                    className="chmcp-version-pill chmcp-mono"
+                    title={
+                      appInfo.buildVersion
+                        ? `${t('appBuildLabel')}: ${appInfo.buildVersion}`
+                        : undefined
+                    }
+                  >
+                    {appInfo.version.startsWith('v') || appInfo.version.startsWith('V')
+                      ? appInfo.version
+                      : `v${appInfo.version}`}
+                  </span>
+                  {appInfo.updateChannel ? (
+                    <span
+                      className="chmcp-channel-pill"
+                      data-channel={appInfo.updateChannel}
+                      title={`${t('updateChannelLabel')}: ${t(
+                        appInfo.updateChannel === 'canary'
+                          ? 'updateChannel_canary'
+                          : 'updateChannel_stable',
+                      )}`}
+                    >
+                      {t(
+                        appInfo.updateChannel === 'canary'
+                          ? 'updateChannel_canary'
+                          : 'updateChannel_stable',
+                      )}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
             <p className="chmcp-subtitle">{t('appSubtitle')}</p>
           </div>
         </div>

@@ -148,13 +148,37 @@ final class MenuProjectionTests: XCTestCase {
             workerState: .faulted,
             status: nil,
             port: 43180,
-            updateState: HostUpdateMenuState(canCheckForUpdates: true, pendingVersion: "0.3.2")
+            updateState: HostUpdateMenuState(
+                canCheckForUpdates: true,
+                pendingVersion: "0.9.1-canary.2",
+                updateChannel: .canary
+            )
         )
         XCTAssertEqual(faultedWithUpdate.badgeState, .attention)
         XCTAssertTrue(faultedWithUpdate.showRestartServer)
         XCTAssertTrue(faultedWithUpdate.canCheckForUpdates)
         XCTAssertTrue(faultedWithUpdate.hasPendingUpdate)
-        XCTAssertEqual(faultedWithUpdate.updateMenuTitle, "Update Available (v0.3.2)...")
+        XCTAssertEqual(faultedWithUpdate.updateMenuTitle, "Update Available (v0.9.1-canary.2)...")
+        XCTAssertEqual(faultedWithUpdate.updateChannel, .canary)
+
+        // Update channel propagates through starting (nil status) and running projections, even in ad-hoc dev builds.
+        let startingCanary = MenuProjection.project(
+            workerState: .starting,
+            status: nil,
+            port: 43180,
+            updateState: HostUpdateMenuState(canCheckForUpdates: false, updateChannel: .canary)
+        )
+        XCTAssertEqual(startingCanary.updateChannel, .canary)
+        XCTAssertFalse(startingCanary.canCheckForUpdates)
+
+        let runningCanary = MenuProjection.project(
+            workerState: .running,
+            status: ObservedStatus(state: "running", reason: ""),
+            port: 43180,
+            updateState: HostUpdateMenuState(canCheckForUpdates: true, updateChannel: .canary)
+        )
+        XCTAssertEqual(runningCanary.updateChannel, .canary)
+        XCTAssertEqual(enabledIdle.updateChannel, .stable)
     }
 
     func testStatusResponseParserPreservesOpaqueActiveScopeJSON() throws {

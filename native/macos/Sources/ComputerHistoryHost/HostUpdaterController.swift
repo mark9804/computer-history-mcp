@@ -5,8 +5,10 @@ import HostCore
 
 @MainActor
 final class HostUpdaterController: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate {
+    private let dataDir: String
     private let logWriter: BoundedLogWriter
     private let availability: HostUpdaterAvailability
+    private var currentChannel: HostUpdateChannel
     private var reminderState = GentleUpdateReminderState()
     private var sparkleController: SPUStandardUpdaterController?
     private var canCheckObservation: NSKeyValueObservation?
@@ -16,13 +18,21 @@ final class HostUpdaterController: NSObject, SPUUpdaterDelegate, SPUStandardUser
 
     var onStateChange: (@MainActor (HostUpdateMenuState) -> Void)?
 
-    init(executablePath: String, logWriter: BoundedLogWriter) {
+    init(executablePath: String, dataDir: String, logWriter: BoundedLogWriter) {
+        self.dataDir = dataDir
         self.logWriter = logWriter
+        let infoDictionary = Bundle.main.infoDictionary ?? [:]
+        let environment = ProcessInfo.processInfo.environment
         let teamId = HostUpdatePolicy.detectTeamIdentifier(executablePath: executablePath)
         self.availability = HostUpdatePolicy.evaluate(
-            infoDictionary: Bundle.main.infoDictionary ?? [:],
+            infoDictionary: infoDictionary,
             teamIdentifier: teamId,
-            environment: ProcessInfo.processInfo.environment
+            environment: environment
+        )
+        self.currentChannel = UpdateChannelStore.resolveChannel(
+            dataDir: dataDir,
+            infoDictionary: infoDictionary,
+            environment: environment
         )
         super.init()
     }
@@ -45,6 +55,7 @@ final class HostUpdaterController: NSObject, SPUUpdaterDelegate, SPUStandardUser
             )
             do {
                 try controller.updater.start()
+                _ = controller.updater.clearFeedURLFromUserDefaults()
                 self.sparkleController = controller
                 self.canCheckForUpdatesState = controller.updater.canCheckForUpdates
                 self.canCheckObservation = controller.updater.observe(
@@ -88,24 +99,32 @@ final class HostUpdaterController: NSObject, SPUUpdaterDelegate, SPUStandardUser
             return HostUpdateMenuState(
                 canCheckForUpdates: canCheckForUpdatesState,
                 pendingVersion: reminderState.pendingVersion,
-                disabledReason: nil
+                disabledReason: nil,
+                updateChannel: currentChannel
             )
         }
         if let startErrorMessage {
             return HostUpdateMenuState(
                 canCheckForUpdates: false,
                 pendingVersion: nil,
-                disabledReason: startErrorMessage
+                disabledReason: startErrorMessage,
+                updateChannel: currentChannel
             )
         }
         if case .disabled(let reason) = availability {
             return HostUpdateMenuState(
                 canCheckForUpdates: false,
                 pendingVersion: nil,
-                disabledReason: reason.menuTooltip
+                disabledReason: reason.menuTooltip,
+                updateChannel: currentChannel
             )
         }
-        return .unavailable
+        return HostUpdateMenuState(
+            canCheckForUpdates: false,
+            pendingVersion: nil,
+            disabledReason: HostUpdaterDisableReason.unsignedOrAdHocBuild.menuTooltip,
+            updateChannel: currentChannel
+        )
     }
 
     func checkForUpdates() {
@@ -114,6 +133,35 @@ final class HostUpdaterController: NSObject, SPUUpdaterDelegate, SPUStandardUser
         // appears in front of other applications.
         NSApp.activate()
         sparkleController.checkForUpdates(nil)
+    }
+
+    func setUpdateChannel(_ nextChannel: HostUpdateChannel) {
+        guard nextChannel != currentChannel else { return }
+        do {
+            try UpdateChannelStore.saveChannel(nextChannel, dataDir: dataDir)
+        } catch {
+            logWriter.append(rawText: "[host] failed to save update channel \(nextChannel.rawValue): \(error)\n")
+            return
+        }
+        currentChannel = nextChannel
+        reminderState.clearPendingReminder()
+        logWriter.append(rawText: "[host] update channel set to \(nextChannel.rawValue)\n")
+        onStateChange?(menuState)
+        sparkleController?.updater.resetUpdateCycle()
+    }
+
+    func reloadChannelFromDiskIfNeeded() {
+        let resolved = UpdateChannelStore.resolveChannel(
+            dataDir: dataDir,
+            infoDictionary: Bundle.main.infoDictionary ?? [:],
+            environment: ProcessInfo.processInfo.environment
+        )
+        guard resolved != currentChannel else { return }
+        currentChannel = resolved
+        reminderState.clearPendingReminder()
+        logWriter.append(rawText: "[host] update channel reloaded from disk: \(resolved.rawValue)\n")
+        onStateChange?(menuState)
+        sparkleController?.updater.resetUpdateCycle()
     }
 
     private func updateCanCheckForUpdates(_ nextValue: Bool) {
@@ -195,6 +243,17 @@ final class HostUpdaterController: NSObject, SPUUpdaterDelegate, SPUStandardUser
     }
 
     // MARK: - SPUUpdaterDelegate
+
+    func allowedChannels(for updater: SPUUpdater) -> Set<String> {
+        currentChannel == .canary ? Set(["canary"]) : Set()
+    }
+
+    func feedURLString(for updater: SPUUpdater) -> String? {
+        guard case .enabled(let stableFeedURL, let canaryFeedURL) = availability else {
+            return nil
+        }
+        return (currentChannel == .canary ? canaryFeedURL : stableFeedURL).absoluteString
+    }
 
     nonisolated func updaterDidNotFindUpdate(_ updater: SPUUpdater) {
         if Thread.isMainThread {
