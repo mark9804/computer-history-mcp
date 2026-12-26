@@ -233,8 +233,17 @@ test(
     mod.validateXmlWellFormed(gen1Xml);
     assert.match(gen1Xml, /<sparkle:hardwareRequirements>arm64<\/sparkle:hardwareRequirements>/);
     assert.equal(gen1Xml.includes('0.2.9'), false, 'commented-out item must never be revived');
-    assert.equal(gen1Xml.includes('evil.example.com'), false, 'CDATA-spoofed malicious enclosure must be rejected');
     assert.equal(gen1Xml.includes('0.2.8'), false, 'spoofed item must be dropped');
+    assert.equal(gen1Xml.includes('malicious.zip'), false, 'CDATA-spoofed malicious enclosure must be rejected');
+    const enclosureUrls = [...gen1Xml.matchAll(/<enclosure\b[^>]*\burl=(?:"([^"]+)"|'([^']+)')/g)].map(
+      (m) => m[1] ?? m[2] ?? '',
+    );
+    assert.equal(enclosureUrls.length, 3, 'must retain exactly 3 enclosure items');
+    for (const rawUrl of enclosureUrls) {
+      const parsedUrl = new URL(rawUrl);
+      assert.equal(parsedUrl.origin, 'https://github.com');
+      assert.equal(parsedUrl.pathname.startsWith(`/${repo}/releases/download/`), true);
+    }
     assert.equal(gen1Xml.includes('<sparkle:version>0.1.0</sparkle:version>'), false, '4th item must be pruned');
     assert.match(gen1Xml, /&lt;xml&gt; &amp; &quot;quotes&quot; with \]\]&gt; token/);
 
