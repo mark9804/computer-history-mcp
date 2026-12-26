@@ -11,6 +11,7 @@ import {
   HISTORY_QUERY_KINDS,
 } from '../shared/api-types.ts';
 import type {
+  AppBuildInfo,
   AuditCategory,
   AuditDetailValue,
   AuditLogLevel,
@@ -33,7 +34,8 @@ import { validateCaptureStartOptions } from '../shared/app-policy.ts';
 import { HistoryOperationError } from '../host/service/history-service.ts';
 import { AuditStore, AuditValidationError, MAX_AUDIT_QUERY_LIMIT } from './audit-store.ts';
 import { AuthStore, AuthValidationError } from './auth-store.ts';
-import { createMcpHandler } from './mcp-handler.ts';
+import { createMcpHandler, MCP_SERVER_INFO } from './mcp-handler.ts';
+import { hasUpdateChannelConfig, readUpdateChannel } from './update-channel.ts';
 
 export const DEFAULT_HTTP_HOST = '127.0.0.1';
 export const DEFAULT_HTTP_PORT = 43180;
@@ -794,6 +796,16 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
           }
         }
       }
+      const appVersion = process.env.COMPUTER_HISTORY_APP_SHORT_VERSION?.trim() || MCP_SERVER_INFO.version;
+      const appBuildVersion = process.env.COMPUTER_HISTORY_APP_BUILD_VERSION?.trim();
+      const includeUpdateChannel =
+        status.platform === 'darwin' || (await hasUpdateChannelConfig(status.dataRoot));
+      const updateChannel = includeUpdateChannel ? await readUpdateChannel(status.dataRoot) : undefined;
+      const appInfo: AppBuildInfo = {
+        version: appVersion,
+        ...(appBuildVersion ? { buildVersion: appBuildVersion } : {}),
+        ...(updateChannel ? { updateChannel } : {}),
+      };
       const response: StatusApiResponse = {
         status,
         ...(permissions !== undefined ? { permissions } : {}),
@@ -802,6 +814,7 @@ export async function startHttpServer(options: HttpServerOptions): Promise<Runni
           command: process.execPath,
           args: [join(pkgRoot, 'dist', 'server', 'cli.js'), 'stdio'],
         },
+        appInfo,
       };
       sendJson(res, 200, response);
       return;

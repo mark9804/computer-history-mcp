@@ -116,11 +116,47 @@ code, pre, .chmcp-mono {
   flex-shrink: 0;
 }
 
+.chmcp-brand-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .chmcp-brand h1 {
   margin: 0;
   font-size: 20px;
   font-weight: 600;
   letter-spacing: -0.02em;
+}
+
+.chmcp-brand-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.chmcp-version-pill,
+.chmcp-channel-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--chmcp-border);
+  background: var(--chmcp-surface-2);
+  color: var(--chmcp-text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.chmcp-channel-pill[data-channel="canary"] {
+  border-color: var(--chmcp-brand-border);
+  background: var(--chmcp-brand-soft);
+  color: var(--chmcp-badge-brand-fg);
+  font-weight: 600;
 }
 
 .chmcp-subtitle {

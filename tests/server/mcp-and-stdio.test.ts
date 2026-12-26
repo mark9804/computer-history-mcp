@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { lstat, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer as createNetServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -20,6 +20,7 @@ import { startHttpServer } from '../../src/server/http-server.ts';
 import {
   buildBoundedToolResult,
   MAX_MCP_TOOL_OUTPUT_BYTES,
+  MCP_SERVER_INFO,
   UNTRUSTED_EVIDENCE_NOTE,
 } from '../../src/server/mcp-handler.ts';
 import { runStdioProxy } from '../../src/server/stdio-proxy.ts';
@@ -75,6 +76,12 @@ test('MCP HTTP endpoint enforces client lease scopes, protocol versions, and imm
       ttlMs: null,
     });
 
+    const pkgJson = JSON.parse(await readFile(join(REPO_ROOT, 'package.json'), 'utf8')) as {
+      version: string;
+    };
+    assert.equal(MCP_SERVER_INFO.version, '0.9.0');
+    assert.equal(MCP_SERVER_INFO.version, pkgJson.version);
+
     // Protocol version negotiation: 2025-03-26 and 2024-11-05.
     for (const version of ['2025-03-26', '2024-11-05']) {
       const initRes = await mcpPost(srv.mcpUrl, readOnly.token, {
@@ -94,7 +101,8 @@ test('MCP HTTP endpoint enforces client lease scopes, protocol versions, and imm
       };
       assert.equal(initBody.result.protocolVersion, version);
       assert.equal(initBody.result.serverInfo.name, 'computer-history-mcp');
-      assert.equal(initBody.result.serverInfo.version, '0.2.0');
+      assert.equal(initBody.result.serverInfo.version, '0.9.0');
+      assert.equal(initBody.result.serverInfo.version, pkgJson.version);
       assert.deepEqual(initBody.result.capabilities, { tools: {}, resources: {} });
       assert.equal(typeof initBody.result.instructions, 'string');
       assert.ok(initBody.result.instructions?.includes('history_layout_guide'));

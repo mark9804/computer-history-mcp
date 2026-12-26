@@ -163,21 +163,25 @@ public struct HostUpdateMenuState: Sendable, Equatable {
     public static let unavailable = HostUpdateMenuState(
         canCheckForUpdates: false,
         pendingVersion: nil,
-        disabledReason: HostUpdaterDisableReason.unsignedOrAdHocBuild.menuTooltip
+        disabledReason: HostUpdaterDisableReason.unsignedOrAdHocBuild.menuTooltip,
+        updateChannel: .stable
     )
 
     public let canCheckForUpdates: Bool
     public let pendingVersion: String?
     public let disabledReason: String?
+    public let updateChannel: HostUpdateChannel
 
     public init(
         canCheckForUpdates: Bool,
         pendingVersion: String? = nil,
-        disabledReason: String? = nil
+        disabledReason: String? = nil,
+        updateChannel: HostUpdateChannel = .stable
     ) {
         self.canCheckForUpdates = canCheckForUpdates
         self.pendingVersion = pendingVersion
         self.disabledReason = disabledReason
+        self.updateChannel = updateChannel
     }
 }
 
@@ -195,6 +199,7 @@ public struct MenuProjection: Sendable, Equatable {
     public let hasPendingUpdate: Bool
     public let updateMenuTitle: String
     public let updateDisabledReason: String?
+    public let updateChannel: HostUpdateChannel
 
     private static let benignPausedReasons: Set<String> = [
         "",
@@ -240,7 +245,8 @@ public struct MenuProjection: Sendable, Equatable {
                 canCheckForUpdates: updateState.canCheckForUpdates,
                 hasPendingUpdate: hasPendingUpdate,
                 updateMenuTitle: updateMenuTitle,
-                updateDisabledReason: updateDisabledReason
+                updateDisabledReason: updateDisabledReason,
+                updateChannel: updateState.updateChannel
             )
         }
 
@@ -258,7 +264,8 @@ public struct MenuProjection: Sendable, Equatable {
                 canCheckForUpdates: updateState.canCheckForUpdates,
                 hasPendingUpdate: hasPendingUpdate,
                 updateMenuTitle: updateMenuTitle,
-                updateDisabledReason: updateDisabledReason
+                updateDisabledReason: updateDisabledReason,
+                updateChannel: updateState.updateChannel
             )
         }
 
@@ -340,7 +347,8 @@ public struct MenuProjection: Sendable, Equatable {
             canCheckForUpdates: updateState.canCheckForUpdates,
             hasPendingUpdate: hasPendingUpdate,
             updateMenuTitle: updateMenuTitle,
-            updateDisabledReason: updateDisabledReason
+            updateDisabledReason: updateDisabledReason,
+            updateChannel: updateState.updateChannel
         )
     }
 }

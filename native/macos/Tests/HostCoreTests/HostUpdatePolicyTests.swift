@@ -1,13 +1,29 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import HostCore
 
 final class HostUpdatePolicyTests: XCTestCase {
     private let validFeedURL = "https://github.com/mark9804/computer-history-mcp/releases/latest/download/appcast.xml"
+    private let derivedCanaryFeedURL = "https://github.com/mark9804/computer-history-mcp/releases/download/canary/appcast.xml"
     // Synthetic 32-byte all-0x11 Base64 string (not a real key).
     private let validSyntheticEdKey = Data(repeating: 0x11, count: 32).base64EncodedString()
 
-    func testEvaluateEnforcesEnvironmentFeedKeyAndTeamIdGates() throws {
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ch-update-channel-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        return dir
+    }
+
+    func testEvaluateEnforcesEnvironmentFeedKeyTeamIdAndCanaryFeedDerivation() throws {
         let validInfo: [String: Any] = [
             "SUFeedURL": validFeedURL,
             "SUPublicEDKey": validSyntheticEdKey,
@@ -63,11 +79,237 @@ final class HostUpdatePolicyTests: XCTestCase {
             .disabled(reason: .unsignedOrAdHocBuild)
         )
 
-        // 5. Valid signed configuration enables updater with parsed HTTPS URL.
+        // 5. Valid signed GitHub feed derives CHCanaryFeedURL automatically when absent.
         XCTAssertEqual(
             HostUpdatePolicy.evaluate(infoDictionary: validInfo, teamIdentifier: "TEAM000001", environment: [:]),
-            .enabled(feedURL: try XCTUnwrap(URL(string: validFeedURL)))
+            .enabled(
+                stableFeedURL: try XCTUnwrap(URL(string: validFeedURL)),
+                canaryFeedURL: try XCTUnwrap(URL(string: derivedCanaryFeedURL))
+            )
         )
+
+        // 6. Explicit valid HTTPS CHCanaryFeedURL overrides derivation.
+        var explicitCanaryInfo = validInfo
+        explicitCanaryInfo["CHCanaryFeedURL"] = "https://updates.example.com/canary/appcast.xml"
+        XCTAssertEqual(
+            HostUpdatePolicy.evaluate(infoDictionary: explicitCanaryInfo, teamIdentifier: "TEAM000001", environment: [:]),
+            .enabled(
+                stableFeedURL: try XCTUnwrap(URL(string: validFeedURL)),
+                canaryFeedURL: try XCTUnwrap(URL(string: "https://updates.example.com/canary/appcast.xml"))
+            )
+        )
+
+        // 7. Insecure HTTP CHCanaryFeedURL is ignored and falls back to derived HTTPS URL.
+        var insecureCanaryInfo = validInfo
+        insecureCanaryInfo["CHCanaryFeedURL"] = "http://insecure.example.com/canary/appcast.xml"
+        XCTAssertEqual(
+            HostUpdatePolicy.evaluate(infoDictionary: insecureCanaryInfo, teamIdentifier: "TEAM000001", environment: [:]),
+            .enabled(
+                stableFeedURL: try XCTUnwrap(URL(string: validFeedURL)),
+                canaryFeedURL: try XCTUnwrap(URL(string: derivedCanaryFeedURL))
+            )
+        )
+
+        // 8. Non-GitHub HTTPS SUFeedURL without CHCanaryFeedURL falls back to stableFeedURL.
+        let customStableURL = "https://updates.example.com/custom-feed.xml"
+        XCTAssertEqual(
+            HostUpdatePolicy.evaluate(
+                infoDictionary: [
+                    "SUFeedURL": customStableURL,
+                    "SUPublicEDKey": validSyntheticEdKey,
+                ],
+                teamIdentifier: "TEAM000001",
+                environment: [:]
+            ),
+            .enabled(
+                stableFeedURL: try XCTUnwrap(URL(string: customStableURL)),
+                canaryFeedURL: try XCTUnwrap(URL(string: customStableURL))
+            )
+        )
+    }
+
+    func testUpdateChannelStorePrecedenceAtomicSaveAndSymlinkSafety() throws {
+        XCTAssertEqual(HostUpdateChannel.stable.rawValue, "stable")
+        XCTAssertEqual(HostUpdateChannel.canary.rawValue, "canary")
+        XCTAssertEqual(HostUpdateChannel.stable.menuTitle, "Stable")
+        XCTAssertEqual(HostUpdateChannel.canary.menuTitle, "Canary")
+        XCTAssertEqual(HostUpdateChannel.allCases, [.stable, .canary])
+
+        let dataDir = try makeTempDir()
+        let channelFile = dataDir.appendingPathComponent(UpdateChannelStore.filename)
+
+        // 1. Default precedence without file: Info.plist > env > stable.
+        XCTAssertEqual(
+            UpdateChannelStore.resolveChannel(dataDir: dataDir.path, infoDictionary: [:], environment: [:]),
+            .stable
+        )
+        XCTAssertEqual(
+            UpdateChannelStore.resolveChannel(
+                dataDir: dataDir.path,
+                infoDictionary: [:],
+                environment: ["COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL": "canary"]
+            ),
+            .canary
+        )
+        XCTAssertEqual(
+            UpdateChannelStore.resolveChannel(
+                dataDir: dataDir.path,
+                infoDictionary: ["CHDefaultUpdateChannel": "stable"],
+                environment: ["COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL": "canary"]
+            ),
+            .stable
+        )
+        XCTAssertEqual(
+            UpdateChannelStore.resolveChannel(
+                dataDir: dataDir.path,
+                infoDictionary: ["CHDefaultUpdateChannel": "canary"],
+                environment: [:]
+            ),
+            .canary
+        )
+        XCTAssertEqual(
+            UpdateChannelStore.resolveChannel(
+                dataDir: dataDir.path,
+                infoDictionary: ["CHDefaultUpdateChannel": "beta"],
+                environment: ["COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL": "nightly"]
+            ),
+            .stable
+        )
+
+        // 2. Atomic save creates 0600 file with exact schema and overrides Info.plist / env defaults.
+        try UpdateChannelStore.saveChannel(.canary, dataDir: dataDir.path, nowMs: 1_735_200_000_000)
+        var st = stat()
+        XCTAssertEqual(lstat(channelFile.path, &st), 0)
+        XCTAssertEqual(st.st_mode & S_IFMT, S_IFREG)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+
+        let savedRaw = try Data(contentsOf: channelFile)
+        let savedObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: savedRaw) as? [String: Any])
+        XCTAssertEqual(savedObj["version"] as? Int, 1)
+        XCTAssertEqual(savedObj["channel"] as? String, "canary")
+        XCTAssertEqual((savedObj["updatedAtMs"] as? NSNumber)?.int64Value, 1_735_200_000_000)
+
+        // No temporary files left behind.
+        let entries = try FileManager.default.contentsOfDirectory(atPath: dataDir.path)
+        XCTAssertEqual(entries, [UpdateChannelStore.filename])
+
+        // Saved file wins over Info.plist and environment defaults.
+        XCTAssertEqual(
+            UpdateChannelStore.resolveChannel(
+                dataDir: dataDir.path,
+                infoDictionary: ["CHDefaultUpdateChannel": "stable"],
+                environment: ["COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL": "stable"]
+            ),
+            .canary
+        )
+
+        // Overwriting back to stable succeeds atomically.
+        try UpdateChannelStore.saveChannel(.stable, dataDir: dataDir.path, nowMs: 1_735_200_000_123)
+        XCTAssertEqual(
+            UpdateChannelStore.resolveChannel(
+                dataDir: dataDir.path,
+                infoDictionary: ["CHDefaultUpdateChannel": "canary"],
+                environment: ["COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL": "canary"]
+            ),
+            .stable
+        )
+
+        // 3. Corrupt, wrong-version, boolean-version, invalid-channel, and oversized files fall through safely.
+        let badPayloads = [
+            "{not-json",
+            "{\"version\":2,\"channel\":\"canary\"}",
+            "{\"version\":true,\"channel\":\"canary\"}",
+            "{\"version\":\"1\",\"channel\":\"canary\"}",
+            "{\"version\":1,\"channel\":\"beta\"}",
+            "{\"version\":1,\"channel\":\"CANARY\"}",
+            String(repeating: " ", count: UpdateChannelStore.maxFileBytes + 32),
+        ]
+        for payload in badPayloads {
+            try Data(payload.utf8).write(to: channelFile)
+            XCTAssertNil(UpdateChannelStore.readSavedChannel(dataDir: dataDir.path), "Must reject payload: \(payload.prefix(40))")
+            XCTAssertEqual(
+                UpdateChannelStore.resolveChannel(
+                    dataDir: dataDir.path,
+                    infoDictionary: ["CHDefaultUpdateChannel": "canary"],
+                    environment: [:]
+                ),
+                .canary
+            )
+        }
+
+        // 4. Symlink at update-channel.json is rejected on BOTH read and save (target untouched).
+        try FileManager.default.removeItem(at: channelFile)
+        let outsideTarget = try makeTempDir().appendingPathComponent("outside.json")
+        let outsidePayload = "{\"version\":1,\"channel\":\"canary\",\"updatedAtMs\":1}\n"
+        try Data(outsidePayload.utf8).write(to: outsideTarget)
+        try FileManager.default.createSymbolicLink(at: channelFile, withDestinationURL: outsideTarget)
+
+        XCTAssertNil(UpdateChannelStore.readSavedChannel(dataDir: dataDir.path))
+        XCTAssertEqual(
+            UpdateChannelStore.resolveChannel(dataDir: dataDir.path, infoDictionary: [:], environment: [:]),
+            .stable
+        )
+        XCTAssertThrowsError(try UpdateChannelStore.saveChannel(.stable, dataDir: dataDir.path)) { err in
+            XCTAssertEqual(err as? UpdateChannelStoreError, .unsafeFile(channelFile.path))
+        }
+        XCTAssertEqual(try String(contentsOf: outsideTarget, encoding: .utf8), outsidePayload)
+    }
+
+    func testSparkleStandardVersionComparatorMonotonicFourPartOrdering() throws {
+        // Locate Sparkle.framework unpacked by SwiftPM next to Package.swift and invoke the real
+        // SUStandardVersionComparator so monotonic build-version ordering is verified against Sparkle 2.
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let artifactsRoot = packageRoot.appendingPathComponent(".build/artifacts")
+        var sparkleFrameworkURL: URL?
+        if let enumerator = FileManager.default.enumerator(at: artifactsRoot, includingPropertiesForKeys: nil) {
+            for case let candidate as URL in enumerator {
+                if candidate.lastPathComponent == "Sparkle.framework" && candidate.path.contains("/macos") {
+                    sparkleFrameworkURL = candidate
+                    break
+                }
+            }
+        }
+        let frameworkURL = try XCTUnwrap(
+            sparkleFrameworkURL,
+            "Sparkle.framework should be resolved under \(artifactsRoot.path)"
+        )
+        let bundle = try XCTUnwrap(Bundle(url: frameworkURL))
+        XCTAssertTrue(bundle.load(), "Failed to load Sparkle.framework from \(frameworkURL.path)")
+
+        let comparatorClass: AnyClass = try XCTUnwrap(NSClassFromString("SUStandardVersionComparator"))
+        let defaultSel = NSSelectorFromString("defaultComparator")
+        let compareSel = NSSelectorFromString("compareVersion:toVersion:")
+
+        typealias DefaultIMP = @convention(c) (AnyClass, Selector) -> AnyObject
+        typealias CompareIMP = @convention(c) (AnyObject, Selector, NSString, NSString) -> Int
+
+        let defaultMethod = try XCTUnwrap(class_getClassMethod(comparatorClass, defaultSel))
+        let defaultFn = unsafeBitCast(method_getImplementation(defaultMethod), to: DefaultIMP.self)
+        let comparator = defaultFn(comparatorClass, defaultSel)
+
+        let compareMethod = try XCTUnwrap(class_getInstanceMethod(comparatorClass, compareSel))
+        let compareFn = unsafeBitCast(method_getImplementation(compareMethod), to: CompareIMP.self)
+
+        let orderedVersions = [
+            "0.9.0",
+            "0.9.0.10000",
+            "0.9.1.1",
+            "0.9.1.2",
+            "0.9.1.9999",
+            "0.9.1.10000",
+            "0.9.2.1",
+        ]
+        for idx in 0..<(orderedVersions.count - 1) {
+            let a = orderedVersions[idx]
+            let b = orderedVersions[idx + 1]
+            let asc = compareFn(comparator, compareSel, a as NSString, b as NSString)
+            let desc = compareFn(comparator, compareSel, b as NSString, a as NSString)
+            XCTAssertEqual(asc, ComparisonResult.orderedAscending.rawValue, "Expected \(a) < \(b)")
+            XCTAssertEqual(desc, ComparisonResult.orderedDescending.rawValue, "Expected \(b) > \(a)")
+        }
     }
 
     func testDetectTeamIdentifierReturnsNilForUnsignedAndAdHocSignedBinaries() throws {
