@@ -1,17 +1,27 @@
 # System Architecture
 
-`computer-history-mcp` is a host-agnostic local service structured around strict fault boundaries and explicit data ownership.
+`computer-history-mcp` (`v0.9.0`) is a host-agnostic local service structured around strict fault boundaries and explicit data ownership.
 
 ## Process Topology
 
 ```text
 +-------------------------------------------------------------------------+
+| Optional macOS Menu Bar Host (`ComputerHistoryHost.app`, LSUIElement)   |
+|  - Finder or Aqua LaunchAgent (`com.computer-history.mcp.host`)         |
+|  - Single-instance `host-app.lock`, `host-server.log` (sanitized 0600)  |
+|  - Sparkle 2 (`stable`/`canary`, `update-channel.json`) + Menu Bar UI   |
++--------------------------|----------------------------------------------+
+                           | Foundation.Process + stdin lifeline pipe
+                           | (`COMPUTER_HISTORY_PARENT_LIFELINE=1`, TCC responsible_pid)
+                           v
++-------------------------------------------------------------------------+
 | Node.js Daemon (`computer-history-mcp serve` on 127.0.0.1:43180)        |
 |                                                                         |
 |  +----------------------+   +----------------------+   +--------------+ |
-|  | Web Static & /api/*  |   | MCP HTTP POST /mcp   |   | AuthStore    | |
-|  | (Admin Token + Host/ |   | (Scoped ClientLease  |   | admin.token  | |
-|  |  Origin checks)      |   |  read / pause tools) |   | leases.json  | |
+|  | Web Static & /api/*  |   | MCP HTTP POST /mcp   |   | AuthStore &  | |
+|  | (5-tab Panel, Admin  |   | + `stdio` proxy      |   | AuditStore   | |
+|  |  Token + Host/Origin |   | (Scoped ClientLease: |   | admin.token  | |
+|  |  + appInfo channel)  |   |  read/pause/reload)  |   | leases/audit | |
 |  +----------+-----------+   +----------+-----------+   +--------------+ |
 |             |                          |                                |
 |             +------------+-------------+                                |
@@ -20,7 +30,8 @@
 |             | HistoryService           |                                |
 |             | - CollectorSupervisor    | ---> Native Keychain / DPAPI   |
 |             | - EvidenceCorrelator     |                                |
-|             | - SegmentStore (AEAD)    | ---> `store.lock` + `seg-*.cah`|
+|             | - chat-stream projector  |                                |
+|             | - SegmentStore (v1/v2/v3)| ---> `store.lock` + `seg-*.cah`|
 |             +------------+-------------+                                |
 +--------------------------|----------------------------------------------+
                            | NDJSON (LF-terminated canonical JSON frames,
@@ -29,38 +40,62 @@
 +-------------------------------------------------------------------------+
 | Native Collector Control Process (`computer-history-collector`)         |
 |  - Enforces lease heartbeats, policy revisions, and epoch fencing       |
-|  - Supervises isolated desktop AX/input worker subprocesses             |
-+--------------------------|----------------------------------------------+
-                           | Bounded read rounds + shared atomic deadline
-                           v
-+-------------------------------------------------------------------------+
-| Ephemeral Desktop Worker                                                |
-|  - Pre-read privacy gates (denylist, lock state, Secure Input, fields)  |
-|  - `SafeAXContext` + `ReadBudget` + `AppAdapter` traversal              |
-+-------------------------------------------------------------------------+
+|  - Applies scroll/typing deferral, dedup, and unattended backoff        |
+|  - Supervises isolated desktop worker subprocesses                      |
++--------------------+-----------------------------------+----------------+
+                     | Pipe A (macOS) / UIA Job (Win32)  | Pipe B (macOS Dual-Worker)
+                     v                                   v
++------------------------------------+  +---------------------------------+
+| InputSessionWorker / Win UIA Worker|  | SurfaceReadWorker (macOS)       |
+| - Pre-read privacy gates           |  | - Stateless-content AX walk     |
+| - CGEventTap / AXObserver / Focus  |  | - SafeAXContext + AppAdapter    |
+| - Win32 Raw Input / UIA / IME      |  | - Opt-in VisualSurfaceCapture   |
+| - Bounded deadline + shm fence     |  |   (ScreenCaptureKit + Vision)   |
++------------------------------------+  +---------------------------------+
 ```
 
 ## Core Subsystems
 
-### 1. Local Daemon & Control Plane (`src/server/`, `src/web/`)
+### 1. macOS Desktop Host, `LaunchAgent` & Signed Auto-Updater (`native/macos/Sources/HostCore/`, `ComputerHistoryHost/`, `src/server/macos-service.ts`, `src/server/update-channel.ts`)
+- **`ComputerHistoryHost.app`**: Self-contained `LSUIElement = true` AppKit Menu Bar host (`com.computer-history.mcp.host`) bundling re-signed Node (minimal Hardened Runtime V8 JIT entitlements), native helpers (`computer-history-collector`, `computer-history-key-store`, `computer-history-storage-lock.node`), `Sparkle.framework`, and post-sign SHA-256 manifests built by `scripts/build-macos-app.mjs`.
+- **Worker Supervision & TCC Pinning (`NodeWorkerSupervisor`)**: Spawns the bundled Node worker (`computer-history-mcp serve --worker`) directly via `Foundation.Process` (no `setsid`/`open`) so macOS TCC `responsible_pid` stays pinned to `ComputerHistoryHost.app`. Holds an open parent-owned stdin lifeline pipe (`COMPUTER_HISTORY_PARENT_LIFELINE=1`) so a `SIGKILL` of the host delivers immediate EOF to Node, streams stdout/stderr through `BoundedLogWriter` (`ServerLogSanitizer.swift` -> `0600` `<dataDir>/host-server.log` + single-generation `host-server.log.1`), enforces crash-loop window protection (`SupervisorRestartPolicy`), and drains `store.lock` cleanly on `SIGTERM`.
+- **Single-Instance Lock & `LaunchAgent` Takeover**: Guards `<dataDir>/host-app.lock` (`SingleInstanceLock`), manages the per-user Aqua `LaunchAgent` (`com.computer-history.mcp.host`, `~/Library/LaunchAgents/com.computer-history.mcp.host.plist`) via both Menu Bar **Launch at Login** (`LaunchAgentManager`) and `computer-history-mcp service install|uninstall|status` (`src/server/macos-service.ts`). `service install` and `service uninstall` safely detect and stop standalone Finder-launched host instances holding `host-app.lock` and wait for `host-app.lock` and `store.lock` to drain before proceeding.
+- **Sparkle 2 (`2.11.1`) Dual-Channel Auto-Updater (`HostUpdatePolicy`, `HostUpdaterController`)**:
+  - Supports two update channels (`HostUpdateChannel`: `stable` and `canary`), persisted in `0600` symlink-safe (`lstat` / `O_NOFOLLOW`) `<dataDir>/update-channel.json` (`{ version: 1, channel, updatedAtMs }`), falling back to `Info.plist` `CHDefaultUpdateChannel` -> `COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL` -> `stable`.
+  - `scripts/build-macos-app.mjs --channel <stable|canary>` writes `CHDefaultUpdateChannel` and `CHCanaryFeedURL` alongside `SUFeedURL` and `SUPublicEDKey` in `Info.plist`.
+  - **`stable` feed** (`SUFeedURL`: `.../releases/latest/download/appcast.xml`) carries `vX.Y.Z` releases with monotonic 4-part `CFBundleVersion = X.Y.Z.10000` and strictly excludes `<sparkle:channel>` items.
+  - **`canary` feed** (`CHCanaryFeedURL`: `.../releases/download/canary/appcast.xml`) carries `vX.Y.Z-canary.N` pre-releases (`1 <= N <= 9999`, `CFBundleVersion = X.Y.Z.N`) tagged with `<sparkle:channel>canary</sparkle:channel>` alongside the latest stable item so `SUStandardVersionComparator` upgrades monotonically across `canary -> canary -> stable`.
+  - Surfaces **Check for Updates...** and an **Update Channel** (`Stable` / `Canary`) submenu in the Menu Bar, delivers gentle menu bar reminders for scheduled updates (`SPUStandardUserDriverDelegate`), requires user confirmation (`SUAutomaticallyUpdate = false`), and requires a Developer ID `TeamIdentifier` + valid Ed25519 `SUPublicEDKey`.
+
+### 2. Local Daemon, Audit Log & Control Plane (`src/server/`, `src/web/`)
 - Binds exclusively to `127.0.0.1` (default port `43180`) and validates `Host` and `Origin` headers to prevent DNS rebinding and cross-site requests.
-- Serves the static React 18 + Base UI Web Control Panel (`dist/web/`) at `/` and exposes `/api/*` exclusively to holders of the local `Admin Token`.
-- Exposes `POST /mcp` (MCP JSON-RPC 2.0 Streamable HTTP) exclusively to holders of scoped `ClientLease` tokens, plus `computer-history-mcp stdio` as a stateless `stdin`/`stdout` bridge for stdio-only MCP hosts.
-- Runs `serve` under a lightweight supervisor <-> worker loop (`src/server/cli.ts`); on Windows, shutdown signals (`SIGINT`/`SIGTERM`) are delivered over a Node IPC `'shutdown'` channel with a bounded fallback kill timer so the worker flushes and closes `SegmentStore` cleanly.
+- Serves the static React 18 + Base UI Web Control Panel (`dist/web/`) at `/` with five tabs (**Overview & Permissions**, **Capture Scope & Adapters**, **MCP Access**, **Permissions & Audit**, **History & Forget**), a segmented List/Visual layout inspector (`src/web/tabs/layout-inspector.tsx`), an Arco Design warm orange-red light/dark palette (`src/web/styles.css`), and top-header version (`v0.9.0` / `v0.9.1-canary.N`) and update-channel (`Stable` / `Canary`) badges backed by `StatusApiResponse.appInfo` (resolved from `MCP_SERVER_INFO.version` / `COMPUTER_HISTORY_APP_SHORT_VERSION` and `src/server/update-channel.ts`).
+- **`AuditStore` (`src/server/audit-store.ts`)**: Zero-idle-RAM append-only rotating JSONL store (`<dataDir>/audit/audit-<slot>.jsonl`, default 8 files x 1 MiB, `0600` permissions) with persisted `logLevel` (`verbose`, `info`, `warning`, `error`) in `<dataDir>/audit/config.json`. Records MCP `initialize` and tool calls (lease ID/label, tool name, sanitized query args, duration, response bytes, structured counts, and referenced `eventId`/`snapshotId` lists — never storing captured desktop text or raw tokens), OS permission transitions, collector gate pauses, and admin actions independently of History `Forget`.
+- Exposes `POST /mcp` (`src/server/mcp-handler.ts`, `MCP_SERVER_INFO.version = '0.9.0'`, MCP JSON-RPC 2.0 Streamable HTTP) exclusively to holders of scoped `ClientLease` tokens (8 tools including `history_chat_stream` plus 11 `computer-history://layout-guides/{id}` resources), and `computer-history-mcp stdio` as a stateless `stdin`/`stdout` bridge for stdio-only MCP hosts.
+- Runs standalone `serve` under a lightweight supervisor <-> worker loop (`src/server/cli.ts`); on Windows, shutdown signals (`SIGINT`/`SIGTERM`) are delivered over a Node IPC `'shutdown'` channel with a bounded fallback kill timer so the worker flushes and closes `SegmentStore` cleanly.
 
-### 2. Host Coordinator & Storage (`src/host/`, `src/storage/`)
-- **`CollectorSupervisor`**: Supports both `darwin` and `win32`. Manages the native Collector lifecycle (`start`, `pause`, `resume`, `stop` with a bounded graceful stop wait on Windows), spawns helpers with `minimalChildEnv` (only 11 essential OS environment variables on Windows), sends periodic lease heartbeats, validates incoming NDJSON wire frames, and fences stale `captureEpoch` or `policyRevision` observations before persistence.
-- **`HistoryService`, `permissions.ts`, and `source-navigation.ts`**: Resolves platform default binaries (`.exe` suffix on Windows), applies platform capture start defaults (`defaultCaptureStartOptions`: on `win32`, all Windows channels default to enabled — `inputText: true`, `inputActivity: true`, `menuActions: true`, `selectionCapture: true`, `captureScope: 'window'` — while only macOS-specific `textMarkers` defaults to `false` and preserves explicit `true` for fail-closed `not-applicable-windows` capability checks), runs live `--permissions check` with fail-closed validation for macOS (`cg-session`/`io-session`/`io-console-compat`) and Windows (`wts-session`/`win32-desktop`, with `accessibility`/`inputMonitoring` reported as `'not-applicable'`), and validates `--navigate-source` session/desktop identities (`audit-*`/`console-audit-*` on macOS, `wts-*`/`winsta0-default-wts-*` on Windows).
+### 3. Host Coordinator, Read Projections & Storage (`src/host/`, `src/storage/`)
+- **`CollectorSupervisor`**: Supports both `darwin` and `win32`. Manages the native Collector lifecycle (`start`, `pause`, `resume`, `stop` with a bounded graceful stop wait on Windows), spawns helpers with `minimalChildEnv` (only 11 essential OS environment variables on Windows), sends periodic lease heartbeats tolerant of swap/event-loop stalls, validates incoming NDJSON wire frames, fences stale `captureEpoch` or `policyRevision` observations before persistence, and tracks Layer 0 opaque-app discovery (`opaqueApplicationIds` via `isOpaqueWindowDiscoveryCandidate` in `src/shared/app-policy.ts`).
+- **`HistoryService`, `permissions.ts`, `capture-state.ts`, and `source-navigation.ts`**: Resolves platform default binaries (`.exe` suffix on Windows), applies platform capture start defaults (`defaultCaptureStartOptions`: on `win32`, all Windows channels default to enabled — `inputText: true`, `inputActivity: true`, `menuActions: true`, `selectionCapture: true`, `captureScope: 'window'` — while only macOS-specific `textMarkers` defaults to `false` and preserves explicit `true` for fail-closed `not-applicable-windows` capability checks), persists Admin desired capture state (`0600` `capture-state.json`), runs live `--permissions check` with fail-closed validation for macOS (`cg-session`/`io-session`/`io-console-compat`, including `screenRecording`) and Windows (`wts-session`/`win32-desktop`, with `accessibility`/`inputMonitoring`/`screenRecording` reported as `'not-applicable'`), and validates `--navigate-source` session/desktop identities (`audit-*`/`console-audit-*` on macOS, `wts-*`/`winsta0-default-wts-*` on Windows).
+- **Host-Side Read Projections (`src/host/service/chat-stream.ts`, `src/host/service/history-layout.ts`)**: `projectChatStreams` (`history_chat_stream`, wire-free read projection backed by types in `src/shared/chat-stream.ts`) reconstructs deduplicated chronological WeChat and QQ conversation timelines — resolving speaker roles and attribution bases, reply quotes, unsent composer drafts, and coverage gaps directly from retained `surface.snapshot`, `input.text`, and `gap` observations without altering wire v1 records.
 - **`EvidenceCorrelator`**: Links short-window keyboard `input.text` events to concurrent `surface.snapshot` observations on the same target identity (`temporal-same-surface`) without caching plaintext across target changes.
-- **`SegmentStore`**: Appends AES-256-GCM encrypted frames into 4 MiB rolling segment files (`seg-NNNNNNNN.cah`) protected by a native OS file lock (`native/storage-lock/`: `flock` on POSIX, `LockFileEx`/`UnlockFileEx` via `uv_get_osfhandle` on Windows) and platform master key protection (`MacKeychainKeyProvider` invoking native `computer-history-key-store` directly for `get`/`create`/`delete`, or `WindowsDpapiKeyProvider`).
+- **`SegmentStore` (`src/storage/segment-store.ts`, `text-delta.ts`, `surface-delta.ts`)**: Appends AES-256-GCM encrypted frames into 4 MiB rolling segment files (`seg-NNNNNNNN.cah`) protected by a native OS file lock (`native/storage-lock/`: `flock` on POSIX, `LockFileEx`/`UnlockFileEx` via `uv_get_osfhandle` on Windows) and platform master key protection (`MacKeychainKeyProvider` invoking native `computer-history-key-store` directly for `get`/`create`/`delete`, or `WindowsDpapiKeyProvider`).
+  - **Encrypted Frame Payload Versions**: Supports v1 full JSON observations, v2 `text-patch-v1` single-span surrogate-safe UTF-16 text deltas (`src/storage/text-delta.ts`, max chain depth 32), and v3 `surface-node-patch-v1` ordered surface node deltas (`src/storage/surface-delta.ts`, collapsing unchanged/bounds-shifted nodes to compact index tuples, max chain depth 32).
+  - **Durability & Live Startup Progress**: Periodically syncs the active segment (`ACTIVE_SEGMENT_SYNC_INTERVAL_MS = 5000 ms`), self-heals torn tail frames on open (exposing `lastRecovery`), and emits live `storageInitProgress` phases (`key`, `scanning`, `loading`, `evicting`) to both the Web Control Panel and macOS Menu Bar.
 
-### 3. Native Collectors & Two-Tier Adapters (`native/macos/`, `native/windows/`)
+### 4. Native Collectors, Dual-Worker Isolation & Visual OCR (`native/macos/`, `native/windows/`)
 - **macOS (`native/macos/`)**: Unified **Swift 6.0 / macOS 15+** SwiftPM workspace (`native/macos/Package.swift`) with zero runtime `.bundle` resources:
   - `HistoryContract` (`Sources/HistoryContract/`, `Sources/ContractCheck/`): Foundation-only wire v1 validator backed by compile-time embedded `GeneratedWireSchema.swift` (generated by `scripts/generate-protocol.mjs`), cross-tested via `pnpm test:cross`.
   - `KeyStoreRequest` / `computer-history-key-store` (`Sources/KeyStoreRequest/`, `Sources/ComputerHistoryKeyStore/`): Native `KeyStoreCLI` managing the 32-byte Keychain master key (`service: com.computer-history.mcp`) with `LAContext` non-interactive auth and `memset_s` secret buffer zeroing.
   - `CCollectorSupport` (`Sources/CCollectorSupport/`): Relaxed-payload / release-acquire double-slot POSIX shared-memory progress fence (`/chmcp-*`, magic `CHMPRG02`) and audit-session helpers.
-  - `CollectorCore` (`Sources/CollectorCore/`): Pure Swift `Sendable` policy SSOT (`Policy/AppPolicy.swift` + `Policy/GeneratedPolicyCatalog.swift` generated from `src/shared/policy/policy-catalog.json`), `CollectorEngine` algebraic lifecycle (`Engine/{CollectorEngine,EngineLifecycle,ReadRecoveryController,SnapshotDeduplicator,WireEnvelopeBuilder}.swift`), staged `WeightedSurfaceTraversal` (`seedAnchors` -> `stepWorkQueue` -> `selectAndPruneOutput`), and split `AppAdapter` meta-framework (`Adapters/{ReadBudget,AppAdapterSpec,SafeAXContext,SurfaceCaptureRunner,BuiltInAdapters,DeclarativeAdapters,AXSubtreeHelper,WeChatAdapter,FigmaAdapter}.swift`).
-  - `CollectorRuntime` / `computer-history-collector` (`Sources/CollectorRuntime/`, `Sources/ComputerHistoryCollector/`): Event-driven parent daemon (`Daemon/CollectorDaemon.swift` using `DispatchSourceRead`/`Write`/`Process` + dynamic wake timer, eliminating 10ms polling), `~Copyable` `OwnerLock` under `/private/tmp/computer-history-<uid>`, isolated AX/input workers (`Worker/{OneShotWorker,WorkerManager}.swift`, `Session/{Session,SessionTransport,AXSessionObserver,MenuActionPipeline}.swift`), `AX/{AppIdentityGate,AXFieldProvider,AXSurfaceBackendSession,AXValueCodec,FixtureFieldProvider}.swift`, and `Input/PassiveEventTap.swift` RAII wrapper shared by `InputActivityMonitor`, `InputTextCapture`, and `MenuActionMonitor`. If a target application hangs an AX call past the hard round deadline, the control process terminates and reaps the worker cleanly. Centralizes all privacy checks and `ReadBudget` accounting (`deadlineMs`, `maxCalls`, `maxTextUnits`) inside `SafeAXContext` so application adapters only declare traversal policy or bounded extraction logic.
+  - `CollectorCore` (`Sources/CollectorCore/`): Pure Swift `Sendable` policy SSOT (`Policy/AppPolicy.swift` + `Policy/GeneratedPolicyCatalog.swift` generated from `src/shared/policy/policy-catalog.json`), `CollectorEngine` algebraic lifecycle (`Engine/{CollectorEngine,EngineLifecycle,ReadRecoveryController,SnapshotDeduplicator,WireEnvelopeBuilder}.swift`), `VisualSurfaceFallback.swift` (`OpaqueSurfaceClassifier`, `CGWindowIdResolver`, `TileHashGrid`), staged `WeightedSurfaceTraversal` (`seedAnchors` -> `stepWorkQueue` -> `selectAndPruneOutput`), and split `AppAdapter` meta-framework (`Adapters/{ReadBudget,AppAdapterSpec,SafeAXContext,SurfaceCaptureRunner,BuiltInAdapters,DeclarativeAdapters,AXSubtreeHelper,WeChatAdapter,FigmaAdapter}.swift`).
+  - `CollectorRuntime` / `computer-history-collector` (`Sources/CollectorRuntime/`, `Sources/ComputerHistoryCollector/`): Event-driven parent daemon (`Daemon/CollectorDaemon.swift` using `DispatchSourceRead`/`Write`/`Process` + dynamic wake timers), `~Copyable` `OwnerLock` under `/private/tmp/computer-history-<uid>`, `PassiveEventTap` RAII shared by `InputActivityMonitor`, `InputTextCapture`, and `MenuActionMonitor`, and **Dual-Worker Isolation**:
+    - **Pipe A — `InputSessionWorker`** (`Worker/WorkerManager.swift`, `Session/{Session,SessionTransport,AXSessionObserver,MenuActionPipeline}.swift`): Owns `CGEventTap`, `AXObserver`, focus/menu/input capture, and high-priority security boundaries. Pipe A is always drained strictly ahead of Pipe B so transient Secure Input, focus, or policy boundaries can never be bypassed by an in-flight surface read.
+    - **Pipe B — `SurfaceReadWorker`** (`Worker/SurfaceWorkerManager.swift`, `Surface/{SurfaceWorkerSession,SurfaceWorkerTransport,VisualSurfaceCapture}.swift`): Stateless-content subprocess running `SafeAXContext` + `ReadBudget` + `AppAdapter` window traversal and opt-in Layer 1 Visual OCR. Hung or superseded surface reads are asynchronously killed and reaped without interrupting `InputSessionWorker`.
+    - **Scroll/Burst Deduplication & Unattended Backoff**: `CollectorEngine` defers Pipe B surface reads during active motion or typing (`motionSurfaceDeferralMs = 280 ms`, `typingSurfaceDeferralMs = 300 ms`) and resets immediately on discrete interaction; `SnapshotDeduplicator` suppresses mid-motion frames, `<= 4 pt` micro-jitter (`geometryJitterTolerancePt`), and geometry-only bursts within `2,000 ms` (`geometryOnlyCooldownMs`); steady-state idle reconciliation backs off `1x -> 4x` (capped at `4s`) and unattended sessions (no user input for `20s` / `40s` / `60s` with coarse input monitoring active) step `2x -> 4x -> 8x` (capped at `8s`).
+    - **Opt-In Visual OCR (Layer 0 + Layer 1)**:
+      - **Layer 0 (`OpaqueSurfaceClassifier` + `isOpaqueWindowDiscoveryCandidate`)**: Classifies full-window AX snapshots with zero interior semantic controls and window bounds `>= 200x150 pt` (excluding native OS sheets/dialogs, mandatory excluded apps, System UI, and browsers) to surface `opaqueApplicationIds` for user opt-in.
+      - **Layer 1 (`VisualSurfaceCapture` -> `vision.ocr`)**: When an application is authorized in `visualFallbackApplicationIds` (with `captureScope: 'window'`, `fieldSecurity: 'denylist'`, and macOS Screen Recording granted), `SurfaceReadWorker` resolves a unique layer-0 `CGWindowID` via `CGWindowIdResolver`, captures a single-window frame strictly in memory via `ScreenCaptureKit` (zero disk writes), diffs `128x128 pt` FNV-1a `TileHashGrid` blocks to skip unchanged frames or isolate localized dirty ROIs, runs offline Apple `Vision` (`VNRecognizeTextRequest`, `visualOcrLanguages` in `en-US`/`zh-Hans`/`zh-Hant`/`ja-JP`/`ko-KR`) behind a single-flight ANE warmup gate (`VisionEngineGate`), coalesces adjacent label+value rows, and emits quantized `vision.ocr` `surface.snapshot` observations only after post-capture focus and security re-validation.
 - **Windows (`native/windows/`)**: Unified **Rust (`windows-rs`, `stable-x86_64-pc-windows-msvc`)** Cargo workspace (`contract`, `key-store`, `collector`) mirroring `native/macos/`:
   - `contract` (`history-contract` + `contract-check.exe`): Independent wire v1 canonical validator cross-tested against TypeScript fixtures via `pnpm test:cross`.
   - `key-store` (`computer-history-key-store.exe`): Direct Win32 `CryptProtectData` / `CryptUnprotectData` DPAPI helper reading/writing `<dataRoot>/master.key.dpapi` (automatically preferred by `WindowsDpapiKeyProvider`, falling back to PowerShell DPAPI only when absent).
@@ -69,8 +104,8 @@
 ## Extension Boundaries
 
 ### Windows Collector Status (`native/windows/`)
-- **Shipped (Phases 0–5)**: Shared wire v1 schema, `SegmentStore` + `native/storage-lock/` (`LockFileEx` via `uv_get_osfhandle`), unified Rust Cargo workspace (`contract`, native Win32 DPAPI `key-store`, `collector` with out-of-process MTA COM UIA worker + Job Object isolation + `ReadRecovery`), all 10 built-in Windows `AppAdapter` implementations (including custom `WeChatAdapter` & `FigmaAdapter`) plus cross-platform `layout-guides/*.md`, Win32 Raw Input `input.activity` (`win32.listen-only`), UIA foreground top menu bar `menu.action` (`uia.menu`), live `input.text` (`win32.unicode`) with modern TSF/UIA CJK IME capture, bounded `<= 25ms` legacy non-TSF IMM32 suppression (`text.snapshot` capture), and causal read ordering, full default Windows capture options (`defaultCaptureStartOptions('win32')`), and `pnpm build:native` / `pnpm test:cross` / `scripts/test-native-p1.mjs`.
-- **Platform Boundary**: Only macOS-specific `text.marker` (`textMarkers: false`) remains disabled on Windows and is reported as `not-applicable-windows`. See [native/windows/README.md](../native/windows/README.md).
+- **Shipped (Phases 0–5)**: Shared wire v1 schema, `SegmentStore` + `native/storage-lock/` (`LockFileEx` via `uv_get_osfhandle`), unified Rust Cargo workspace (`contract`, native Win32 DPAPI `key-store`, `collector` with out-of-process MTA COM UIA worker + Job Object isolation + `ReadRecovery`), all 10 built-in Windows `AppAdapter` implementations (including custom `WeChatAdapter` & `FigmaAdapter`) plus 11 cross-platform `layout-guides/*.md`, Win32 Raw Input `input.activity` (`win32.listen-only`), UIA foreground top menu bar `menu.action` (`uia.menu`), live `input.text` (`win32.unicode`) with modern TSF/UIA CJK IME capture, bounded `<= 25ms` legacy non-TSF IMM32 suppression (`text.snapshot` capture), and causal read ordering, full default Windows capture options (`defaultCaptureStartOptions('win32')`), and `pnpm build:native` / `pnpm test:cross` / `scripts/test-native-p1.mjs`.
+- **Platform Boundary**: macOS-specific `text.marker` (`textMarkers: false`) remains disabled on Windows (`not-applicable-windows`), and Layer 1 Visual OCR (`vision.ocr`) plus native desktop tray host / signed auto-updater parity are planned Windows milestones on the road to `v1.0.0`. See [native/windows/README.md](../native/windows/README.md).
 
 ### Reserved Wire Slots (`ActionRequest` / `ActionReceipt`)
 - `computer-history-mcp` focuses exclusively on desktop history capture and read-only MCP retrieval. Wire protocol v1 retains orthogonal `ActionRequest` / `ActionReceipt` message definitions bound to `TargetIdentity`, `Stamp`, and `snapshotId` for schema stability without coupling action execution into this repository.

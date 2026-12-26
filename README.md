@@ -1,31 +1,33 @@
 # computer-history-mcp
 
-Host-agnostic local desktop history daemon, Web Control Panel, and scoped Model Context Protocol (MCP) server.
+Host-agnostic local desktop history daemon, Web Control Panel, macOS Menu Bar host app, and scoped Model Context Protocol (MCP) server (`v0.9.0`).
 
-`computer-history-mcp` captures user-authorized desktop text, selections, input text, and window layout geometry into a local AES-256-GCM segment store. Humans manage permissions, capture scope, retention, and token leases through a local Web UI; AI agents (Antigravity, Claude Code, Cursor, etc.) query retained context through a least-privilege MCP interface.
+`computer-history-mcp` captures user-authorized desktop text, selections, input text, and window layout geometry into a local AES-256-GCM segment store. Humans manage permissions, capture scope, audit logs, retention, and token leases through a local Web UI (and macOS Menu Bar app); AI agents (Antigravity, Claude Code, Cursor, etc.) query retained context through a least-privilege MCP interface.
 
 ## Architecture
 
 ```text
-+---------------------------+        Admin Bearer Token        +-------------------------------+
-|  Browser Control Panel    | <------------------------------> |  computer-history-mcp serve   |
-|  http://127.0.0.1:43180/  |        REST /api/* + Static      |  (Node HTTP Daemon, 127.0.0.1)|
-+---------------------------+                                  +---------------+---------------+
-                                                                               |
-+---------------------------+     Scoped Client Lease Token                    |
-|  AI Agents (Antigravity,  |     POST /mcp (Streamable HTTP)                  |
-|  Claude Code, Cursor)     | <------------------------------------------------+
-|  or `stdio` proxy CLI     |     Tools: status/search/read/layout/pause       |
-+---------------------------+                                                  |
-                                                   +---------------------------+---------------------------+
-                                                   |                                                       |
-                                                   v                                                       v
-                                    +------------------------------+                        +------------------------------+
-                                    |  SegmentStore (AEAD Log)     |                        |  Native Collector Supervisor |
-                                    |  - store.lock (flock/Win32)  |                        |  - macOS AX / Windows UIA    |
-                                    |  - store.meta + seg-*.cah    |                        |  - AppAdapter Meta-Framework |
-                                    |  - Keychain / DPAPI 32B Key  |                        |  - Pre-read Privacy Gates    |
-                                    +------------------------------+                        +------------------------------+
++---------------------------+        Admin Bearer Token        +------------------------------------+
+|  Browser Control Panel    | <------------------------------> |  computer-history-mcp serve        |
+|  http://127.0.0.1:43180/  |        REST /api/* + Static      |  (Node HTTP Daemon, 127.0.0.1)     |
+|  5 Tabs + Version/Channel |                                  |  Optional macOS Host:              |
++---------------------------+                                  |  ComputerHistoryHost.app + Sparkle |
+                                                               +--------+------------------+--------+
++---------------------------+     Scoped Client Lease Token             |                  |
+|  AI Agents (Antigravity,  |     POST /mcp (Streamable HTTP)           |                  |
+|  Claude Code, Cursor)     | <-----------------------------------------+                  |
+|  or `stdio` proxy CLI     |     8 Tools (incl. history_chat_stream)   |                  |
++---------------------------+                                           |                  |
+                                                   +--------------------+                  v
+                                                   |                            +-----------------------+
+                                                   v                            |  Native Collector     |
+                                    +------------------------------+            |  - macOS Dual-Worker  |
+                                    |  SegmentStore & AuditStore   |            |    AX + Visual OCR    |
+                                    |  - store.lock + seg-*.cah    |            |  - Windows Rust UIA   |
+                                    |  - AEAD v1/v2/v3 + Keychain/ |            |  - Pre-read Gates     |
+                                    |    DPAPI 32B Master Key      |            +-----------------------+
+                                    |  - audit/audit-*.jsonl (0600)|
+                                    +------------------------------+
 ```
 
 ## Quickstart
@@ -42,27 +44,38 @@ pnpm build
 pnpm serve
 ```
 
-#### macOS Signed Menu Bar `.app` and Background Auto-Start (`LaunchAgent`)
+#### macOS Desktop App, Background Service (`LaunchAgent`) & Auto-Updates
 
-To run `computer-history-mcp` without keeping a terminal window open and pin macOS TCC (`Accessibility`, `Input Monitoring`, `Screen Recording`) and Keychain ACLs to a signed application bundle (`~/Applications/ComputerHistoryHost.app`, `com.computer-history.mcp.host`):
+To run `computer-history-mcp` without keeping a terminal window open and pin macOS TCC (`Accessibility`, `Input Monitoring`, `Screen Recording`) and Keychain ACLs to a signed application bundle (`~/Applications/ComputerHistoryHost.app`, bundle ID `com.computer-history.mcp.host`, `LSUIElement = true`):
 
 ```bash
-# Build the local CLI, then build, sign (auto-detects local Developer ID Application certificate; falls back to ad-hoc), and install ~/Applications/ComputerHistoryHost.app
+# Build the local CLI, then build, sign (auto-detects Developer ID Application; falls back to ad-hoc),
+# and install ~/Applications/ComputerHistoryHost.app (default update channel: stable)
 pnpm build
-pnpm build:macos-app --install
+pnpm build:macos-app -- --install
 
-# Stop any running terminal `pnpm serve` session first, then install and start the per-user Aqua LaunchAgent
-pnpm service:install
+# Local developer dogfood builds can default to the canary update channel:
+pnpm build:macos-app -- --install --channel canary
 
-# Inspect LaunchAgent, lock, saved capture state, and loopback server status
-pnpm service:status
+# Install and start the per-user Aqua LaunchAgent (`com.computer-history.mcp.host`).
+# Safely stops and takes over any standalone Finder-launched ComputerHistoryHost.app holding host-app.lock.
+computer-history-mcp service install   # or: pnpm service:install
 
-# Stop and remove the LaunchAgent (preserves history data and ~/Applications/ComputerHistoryHost.app)
-pnpm service:uninstall
+# Inspect LaunchAgent, host-app.lock / store.lock, saved capture state, and loopback server status
+computer-history-mcp service status    # or: pnpm service:status
+
+# Stop and remove the LaunchAgent (also safely stops a Finder-launched host; preserves data & .app)
+computer-history-mcp service uninstall # or: pnpm service:uninstall
 ```
 
-- When upgrading an existing store originally initialized by unsigned local binaries, click **Authorize Keychain Access...** in the Menu Bar once (Admin-only `POST /api/key/authorize`) to grant the signed `computer-history-key-store` binary access without re-keying segments.
-- Capture desired state persists in `0600` `<dataDir>/capture-state.json`: if Admin left capture running before quit or reboot, it auto-resumes on login with the saved scope; if paused, stopped, or forgotten, it stays stopped. Toggle **Launch at Login** directly from the Menu Bar icon at any time.
+- **Menu Bar Controls**: Start, pause, resume, or stop capture; **Open Control Panel...**; **Copy MCP Endpoint URL**; **Reload Collector**; **Authorize Keychain Access...** (one-time Admin-only `POST /api/key/authorize` migration for stores originally initialized by unsigned local binaries); **Launch at Login**; **Check for Updates...**; and **Update Channel** (`Stable` / `Canary`).
+- **Desired Capture State Persistence**: Capture desired state persists in `0600` `<dataDir>/capture-state.json`. If Admin left capture running before quit or reboot, capture auto-resumes on login with the saved scope; if paused, stopped, or forgotten, it stays stopped.
+- **Signed & Notarized Sparkle 2 Updates (`stable` & `canary` Channels)**:
+  - `scripts/build-macos-app.mjs --channel <stable|canary>` (default `stable`) writes `CHDefaultUpdateChannel` and `CHCanaryFeedURL` alongside `SUFeedURL` and `SUPublicEDKey` in `Info.plist`.
+  - Users can switch channels anytime in the Menu Bar (**Update Channel** -> **Stable** / **Canary**), persisted in `0600` symlink-safe `<dataDir>/update-channel.json`.
+  - **`stable` channel** (`vX.Y.Z`, `CFBundleVersion = X.Y.Z.10000`): published to GitHub Latest Release (`.../releases/latest/download/appcast.xml`, `SUFeedURL`), strictly excluding canary items.
+  - **`canary` channel** (`vX.Y.Z-canary.N`, `CFBundleVersion = X.Y.Z.N`, triggered by tag push or `workflow_dispatch` `channel=canary` with auto-incrementing `N`): published as a GitHub Pre-release and updates the rolling `canary` feed (`.../releases/download/canary/appcast.xml`, `CHCanaryFeedURL`) carrying `<sparkle:channel>canary</sparkle:channel>` alongside the latest stable item.
+  - Background checks surface gentle menu bar reminders rather than interrupting modal dialogs, never auto-install without confirmation (`SUAutomaticallyUpdate = false`), and enforce both Apple Developer ID + Notarization and Sparkle Ed25519 signature verification (`SUPublicEDKey`).
 
 ### Windows (Local Daemon + Native Rust UIA Collector & DPAPI Key Store)
 
@@ -75,22 +88,29 @@ pnpm test
 pnpm serve
 ```
 
-> **Windows Collector Status**: Phases 0–5 (full Windows parity except macOS-only `textMarkers`) are shipped in the unified Rust (`windows-rs`) workspace (`native/windows/` -> `contract`, native Win32 DPAPI `computer-history-key-store.exe`, and `computer-history-collector.exe`), including the out-of-process MTA COM UIA worker with Job Object isolation, shared-memory progress fence, and `ReadRecovery` timeout recovery; WTS/`OpenInputDesktop` lock detection; `ES_PASSWORD`/`UIA_IsPasswordPropertyId`/incognito/policy pre-read privacy gates; focused text (`uia.text`/`uia.value`), selection (`uia.text`), and window surface (`uia.tree`); coarse `input.activity` (`win32.listen-only` via Win32 Raw Input); foreground top menu bar `menu.action` (`uia.menu`); live `input.text` (`win32.unicode`) with non-mutating `ToUnicodeEx(..., wFlags = 0x0004)` translation and hybrid CJK IME handling (modern TSF/UIA controls via agile MTA COM `IUIAutomation3::AddTextEditTextChangedEventHandler` with `TextEditChangeType_Composition` prefix purge + `VK_RETURN` suppression and gated `TextEditChangeType_CompositionFinalized` committed Unicode capture; legacy non-TSF IMM32 controls where UIA `TextEdit` events are unavailable via bounded `<= 25ms` `SendMessageTimeoutW` (`SMTO_ABORTIFHUNG`) `IMC_GETOPENSTATUS`/`IMC_GETCONVERSIONMODE` (`IME_CMODE_NATIVE`) probe suppressing raw pinyin/Return leakage while final committed text is captured via `text.snapshot`, never calling blocking `SendMessageW`); `--permissions` and `--navigate-source`; per-app tuning across all 10 built-in Windows adapters (including custom `WeChatAdapter` & `FigmaAdapter`, UIA `LandmarkType`/`AriaRole`/`StatusBar` canonical mapping, and cross-platform `layout-guides/*.md`); and Windows default capture options enabling all channels by default (`inputText`, `inputActivity`, `menuActions`, `selectionCapture`, `captureScope: 'window'`) with only macOS-specific `textMarkers` disabled (`not-applicable-windows`)—see [native/windows/README.md](native/windows/README.md) and [docs/roadmap.md](docs/roadmap.md).
+> **Windows Collector Status**: Phases 0–5 (full Windows parity except macOS-only `textMarkers` and macOS Layer 1 `vision.ocr`) are shipped in the unified Rust (`windows-rs`) workspace (`native/windows/` -> `contract`, native Win32 DPAPI `computer-history-key-store.exe`, and `computer-history-collector.exe`), including the out-of-process MTA COM UIA worker with Job Object isolation, shared-memory progress fence, and `ReadRecovery` timeout recovery; WTS/`OpenInputDesktop` lock detection; `ES_PASSWORD`/`UIA_IsPasswordPropertyId`/incognito/policy pre-read privacy gates; focused text (`uia.text`/`uia.value`), selection (`uia.text`), and window surface (`uia.tree`); coarse `input.activity` (`win32.listen-only` via Win32 Raw Input); foreground top menu bar `menu.action` (`uia.menu`); live `input.text` (`win32.unicode`) with non-mutating `ToUnicodeEx(..., wFlags = 0x0004)` translation and hybrid CJK IME handling (modern TSF/UIA controls via agile MTA COM `IUIAutomation3::AddTextEditTextChangedEventHandler` with `TextEditChangeType_Composition` prefix purge + `VK_RETURN` suppression and gated `TextEditChangeType_CompositionFinalized` committed Unicode capture; legacy non-TSF IMM32 controls where UIA `TextEdit` events are unavailable via bounded `<= 25ms` `SendMessageTimeoutW` (`SMTO_ABORTIFHUNG`) `IMC_GETOPENSTATUS`/`IMC_GETCONVERSIONMODE` (`IME_CMODE_NATIVE`) probe suppressing raw pinyin/Return leakage while final committed text is captured via `text.snapshot`, never calling blocking `SendMessageW`); `--permissions` and `--navigate-source`; per-app tuning across all 10 built-in Windows adapters (including custom `WeChatAdapter` & `FigmaAdapter`, UIA `LandmarkType`/`AriaRole`/`StatusBar` canonical mapping, and 11 cross-platform `layout-guides/*.md`); and Windows default capture options enabling all channels by default (`inputText`, `inputActivity`, `menuActions`, `selectionCapture`, `captureScope: 'window'`) with only macOS-specific `textMarkers` disabled (`not-applicable-windows`)—see [native/windows/README.md](native/windows/README.md) and [docs/roadmap.md](docs/roadmap.md).
 
-When `computer-history-mcp serve` starts, it listens on `127.0.0.1:43180` and prints a local login URL:
+## Web Control Panel
+
+When `computer-history-mcp serve` (or `ComputerHistoryHost.app`) starts, it listens on `127.0.0.1:43180` and prints a local login URL:
 
 ```text
 Web UI:   http://127.0.0.1:43180/#token=<admin-token>
 MCP HTTP: http://127.0.0.1:43180/mcp
 ```
 
-1. Open the printed `Web UI` link in your browser (the `#token=...` fragment is stored in `sessionStorage` and immediately cleared from the URL bar).
-2. Click **Initialize Encryption Key** on the **Overview & Permissions** tab, grant macOS **Accessibility** (and optional **Input Monitoring**) on macOS (Windows UIA requires no separate TCC grant), and click **Start Capture**.
-3. Open **MCP Access (Client Tokens)** to generate a scoped token (`chmcp_...`) for your AI client.
+1. Open the printed `Web UI` link in your browser (or click **Open Control Panel...** from the macOS Menu Bar). The `#token=...` fragment is stored in `sessionStorage` and immediately cleared from the URL bar.
+2. The top header displays the active version badge (`v0.9.0` or `v0.9.1-canary.N`) and update-channel badge (`Stable` / `Canary`) backed by `StatusApiResponse.appInfo` from `GET /api/status`, alongside language switching (`EN` / `中文`) and configurable auto-refresh.
+3. The panel is organized into five tabs:
+   - **Overview & Permissions**: Initialize the encryption key (with live `storageInitProgress` across `key`, `scanning`, `loading`, `evicting`), control capture lifecycle, check/request macOS **Accessibility**, **Input Monitoring**, and opt-in **Screen Recording** permissions (Windows UIA requires no separate TCC grant), inspect segment store & collector telemetry, and act on detected opaque-app suggestions.
+   - **Capture Scope & Adapters**: Configure surface depth (`focused` / `region` / `window`), capture channels, sampling & field security (`denylist` / `strict`), application allowlist/denylist, **Visual OCR Fallback (Layer 1)** (`visualFallbackApplicationIds`, `visualOcrLanguages`), and browse registered built-in adapters.
+   - **MCP Access (Client Tokens)**: Issue scoped `chmcp_...` client tokens, copy ready-to-paste HTTP or `stdio` MCP config JSON, revoke leases, and jump directly into per-token audit logs via **View Logs**.
+   - **Permissions & Audit**: Adjust the audit `logLevel`, inspect filtered MCP tool calls, OS permission changes, collector gate pauses, and admin actions, jump from referenced `eventId`/`snapshotId` chips directly into **History & Forget**, or independently clear the audit log.
+   - **History & Forget**: Search retained observations by keyword, bundle ID, kind, and time range; inspect raw records or switch between **List** and **Visual** window layout inspection; activate the source application; and permanently delete older or all encrypted history segments.
 
 ## Connecting Antigravity / Claude / Cursor via MCP
 
-After creating a Client Token in the Web Control Panel, click **Copy HTTP MCP Config JSON** or **Copy stdio MCP Config JSON**.
+After creating a Client Token in **MCP Access (Client Tokens)**, click **Copy HTTP MCP Config JSON** or **Copy stdio MCP Config JSON**.
 
 ### Option A: Streamable HTTP (Direct)
 
@@ -130,23 +150,42 @@ Use the full `node` and `dist/server/cli.js` paths (the Web Control Panel's **Co
 
 | Tool | Required Scope | Purpose |
 |---|---|---|
-| `history_status` | `read` | Service state, active capture scope, and retained time range |
+| `history_status` | `read` | Service state, permissions summary, active capture scope, and retained time range |
 | `history_search` | `read` | Search retained observations by keyword, bundle ID, kind, and time window |
 | `history_read` | `read` | Read the full observation record by `eventId` or `snapshotId` |
 | `history_layout` | `read` | Read window-relative node bounds and text from a surface snapshot |
-| `history_layout_guide` | `read` | Read cross-platform per-app layout guides (or list available guides) for interpreting `history_layout` responses |
+| `history_layout_guide` | `read` | Read cross-platform per-app layout guides (or list all 11 built-in guides) for interpreting `history_layout` responses |
+| `history_chat_stream` | `read` | Reconstruct deduplicated chronological WeChat and QQ conversations (messages, speaker attribution basis, reply quotes, unsent composer drafts, and coverage gaps) without paginating raw surface snapshots |
 | `history_pause` | `pause` | Pause active capture immediately (cannot start or resume capture) |
 | `history_reload` | `reload` (opt-in) | Hot-reload the native Collector (`collector`) or restart the local daemon (`server`); preserves an already-running scope only, never auto-starts |
 
-## Built-In Application Adapters
+## Opt-In Visual OCR Fallback (`vision.ocr`)
 
-Both the macOS Swift 6 Collector (`native/macos/`) and Windows Rust Collector (`native/windows/`) pair a thin accessibility security kernel with ten built-in adapters (`generic` fallback, seven declarative adapters, and two custom `extractSurface` adapters), with TypeScript and macOS Swift policy tables generated from `src/shared/policy/policy-catalog.json` (and mirrored in Windows Rust): `vscode-family` (Antigravity, VSCode, VSCode Insiders, Cursor, Windsurf), `browser-family` (Chrome, Chromium, Brave, Edge, Arc, Dia, Vivaldi, Opera, Firefox, Nightly, Zen, Floorp, Comet, Atlas, Helium, plus dotted-prefix variants and other non-excluded `browserFamilies` such as Orion, Tor, Waterfox, and LibreWolf), `terminal-family` (Terminal, iTerm2, Ghostty, Warp, Kitty, WezTerm, Rio, Wave, Windows Terminal, Alacritty, ConHost, Mintty), `qq`, `feishu`, `wechat` (WeChat Qt 4.x custom `extractSurface` with `AXIdentifier` / Windows dotted `AutomationId` matching), `slack` (including Windows MSIX `91750d7e.slack`), `typora`, and `figma` (Figma Design & Slides custom four-zone `extractSurface`). All ten paired cross-platform `layout-guides/*.md` (`platform: all`, including `_generic`, `browser-family`, `terminal-family`, and `typora`) document app-specific coordinate semantics for MCP clients. See [docs/adapters.md](docs/adapters.md).
+GPU-drawn creative and 3D applications (such as Blender) often expose zero interior Accessibility controls beyond the outer window frame. On macOS, `computer-history-mcp` provides an opt-in two-layer Visual OCR pipeline:
+
+- **Layer 0 (Opaque Window Discovery)**: `OpaqueSurfaceClassifier` (Swift) and `isOpaqueWindowDiscoveryCandidate` (host) identify admitted full-window AX snapshots with zero interior semantic controls and non-trivial bounds (`>= 200x150 pt`), surfacing detected bundle IDs (`opaqueApplicationIds`) as one-click suggestions in **Overview & Permissions** and **Capture Scope & Adapters**. Native OS file dialogs (such as `NSSavePanel`) expose real AX controls and remain on pure AX.
+- **Layer 1 (Opt-In `ScreenCaptureKit` + Apple `Vision` OCR)**: Disabled by default. Enable per application by adding bundle IDs to `visualFallbackApplicationIds` (max 64 entries) with `captureScope: 'window'`, `fieldSecurity: 'denylist'`, and macOS **Screen Recording** permission granted. `VisualSurfaceCapture` captures only the single matched layer-0 window in memory via `ScreenCaptureKit` (never full screen, zero image files written to disk), diffs `128x128 pt` FNV-1a tile hashes to skip unchanged frames or OCR only dirty regions of interest, runs offline Apple `Vision` recognition using configured `visualOcrLanguages` (`en-US`, `zh-Hans`, `zh-Hant`, `ja-JP`, `ko-KR`; 1–4 languages, default `['en-US']`), and emits quantized `vision.ocr` `surface.snapshot` observations after post-capture privacy re-validation.
+- **Hard Privacy Boundaries**: Mandatory excluded apps, System UI, and browsers are strictly forbidden from `visualFallbackApplicationIds`, and all pre-read gates (lock screen, Secure Input, exclusions) run before any screenshot is requested.
+
+## Permissions & Audit Log
+
+The **Permissions & Audit** tab exposes an append-only, bounded audit trail managed by `AuditStore` (`src/server/audit-store.ts`):
+
+- **Bounded Zero-Idle-RAM Storage**: Writes `0600` JSONL records to `<dataDir>/audit/audit-<slot>.jsonl` (default 8 rotating 1 MiB files) with persisted configuration in `<dataDir>/audit/config.json`.
+- **Configurable Log Levels**: Choose `verbose`, `info`, `warning`, or `error` in the Web UI to balance detail against protocol chatter (with an inline filter toggle hiding `ping`, `tools/list`, and `resources/list` while keeping `initialize`).
+- **Zero-Content MCP Attribution**: Records client lease ID/label, tool name, sanitized query parameters, response size, latency, structured counts, and matched `eventId`/`snapshotId` lists — **never** storing captured desktop text, chat bodies, or raw tokens. Because audit logs hold no captured text, History **Forget** stays cryptographically and operationally independent from audit retention, while **Clear Audit Log** clears audit records separately.
+- **Cross-Tab Investigation**: Click **View Logs** on any lease in **MCP Access** to filter the audit log to that client token, and click any referenced `eventId`/`snapshotId` inside an audit detail drawer to inspect the corresponding record in **History & Forget** (or report cleanly if forgotten or expired).
+
+## Built-In Application Adapters & Layout Guides
+
+Both the macOS Swift 6 Collector (`native/macos/`) and Windows Rust Collector (`native/windows/`) pair a thin accessibility security kernel with ten built-in adapters (`generic` fallback, seven declarative adapters, and two custom `extractSurface` adapters), with TypeScript and macOS Swift policy tables generated from `src/shared/policy/policy-catalog.json` (and mirrored in Windows Rust): `vscode-family` (Antigravity, VSCode, VSCode Insiders, Cursor, Windsurf), `browser-family` (Chrome, Chromium, Brave, Edge, Arc, Dia, Vivaldi, Opera, Firefox, Nightly, Zen, Floorp, Comet, Atlas, Helium, plus dotted-prefix variants and other non-excluded `browserFamilies` such as Orion, Tor, Waterfox, and LibreWolf), `terminal-family` (Terminal, iTerm2, Ghostty, Warp, Kitty, WezTerm, Rio, Wave, Windows Terminal, Alacritty, ConHost, Mintty), `qq`, `feishu`, `wechat` (WeChat Qt 4.x custom `extractSurface` with `AXIdentifier` / Windows dotted `AutomationId` matching), `slack` (including Windows MSIX `91750d7e.slack`), `typora`, and `figma` (Figma Design & Slides custom four-zone `extractSurface`). Eleven paired cross-platform `layout-guides/*.md` (`platform: all`: `_generic`, `blender`, `browser-family`, `feishu`, `figma`, `qq`, `slack`, `terminal-family`, `typora`, `vscode-family`, `wechat`) document app-specific coordinate semantics — including [layout-guides/blender.md](layout-guides/blender.md) for dual-mode Layer 0 AX vs. Layer 1 `vision.ocr` tiled workspaces. See [docs/adapters.md](docs/adapters.md).
 
 ## Security Model Summary
 
-- **Pre-Read Blocking**: Password managers (1Password, Apple Passwords, Keychain Access, Bitwarden, KeePass, KeePassXC, Dashlane, LastPass, NordPass, Proton Pass), `com.apple.safari*`, private/incognito browser windows (28 multi-locale indicators plus native incognito chrome detection and fail-closed nil-title blocking), macOS and Windows System UI overlays, locked screens, active Secure Input, and password/protected UI fields are blocked before text extraction.
-- **Encrypted at Rest**: Observations are encrypted frame-by-frame using AES-256-GCM in 4 MiB append-only segments (`seg-*.cah`), keyed by a 32-byte master key in macOS Keychain (via native `computer-history-key-store` using `LAContext` non-interactive auth and `memset_s` buffer zeroization for `get`/`create`/`delete`) or Windows DPAPI (`computer-history-key-store.exe`), and guarded by an OS file lock (`flock` on POSIX, `LockFileEx` via `uv_get_osfhandle` on Windows).
-- **Two-Tier Credentials**: Full control requires the local `admin.token` (protected by `Host`/`Origin` validation against DNS rebinding and cross-site requests). Agent tokens store only SHA-256 digests on disk, carry explicit expiration/revocation, and never receive lifecycle start, policy edit, or Forget permissions.
+- **Pre-Read Blocking**: Password managers (1Password, Apple Passwords, Keychain Access, Bitwarden, KeePass, KeePassXC, Dashlane, LastPass, NordPass, Proton Pass), `com.apple.safari*`, private/incognito browser windows (28 multi-locale indicators plus native incognito chrome detection and fail-closed nil-title blocking), macOS and Windows System UI overlays, locked screens, active Secure Input, and password/protected UI fields are blocked before text extraction or opt-in Visual OCR.
+- **Encrypted at Rest**: Observations are encrypted frame-by-frame using AES-256-GCM in 4 MiB append-only segments (`seg-*.cah`, supporting full v1 frames plus v2 `text-patch-v1` and v3 `surface-node-patch-v1` delta frames), keyed by a 32-byte master key in macOS Keychain (via native `computer-history-key-store` using `LAContext` non-interactive auth and `memset_s` buffer zeroization for `get`/`create`/`delete`) or Windows DPAPI (`computer-history-key-store.exe`), and guarded by an OS file lock (`flock` on POSIX, `LockFileEx` via `uv_get_osfhandle` on Windows).
+- **Two-Tier Credentials & Zero-Content Audit**: Full control requires the local `admin.token` (protected by `Host`/`Origin` validation against DNS rebinding and cross-site requests). Agent tokens store only SHA-256 digests on disk, carry explicit expiration/revocation, never receive lifecycle start, policy edit, or Forget permissions, and are attributed in `AuditStore` without logging captured desktop text.
+- **Signed & Notarized macOS Updates**: Release builds verify both Apple Developer ID + Notarization (`TeamIdentifier`) and Sparkle 2 Ed25519 signatures (`SUPublicEDKey`) across isolated `stable` and `canary` appcast feeds. See [docs/privacy-and-security.md](docs/privacy-and-security.md).
 
 ## Uninstall
 
@@ -193,7 +232,7 @@ If PowerShell script execution is restricted in your shell, run `powershell -Exe
 ### Manual Cleanup (All Platforms)
 
 - Remove `"computer-history"` / `"computer-access"` entries from your MCP client configuration (Antigravity, Claude Code, Cursor).
-- On macOS, optionally revoke **Accessibility** and **Input Monitoring** permissions for your terminal/host app in **System Settings -> Privacy & Security**.
+- On macOS, run `computer-history-mcp service uninstall` if the LaunchAgent was installed, remove `~/Applications/ComputerHistoryHost.app`, and optionally revoke **Accessibility**, **Input Monitoring**, and **Screen Recording** permissions in **System Settings -> Privacy & Security**.
 - Delete the cloned repository directory if you no longer need the source checkout.
 
 ## Documentation
