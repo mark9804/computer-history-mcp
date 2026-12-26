@@ -258,6 +258,83 @@ public enum HostUpdatePolicy {
     public static let canaryFeedInfoKey = "CHCanaryFeedURL"
     public static let stableFeedSuffix = "/releases/latest/download/appcast.xml"
     public static let canaryFeedSuffix = "/releases/download/canary/appcast.xml"
+    public static let defaultRepositoryURL = URL(string: "https://github.com/mark9804/computer-history-mcp")!
+
+    private static func isValidGitHubSlug(_ segment: Substring) -> Bool {
+        guard !segment.isEmpty, segment != ".", segment != "..", !segment.contains("..") else {
+            return false
+        }
+        return segment.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "A" && scalar <= "Z") ||
+            (scalar >= "a" && scalar <= "z") ||
+            (scalar >= "0" && scalar <= "9") ||
+            scalar == "_" || scalar == "." || scalar == "-"
+        }
+    }
+
+    public static func resolveRepositoryURL(infoDictionary: [String: Any]) -> URL {
+        guard let rawFeed = (infoDictionary["SUFeedURL"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawFeed.isEmpty,
+              let components = URLComponents(string: rawFeed),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "github.com",
+              components.user == nil,
+              components.password == nil,
+              components.port == nil,
+              components.query == nil,
+              components.fragment == nil else {
+            return defaultRepositoryURL
+        }
+        let encodedPath = components.percentEncodedPath
+        guard encodedPath.hasPrefix("/") else {
+            return defaultRepositoryURL
+        }
+        let segments = encodedPath.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+        // Require a canonical /<owner>/<repo>/releases/... GitHub Releases feed with no empty,
+        // percent-encoded, or dot-traversal segments anywhere in the path.
+        guard segments.count >= 4,
+              segments.allSatisfy({ seg in
+                  !seg.isEmpty && !seg.contains("%") && seg != "." && seg != ".."
+              }),
+              isValidGitHubSlug(segments[0]),
+              isValidGitHubSlug(segments[1]),
+              segments[2] == "releases" else {
+            return defaultRepositoryURL
+        }
+        var repoComponents = URLComponents()
+        repoComponents.scheme = "https"
+        repoComponents.host = "github.com"
+        repoComponents.path = "/\(segments[0])/\(segments[1])"
+        return repoComponents.url ?? defaultRepositoryURL
+    }
+
+    private static func normalizeVersionDisplayString(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        let stripped: String
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            stripped = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            stripped = trimmed
+        }
+        return stripped.isEmpty ? nil : stripped
+    }
+
+    public static func formatVersionMenuTitle(
+        infoDictionary: [String: Any],
+        fallbackVersion: String? = nil
+    ) -> String {
+        if let bundleVersion = normalizeVersionDisplayString(infoDictionary["CFBundleShortVersionString"] as? String) {
+            return "Computer History \(bundleVersion)"
+        }
+        if let fallback = normalizeVersionDisplayString(fallbackVersion) {
+            return "Computer History \(fallback)"
+        }
+        return "Computer History"
+    }
 
     public static func isValidEd25519PublicKey(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

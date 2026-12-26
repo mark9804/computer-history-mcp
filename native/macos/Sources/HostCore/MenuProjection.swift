@@ -200,6 +200,8 @@ public struct MenuProjection: Sendable, Equatable {
     public let updateMenuTitle: String
     public let updateDisabledReason: String?
     public let updateChannel: HostUpdateChannel
+    public let versionMenuTitle: String
+    public let repositoryURL: URL
 
     private static let benignPausedReasons: Set<String> = [
         "",
@@ -222,7 +224,9 @@ public struct MenuProjection: Sendable, Equatable {
         workerState: WorkerRuntimeState,
         status: ObservedStatus?,
         port: UInt16,
-        updateState: HostUpdateMenuState = .unavailable
+        updateState: HostUpdateMenuState = .unavailable,
+        versionMenuTitle: String = HostUpdatePolicy.formatVersionMenuTitle(infoDictionary: [:]),
+        repositoryURL: URL = HostUpdatePolicy.defaultRepositoryURL
     ) -> MenuProjection {
         let mcpURL = "http://127.0.0.1:\(port)/mcp"
         let trimmedPending = updateState.pendingVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -246,7 +250,9 @@ public struct MenuProjection: Sendable, Equatable {
                 hasPendingUpdate: hasPendingUpdate,
                 updateMenuTitle: updateMenuTitle,
                 updateDisabledReason: updateDisabledReason,
-                updateChannel: updateState.updateChannel
+                updateChannel: updateState.updateChannel,
+                versionMenuTitle: versionMenuTitle,
+                repositoryURL: repositoryURL
             )
         }
 
@@ -265,7 +271,9 @@ public struct MenuProjection: Sendable, Equatable {
                 hasPendingUpdate: hasPendingUpdate,
                 updateMenuTitle: updateMenuTitle,
                 updateDisabledReason: updateDisabledReason,
-                updateChannel: updateState.updateChannel
+                updateChannel: updateState.updateChannel,
+                versionMenuTitle: versionMenuTitle,
+                repositoryURL: repositoryURL
             )
         }
 
@@ -348,7 +356,9 @@ public struct MenuProjection: Sendable, Equatable {
             hasPendingUpdate: hasPendingUpdate,
             updateMenuTitle: updateMenuTitle,
             updateDisabledReason: updateDisabledReason,
-            updateChannel: updateState.updateChannel
+            updateChannel: updateState.updateChannel,
+            versionMenuTitle: versionMenuTitle,
+            repositoryURL: repositoryURL
         )
     }
 }

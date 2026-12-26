@@ -28,6 +28,19 @@ export function validateUpdateChannel(rawChannel) {
   throw new Error(`invalid-update-channel: expected 'stable' or 'canary' (got ${trimmed || '<empty>'})`);
 }
 
+export function deriveDefaultBuildVersion(shortVersion) {
+  const trimmed = String(shortVersion || '').trim();
+  const canaryMatch = /^(\d+\.\d+\.\d+)-canary\.([1-9]\d{0,3})$/.exec(trimmed);
+  if (canaryMatch) {
+    return `${canaryMatch[1]}.${canaryMatch[2]}`;
+  }
+  const stableMatch = /^(\d+\.\d+\.\d+)$/.exec(trimmed);
+  if (stableMatch) {
+    return `${stableMatch[1]}.10000`;
+  }
+  return trimmed;
+}
+
 export function deriveCanaryFeedUrl(stableFeedUrl) {
   const validStable = validateSparkleFeedUrl(stableFeedUrl);
   const parsed = new URL(validStable);
@@ -273,7 +286,7 @@ export function parseCliArgs(argv, env = process.env) {
           '  --sparkle-feed-url <https-url>           Override Sparkle stable appcast SUFeedURL',
           '  --sparkle-canary-feed-url <https-url>    Override Sparkle canary appcast CHCanaryFeedURL',
           '  --sparkle-public-ed-key <base64>         Set Sparkle SUPublicEDKey (32-byte Ed25519 Base64)',
-          '  --build-version <version>                Override CFBundleVersion (defaults to package.json version)',
+          '  --build-version <version>                Override CFBundleVersion (defaults to X.Y.Z.10000 or X.Y.Z.N for canary)',
           '  --print-result-json                      Print machine-readable build summary JSON',
         ].join('\n'),
       );
@@ -1065,7 +1078,7 @@ export async function buildMacosApp(rawArgs = process.argv.slice(2), options = {
     // 8. Write and lint Info.plist.
     const infoPlistPath = join(contentsDir, 'Info.plist');
     const shortVersion = args.shortVersion || pkgJson.version;
-    const buildVersion = args.buildVersion || pkgJson.version;
+    const buildVersion = args.buildVersion || deriveDefaultBuildVersion(shortVersion);
     // Enable automatic update checks only for Developer ID / explicit release certificate builds
     // (never for ad-hoc or local Apple Development builds).
     const enableAutomaticChecks =

@@ -179,6 +179,38 @@ final class MenuProjectionTests: XCTestCase {
         )
         XCTAssertEqual(runningCanary.updateChannel, .canary)
         XCTAssertEqual(enabledIdle.updateChannel, .stable)
+
+        // Version title and repository URL propagate cleanly across starting, running, and faulted projections.
+        let customRepo = URL(string: "https://github.com/acme-org/custom-fork")!
+        let faultedVersion = MenuProjection.project(
+            workerState: .faulted,
+            status: nil,
+            port: 43180,
+            versionMenuTitle: "Computer History 0.9.1-canary.2",
+            repositoryURL: customRepo
+        )
+        XCTAssertEqual(faultedVersion.versionMenuTitle, "Computer History 0.9.1-canary.2")
+        XCTAssertEqual(faultedVersion.repositoryURL, customRepo)
+
+        let startingVersion = MenuProjection.project(
+            workerState: .starting,
+            status: nil,
+            port: 43180,
+            versionMenuTitle: "Computer History 0.9.0",
+            repositoryURL: HostUpdatePolicy.defaultRepositoryURL
+        )
+        XCTAssertEqual(startingVersion.versionMenuTitle, "Computer History 0.9.0")
+        XCTAssertEqual(startingVersion.repositoryURL, HostUpdatePolicy.defaultRepositoryURL)
+
+        let runningVersion = MenuProjection.project(
+            workerState: .running,
+            status: ObservedStatus(state: "running", reason: ""),
+            port: 43180,
+            versionMenuTitle: "Computer History 0.9.0",
+            repositoryURL: customRepo
+        )
+        XCTAssertEqual(runningVersion.versionMenuTitle, "Computer History 0.9.0")
+        XCTAssertEqual(runningVersion.repositoryURL, customRepo)
     }
 
     func testStatusResponseParserPreservesOpaqueActiveScopeJSON() throws {

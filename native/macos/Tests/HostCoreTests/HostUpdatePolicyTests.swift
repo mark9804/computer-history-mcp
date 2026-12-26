@@ -366,4 +366,78 @@ final class HostUpdatePolicyTests: XCTestCase {
         state.clearPendingReminder()
         XCTAssertNil(state.pendingVersion)
     }
+
+    func testResolveRepositoryURLAndFormatVersionMenuTitle() {
+        XCTAssertEqual(
+            HostUpdatePolicy.resolveRepositoryURL(infoDictionary: [:]),
+            HostUpdatePolicy.defaultRepositoryURL
+        )
+        XCTAssertEqual(
+            HostUpdatePolicy.resolveRepositoryURL(infoDictionary: [
+                "SUFeedURL": "https://github.com/mark9804/computer-history-mcp/releases/latest/download/appcast.xml",
+            ]).absoluteString,
+            "https://github.com/mark9804/computer-history-mcp"
+        )
+        XCTAssertEqual(
+            HostUpdatePolicy.resolveRepositoryURL(infoDictionary: [
+                "SUFeedURL": "https://github.com/acme-org/custom.fork-1/releases/latest/download/appcast.xml",
+            ]).absoluteString,
+            "https://github.com/acme-org/custom.fork-1"
+        )
+        // Non-GitHub, insecure HTTP, userinfo/port/query/fragment, encoded/dot traversal, or
+        // non-releases paths fall back safely to defaultRepositoryURL.
+        for badFeed in [
+            "http://github.com/acme/fork/releases/latest/download/appcast.xml",
+            "https://github.com.evil.com/acme/fork/releases/latest/download/appcast.xml",
+            "https://evil@github.com/acme/fork/releases/latest/download/appcast.xml",
+            "https://github.com:8443/acme/fork/releases/latest/download/appcast.xml",
+            "https://github.com/acme/fork/releases/latest/download/appcast.xml?x=1",
+            "https://github.com/acme/fork/releases/latest/download/appcast.xml#frag",
+            "https://updates.example.com/owner/repo/releases/latest/download/appcast.xml",
+            "https://github.com/only-owner",
+            "https://github.com/settings/tokens",
+            "https://github.com/acme/fork",
+            "https://github.com//acme/fork/releases/latest/download/appcast.xml",
+            "https://github.com/acme/foo%2fbar/releases/latest/download/appcast.xml",
+            "https://github.com/acme/%2e%2e/releases/latest/download/appcast.xml",
+            "https://github.com/acme/../evil/releases/latest/download/appcast.xml",
+            "https://github.com/acme/repo/../evil/releases/latest/download/appcast.xml",
+            "https://github.com/acme/bad..repo/releases/latest/download/appcast.xml",
+        ] {
+            XCTAssertEqual(
+                HostUpdatePolicy.resolveRepositoryURL(infoDictionary: ["SUFeedURL": badFeed]),
+                HostUpdatePolicy.defaultRepositoryURL,
+                "Expected defaultRepositoryURL fallback for \(badFeed)"
+            )
+        }
+
+        XCTAssertEqual(
+            HostUpdatePolicy.formatVersionMenuTitle(infoDictionary: ["CFBundleShortVersionString": "0.9.0"]),
+            "Computer History 0.9.0"
+        )
+        XCTAssertEqual(
+            HostUpdatePolicy.formatVersionMenuTitle(infoDictionary: ["CFBundleShortVersionString": " v0.9.1-canary.2 "]),
+            "Computer History 0.9.1-canary.2"
+        )
+        XCTAssertEqual(
+            HostUpdatePolicy.formatVersionMenuTitle(infoDictionary: ["CFBundleShortVersionString": "V1.0.0"]),
+            "Computer History 1.0.0"
+        )
+        XCTAssertEqual(
+            HostUpdatePolicy.formatVersionMenuTitle(infoDictionary: ["CFBundleShortVersionString": "   "]),
+            "Computer History"
+        )
+        XCTAssertEqual(
+            HostUpdatePolicy.formatVersionMenuTitle(infoDictionary: [:]),
+            "Computer History"
+        )
+        XCTAssertEqual(
+            HostUpdatePolicy.formatVersionMenuTitle(infoDictionary: [:], fallbackVersion: "   "),
+            "Computer History"
+        )
+        XCTAssertEqual(
+            HostUpdatePolicy.formatVersionMenuTitle(infoDictionary: [:], fallbackVersion: "v1.2.3"),
+            "Computer History 1.2.3"
+        )
+    }
 }
