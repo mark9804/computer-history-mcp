@@ -630,7 +630,8 @@ export function extractPreviousAppcastItems(
 
   validateXmlWellFormed(raw);
 
-  const expectedPrefix = `https://github.com/${validateReleaseRepo(repo)}/releases/download/`;
+  const safeRepo = validateReleaseRepo(repo);
+  const expectedPathPrefix = `/${safeRepo}/releases/download/`;
   const seenVersions = new Set([String(currentBuildVersion).trim()]);
   const kept = [];
 
@@ -643,8 +644,8 @@ export function extractPreviousAppcastItems(
     const itemVersion = versionMatches[0][1].trim();
     if (!itemVersion || seenVersions.has(itemVersion)) continue;
 
-    // Require exactly one `<enclosure>` element in real tag structure with valid repo URL prefix
-    // and non-empty `sparkle:edSignature` attribute (supporting double or single quotes).
+    // Require exactly one `<enclosure>` element in real tag structure with valid GitHub Releases
+    // origin/path (parsed via URL to normalize dot-segments) and non-empty `sparkle:edSignature`.
     const enclosureTags = [...tagView.matchAll(/<enclosure\b[^>]*>/g)];
     if (enclosureTags.length !== 1) continue;
     const enclosureTag = enclosureTags[0][0];
@@ -652,7 +653,20 @@ export function extractPreviousAppcastItems(
     const sigMatch = /\bsparkle:edSignature=(?:"([^"]+)"|'([^']+)')/.exec(enclosureTag);
     const enclosureUrl = (urlMatch?.[1] ?? urlMatch?.[2] ?? '').trim();
     const enclosureSig = (sigMatch?.[1] ?? sigMatch?.[2] ?? '').trim();
-    if (!enclosureUrl.startsWith(expectedPrefix) || !enclosureSig) continue;
+    if (!enclosureUrl || !enclosureSig) continue;
+
+    let parsedEnclosureUrl;
+    try {
+      parsedEnclosureUrl = new URL(enclosureUrl);
+    } catch {
+      continue;
+    }
+    if (
+      parsedEnclosureUrl.origin !== 'https://github.com' ||
+      !parsedEnclosureUrl.pathname.startsWith(expectedPathPrefix)
+    ) {
+      continue;
+    }
 
     seenVersions.add(itemVersion);
     kept.push(normalizeOuterItemIndentation(itemBlock));
