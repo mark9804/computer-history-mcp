@@ -12,7 +12,7 @@ const APP_NAME = 'ComputerHistoryHost.app';
 
 export const DEFAULT_SPARKLE_FEED_URL =
   'https://github.com/mark9804/computer-history-mcp/releases/latest/download/appcast.xml';
-export const DEFAULT_SPARKLE_PUBLIC_ED_KEY = '';
+export const DEFAULT_SPARKLE_PUBLIC_ED_KEY = 'LvXG+1XJ49hulYo95xiF/ek7Te9uwPb9AxsoM17KlbE=';
 export const SPARKLE_WEEKLY_CHECK_INTERVAL = 604800;
 
 export function validateSparkleFeedUrl(rawUrl) {
@@ -177,15 +177,18 @@ function resolveSigningPlan(requested, noTimestamp) {
   };
 }
 
-export function parseCliArgs(argv) {
+export function parseCliArgs(argv, env = process.env) {
   let outPath = null;
   let install = false;
-  let sign = process.env.COMPUTER_HISTORY_CODESIGN_IDENTITY?.trim() || 'auto';
+  let sign = env.COMPUTER_HISTORY_CODESIGN_IDENTITY?.trim() || 'auto';
   let noTimestamp = false;
   let printResultJson = false;
-  let sparkleFeedUrl = process.env.COMPUTER_HISTORY_SPARKLE_FEED_URL?.trim() || DEFAULT_SPARKLE_FEED_URL;
-  let sparklePublicEdKey = process.env.COMPUTER_HISTORY_SPARKLE_PUBLIC_ED_KEY?.trim() || DEFAULT_SPARKLE_PUBLIC_ED_KEY;
-  let buildVersion = process.env.COMPUTER_HISTORY_BUILD_VERSION?.trim() || null;
+  let sparkleFeedUrl = env.COMPUTER_HISTORY_SPARKLE_FEED_URL?.trim() || DEFAULT_SPARKLE_FEED_URL;
+  let sparklePublicEdKey =
+    env.COMPUTER_HISTORY_SPARKLE_PUBLIC_ED_KEY !== undefined
+      ? env.COMPUTER_HISTORY_SPARKLE_PUBLIC_ED_KEY.trim()
+      : DEFAULT_SPARKLE_PUBLIC_ED_KEY;
+  let buildVersion = env.COMPUTER_HISTORY_BUILD_VERSION?.trim() || null;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -212,7 +215,7 @@ export function parseCliArgs(argv) {
       sparkleFeedUrl = val;
     } else if (arg === '--sparkle-public-ed-key') {
       const val = argv[++i];
-      if (!val || val.startsWith('--')) throw new Error('missing value for --sparkle-public-ed-key');
+      if (val === undefined || val.startsWith('--')) throw new Error('missing value for --sparkle-public-ed-key');
       sparklePublicEdKey = val;
     } else if (arg === '--build-version') {
       const val = argv[++i];
@@ -817,12 +820,60 @@ async function copyAppAtomically(sourceApp, destApp) {
   }
 }
 
-export async function buildMacosApp(rawArgs = process.argv.slice(2)) {
+async function withSwiftBuildLock(macosPackageDir, fn) {
+  const realTmp = await realpath(tmpdir());
+  const realPkgDir = await realpath(macosPackageDir);
+  const lockDir = join(realTmp, `ch-swiftpm-build-${sha256(Buffer.from(realPkgDir)).slice(0, 16)}.lock`);
+  const pidFile = join(lockDir, 'pid');
+  const deadline = Date.now() + 180_000;
+
+  while (true) {
+    try {
+      await mkdir(lockDir, { mode: 0o700 });
+      await writeFile(pidFile, `${process.pid}\n`, { encoding: 'utf8', mode: 0o600 });
+      break;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      // Reap stale lock directory only if the recorded owner PID no longer exists.
+      try {
+        const ownerRaw = (await readFile(pidFile, 'utf8')).trim();
+        const ownerPid = Number(ownerRaw);
+        if (Number.isInteger(ownerPid) && ownerPid > 1) {
+          let alive = true;
+          try {
+            process.kill(ownerPid, 0);
+          } catch (killErr) {
+            if (killErr.code === 'ESRCH') alive = false;
+          }
+          if (!alive) {
+            await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+            continue;
+          }
+        }
+      } catch {
+        // Owner may still be writing pid file; wait briefly.
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`swift-build-lock-timeout: timed out waiting for ${lockDir}`);
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+export async function buildMacosApp(rawArgs = process.argv.slice(2), options = {}) {
+  const { silent = false, env = process.env } = options;
   if (process.platform !== 'darwin') {
     throw new Error(`build-macos-app is only supported on macOS (got ${process.platform})`);
   }
   checkMinNodeVersion();
-  const args = parseCliArgs(rawArgs);
+  const args = parseCliArgs(rawArgs, env);
   const pkgJson = JSON.parse(await readFile(join(ROOT, 'package.json'), 'utf8'));
   const signingPlan = resolveSigningPlan(args.sign, args.noTimestamp);
 
@@ -897,36 +948,40 @@ export async function buildMacosApp(rawArgs = process.argv.slice(2)) {
     await cp(join(lockBuildDir, 'computer-history-storage-lock.node'), stagedLockAddon);
     await chmod(stagedLockAddon, 0o644);
 
-    // 5. Build Swift release binaries in SwiftPM .build/release and copy into staging bundle.
-    const swiftProducts = ['ComputerHistoryHost', 'computer-history-collector', 'computer-history-key-store'];
-    for (const product of swiftProducts) {
-      runTool('swift', ['build', '--package-path', 'native/macos', '-c', 'release', '--product', product]);
-    }
-    const swiftBinDir = runTool('swift', ['build', '--package-path', 'native/macos', '-c', 'release', '--show-bin-path']);
-
+    // 5. Build Swift release binaries in SwiftPM .build/release and copy into staging bundle
+    // under a cross-process lock so parallel test workers cannot race on native/macos/.build.
     const stagedHostExe = join(macOSDir, 'ComputerHistoryHost');
     const stagedCollector = join(helpersDir, 'computer-history-collector');
     const stagedKeyStore = join(helpersDir, 'computer-history-key-store');
-    await cp(join(swiftBinDir, 'ComputerHistoryHost'), stagedHostExe);
-    await cp(join(swiftBinDir, 'computer-history-collector'), stagedCollector);
-    await cp(join(swiftBinDir, 'computer-history-key-store'), stagedKeyStore);
-    await chmod(stagedHostExe, 0o755);
-    await chmod(stagedCollector, 0o755);
-    await chmod(stagedKeyStore, 0o755);
-
-    // 5b. Embed Sparkle.framework via ditto BEFORE executing stagedHostExe (--render-iconset)
-    // so @executable_path/../Frameworks/Sparkle.framework resolves at build time.
-    const sparkleArtifacts = await resolveSparkleArtifacts(join(ROOT, 'native', 'macos'), swiftBinDir);
     const stagedSparkleFramework = join(frameworksDir, 'Sparkle.framework');
-    runTool('/usr/bin/ditto', [sparkleArtifacts.frameworkSource, stagedSparkleFramework]);
-    await stripGroupWorldWriteBitsRecursively(stagedSparkleFramework);
-    const existingNotices = await readFile(join(runtimeRoot, 'THIRD_PARTY_NOTICES.txt'), 'utf8');
-    const sparkleLicense = (await readFile(sparkleArtifacts.licensePath, 'utf8')).trim();
-    await writeFile(
-      join(runtimeRoot, 'THIRD_PARTY_NOTICES.txt'),
-      `${existingNotices.trimEnd()}\n\n================================================================================\nSparkle (https://sparkle-project.org)\n================================================================================\n\n${sparkleLicense}\n`,
-      { encoding: 'utf8', mode: 0o644 },
-    );
+    const swiftBinDir = await withSwiftBuildLock(join(ROOT, 'native', 'macos'), async () => {
+      const swiftProducts = ['ComputerHistoryHost', 'computer-history-collector', 'computer-history-key-store'];
+      for (const product of swiftProducts) {
+        runTool('swift', ['build', '--package-path', 'native/macos', '-c', 'release', '--product', product]);
+      }
+      const binDir = runTool('swift', ['build', '--package-path', 'native/macos', '-c', 'release', '--show-bin-path']);
+
+      await cp(join(binDir, 'ComputerHistoryHost'), stagedHostExe);
+      await cp(join(binDir, 'computer-history-collector'), stagedCollector);
+      await cp(join(binDir, 'computer-history-key-store'), stagedKeyStore);
+      await chmod(stagedHostExe, 0o755);
+      await chmod(stagedCollector, 0o755);
+      await chmod(stagedKeyStore, 0o755);
+
+      // 5b. Embed Sparkle.framework via ditto BEFORE executing stagedHostExe (--render-iconset)
+      // so @executable_path/../Frameworks/Sparkle.framework resolves at build time.
+      const sparkleArtifacts = await resolveSparkleArtifacts(join(ROOT, 'native', 'macos'), binDir);
+      runTool('/usr/bin/ditto', [sparkleArtifacts.frameworkSource, stagedSparkleFramework]);
+      await stripGroupWorldWriteBitsRecursively(stagedSparkleFramework);
+      const existingNotices = await readFile(join(runtimeRoot, 'THIRD_PARTY_NOTICES.txt'), 'utf8');
+      const sparkleLicense = (await readFile(sparkleArtifacts.licensePath, 'utf8')).trim();
+      await writeFile(
+        join(runtimeRoot, 'THIRD_PARTY_NOTICES.txt'),
+        `${existingNotices.trimEnd()}\n\n================================================================================\nSparkle (https://sparkle-project.org)\n================================================================================\n\n${sparkleLicense}\n`,
+        { encoding: 'utf8', mode: 0o644 },
+      );
+      return binDir;
+    });
 
     // 6. Bundle self-contained Node runtime and verify it links only Apple system libraries.
     const realNodePath = await realpath(process.execPath);
@@ -951,7 +1006,12 @@ export async function buildMacosApp(rawArgs = process.argv.slice(2)) {
     // 8. Write and lint Info.plist.
     const infoPlistPath = join(contentsDir, 'Info.plist');
     const buildVersion = args.buildVersion || pkgJson.version;
-    const enableAutomaticChecks = signingPlan.mode === 'certificate' && Boolean(args.sparklePublicEdKey);
+    // Enable automatic update checks only for Developer ID / explicit release certificate builds
+    // (never for ad-hoc or local Apple Development builds).
+    const enableAutomaticChecks =
+      signingPlan.mode === 'certificate' &&
+      signingPlan.kind !== 'apple-development' &&
+      Boolean(args.sparklePublicEdKey);
     await writeFile(
       infoPlistPath,
       buildInfoPlist({
@@ -1049,21 +1109,24 @@ export async function buildMacosApp(rawArgs = process.argv.slice(2)) {
       signingMode: signingPlan.mode,
       signingKind: signingPlan.kind,
       timestamped: signingPlan.useTimestamp,
+      swiftBinDir,
       outputs: targets,
       collectorSha256: verification.smokeParsed.collectorSha256,
       keyStoreSha256: verification.smokeParsed.keyStoreSha256,
     };
 
-    if (args.printResultJson) {
-      console.log(JSON.stringify(summary));
-    } else {
-      console.log(
-        `Built and verified ${APP_NAME} (${summary.signingMode}/${summary.signingKind}, node v${summary.nodeVersion}) -> ${targets.join(', ')}`,
-      );
-      if (signingPlan.multipleCandidates) {
+    if (!silent) {
+      if (args.printResultJson) {
+        console.log(JSON.stringify(summary));
+      } else {
         console.log(
-          `Note: ${signingPlan.candidateCount} matching signing identities found; selected the first. Set COMPUTER_HISTORY_CODESIGN_IDENTITY or --sign to override.`,
+          `Built and verified ${APP_NAME} (${summary.signingMode}/${summary.signingKind}, node v${summary.nodeVersion}) -> ${targets.join(', ')}`,
         );
+        if (signingPlan.multipleCandidates) {
+          console.log(
+            `Note: ${signingPlan.candidateCount} matching signing identities found; selected the first. Set COMPUTER_HISTORY_CODESIGN_IDENTITY or --sign to override.`,
+          );
+        }
       }
     }
     return summary;

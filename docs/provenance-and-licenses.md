@@ -13,6 +13,10 @@
 3. **Core Daemon & Native macOS Packages (`src/`, `native/macos/`)**
    - Implemented directly against Node.js built-in modules (`node:crypto`, `node:http`, `node:fs`) and macOS system frameworks (`ApplicationServices`, `AppKit`, `Carbon`, `CoreGraphics`, `Security`, `LocalAuthentication`, `IOKit`, `Synchronization`) with zero external npm runtime dependencies.
 
+4. **macOS Auto-Updater (`ComputerHistoryHost.app/Contents/Frameworks/Sparkle.framework`)**
+   - The macOS desktop host bundle embeds **Sparkle 2** (`2.11.1`, MIT License, [https://sparkle-project.org](https://sparkle-project.org)) via a SHA-256 checksum-pinned SwiftPM binary target in [native/macos/Package.swift](../native/macos/Package.swift).
+   - `scripts/build-macos-app.mjs` appends Sparkle's MIT `LICENSE` text directly into `Contents/Resources/runtime/THIRD_PARTY_NOTICES.txt` inside every packaged `ComputerHistoryHost.app`.
+
 ## Reference Submodules
 
 Any external repositories under `reference/` (if present in a developer checkout) are read-only research material and are never imported, bundled, or distributed with `computer-history-mcp`.

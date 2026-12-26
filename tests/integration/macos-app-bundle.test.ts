@@ -8,10 +8,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 interface MacosAppBuildModule {
   DEFAULT_SPARKLE_FEED_URL: string;
+  DEFAULT_SPARKLE_PUBLIC_ED_KEY: string;
   SPARKLE_WEEKLY_CHECK_INTERVAL: number;
   validateSparkleFeedUrl(rawUrl: string): string;
   validateSparklePublicEdKey(rawKey: string): string;
-  parseCliArgs(argv: string[]): {
+  parseCliArgs(
+    argv: string[],
+    env?: NodeJS.ProcessEnv,
+  ): {
     outPath: string | null;
     install: boolean;
     sign: string;
@@ -38,6 +42,7 @@ const onlyMac = { skip: process.platform !== 'darwin' };
 test('parseCliArgs tolerates pnpm-forwarded -- separator while still validating Sparkle and option values', async () => {
   const {
     DEFAULT_SPARKLE_FEED_URL,
+    DEFAULT_SPARKLE_PUBLIC_ED_KEY,
     parseCliArgs,
     validateSparkleFeedUrl,
     validateSparklePublicEdKey,
@@ -46,19 +51,22 @@ test('parseCliArgs tolerates pnpm-forwarded -- separator while still validating 
   )) as MacosAppBuildModule;
 
   const syntheticEdKey = Buffer.alloc(32, 0x11).toString('base64');
-  const withSeparator = parseCliArgs([
-    '--',
-    '--install',
-    '--no-timestamp',
-    '--sign',
-    'ad-hoc',
-    '--sparkle-feed-url',
-    'https://updates.example.com/appcast.xml',
-    '--sparkle-public-ed-key',
-    syntheticEdKey,
-    '--build-version',
-    '42',
-  ]);
+  const withSeparator = parseCliArgs(
+    [
+      '--',
+      '--install',
+      '--no-timestamp',
+      '--sign',
+      'ad-hoc',
+      '--sparkle-feed-url',
+      'https://updates.example.com/appcast.xml',
+      '--sparkle-public-ed-key',
+      syntheticEdKey,
+      '--build-version',
+      '42',
+    ],
+    {},
+  );
   assert.equal(withSeparator.install, true);
   assert.equal(withSeparator.noTimestamp, true);
   assert.equal(withSeparator.sign, 'ad-hoc');
@@ -67,12 +75,17 @@ test('parseCliArgs tolerates pnpm-forwarded -- separator while still validating 
   assert.equal(withSeparator.sparklePublicEdKey, syntheticEdKey);
   assert.equal(withSeparator.buildVersion, '42');
 
-  const direct = parseCliArgs(['--install']);
+  const direct = parseCliArgs(['--install'], {});
   assert.equal(direct.install, true);
   assert.equal(direct.noTimestamp, false);
   assert.equal(direct.sparkleFeedUrl, DEFAULT_SPARKLE_FEED_URL);
-  assert.equal(direct.sparklePublicEdKey, '');
+  assert.equal(direct.sparklePublicEdKey, DEFAULT_SPARKLE_PUBLIC_ED_KEY);
+  assert.equal(validateSparklePublicEdKey(DEFAULT_SPARKLE_PUBLIC_ED_KEY), DEFAULT_SPARKLE_PUBLIC_ED_KEY);
   assert.equal(direct.buildVersion, null);
+
+  // Explicit empty `--sparkle-public-ed-key ""` clears the baked default for unsigned/local experiments.
+  const clearedKey = parseCliArgs(['--sparkle-public-ed-key', ''], {});
+  assert.equal(clearedKey.sparklePublicEdKey, '');
 
   assert.equal(validateSparkleFeedUrl(DEFAULT_SPARKLE_FEED_URL), DEFAULT_SPARKLE_FEED_URL);
   assert.equal(validateSparklePublicEdKey(''), '');
