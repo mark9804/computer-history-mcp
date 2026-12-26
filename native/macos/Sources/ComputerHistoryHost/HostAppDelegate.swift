@@ -28,6 +28,9 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let reloadCollectorItem = NSMenuItem(title: "Reload Collector", action: #selector(reloadCollectorClicked), keyEquivalent: "")
     private let launchAtLoginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLoginClicked), keyEquivalent: "")
     private let checkForUpdatesItem = NSMenuItem(title: "Check for Updates...", action: #selector(checkForUpdatesClicked), keyEquivalent: "")
+    private let updateChannelItem = NSMenuItem(title: "Update Channel", action: nil, keyEquivalent: "")
+    private let stableChannelItem = NSMenuItem(title: HostUpdateChannel.stable.menuTitle, action: #selector(selectStableChannelClicked), keyEquivalent: "")
+    private let canaryChannelItem = NSMenuItem(title: HostUpdateChannel.canary.menuTitle, action: #selector(selectCanaryChannelClicked), keyEquivalent: "")
     private let quitItem = NSMenuItem(title: "Quit Computer History", action: #selector(quitClicked), keyEquivalent: "q")
 
     private var workerState: WorkerRuntimeState = .starting
@@ -52,7 +55,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.instanceLock = instanceLock
         self.logWriter = logWriter
         self.client = LoopbackAdminClient(port: options.port, dataDir: options.dataDir)
-        let updater = HostUpdaterController(executablePath: paths.hostExecutablePath, logWriter: logWriter)
+        let updater = HostUpdaterController(
+            executablePath: paths.hostExecutablePath,
+            dataDir: options.dataDir,
+            logWriter: logWriter
+        )
         self.updaterController = updater
         self.currentProjection = MenuProjection.project(
             workerState: .starting,
@@ -124,6 +131,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         syncLaunchAtLoginState()
+        updaterController.reloadChannelFromDiskIfNeeded()
         // Avoid queueing checkPermissions() behind long-running exclusive() operations
         // (such as initializeKey / authorizeKey) so live storageInitProgress stays responsive.
         refreshStatus(includePermissions: !actionInFlight)
@@ -147,10 +155,18 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             reloadCollectorItem,
             launchAtLoginItem,
             checkForUpdatesItem,
+            stableChannelItem,
+            canaryChannelItem,
             quitItem,
         ] {
             actionItem.target = self
         }
+
+        let channelMenu = NSMenu()
+        channelMenu.autoenablesItems = false
+        channelMenu.addItem(stableChannelItem)
+        channelMenu.addItem(canaryChannelItem)
+        updateChannelItem.submenu = channelMenu
 
         menu.addItem(headlineItem)
         menu.addItem(authorizeKeychainItem)
@@ -165,6 +181,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(reloadCollectorItem)
         menu.addItem(launchAtLoginItem)
         menu.addItem(checkForUpdatesItem)
+        menu.addItem(updateChannelItem)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(quitItem)
 
@@ -222,6 +239,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         checkForUpdatesItem.title = projection.updateMenuTitle
         checkForUpdatesItem.isEnabled = !terminationStarted && projection.canCheckForUpdates
         checkForUpdatesItem.toolTip = projection.updateDisabledReason
+        updateChannelItem.isEnabled = !terminationStarted
+        stableChannelItem.state = projection.updateChannel == .stable ? .on : .off
+        stableChannelItem.isEnabled = !terminationStarted
+        canaryChannelItem.state = projection.updateChannel == .canary ? .on : .off
+        canaryChannelItem.isEnabled = !terminationStarted
         quitItem.isEnabled = !terminationStarted
     }
 
@@ -424,6 +446,16 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func checkForUpdatesClicked() {
         guard !terminationStarted else { return }
         updaterController.checkForUpdates()
+    }
+
+    @objc private func selectStableChannelClicked() {
+        guard !terminationStarted else { return }
+        updaterController.setUpdateChannel(.stable)
+    }
+
+    @objc private func selectCanaryChannelClicked() {
+        guard !terminationStarted else { return }
+        updaterController.setUpdateChannel(.canary)
     }
 
     @objc private func quitClicked() {

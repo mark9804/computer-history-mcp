@@ -1,11 +1,25 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
+import { JSDOM } from 'jsdom';
+import type React from 'react';
+import type { createRoot as CreateRootFn } from 'react-dom/client';
 import { HistoryOperationError } from '../../src/host/service/history-service.ts';
 import { startHttpServer } from '../../src/server/http-server.ts';
+import { MCP_SERVER_INFO } from '../../src/server/mcp-handler.ts';
+import {
+  hasUpdateChannelConfig,
+  MAX_UPDATE_CHANNEL_BYTES,
+  readSavedUpdateChannel,
+  readUpdateChannel,
+  UPDATE_CHANNEL_FILENAME,
+} from '../../src/server/update-channel.ts';
+import type { StatusApiResponse } from '../../src/shared/api-types.ts';
 import {
   createMockHistoryService,
   makeSampleSurfaceSnapshot,
@@ -675,4 +689,356 @@ test('POST /api/key/authorize requires Admin bearer token, rejects client lease 
     await srv.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('readUpdateChannel enforces file > env > stable precedence and rejects symlinks, directories, oversized, and corrupt files', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chmcp-update-channel-'));
+  const outsideDir = await mkdtemp(join(tmpdir(), 'chmcp-update-channel-outside-'));
+  const channelPath = join(dir, UPDATE_CHANNEL_FILENAME);
+
+  try {
+    assert.equal(await hasUpdateChannelConfig(dir, {}), false);
+    assert.equal(await readSavedUpdateChannel(dir), null);
+    assert.equal(await readUpdateChannel(dir, {}), 'stable');
+    assert.equal(
+      await readUpdateChannel(dir, { COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL: 'canary' }),
+      'canary',
+    );
+    assert.equal(
+      await hasUpdateChannelConfig(dir, { COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL: 'canary' }),
+      true,
+    );
+    assert.equal(
+      await readUpdateChannel(dir, { COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL: 'beta' }),
+      'stable',
+    );
+
+    // Valid persisted file overrides environment default.
+    await writeFile(
+      channelPath,
+      JSON.stringify({ version: 1, channel: 'canary', updatedAtMs: 1_735_200_000_000 }),
+      { mode: 0o600 },
+    );
+    assert.equal(await hasUpdateChannelConfig(dir, {}), true);
+    assert.equal(await readSavedUpdateChannel(dir), 'canary');
+    assert.equal(
+      await readUpdateChannel(dir, { COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL: 'stable' }),
+      'canary',
+    );
+
+    // Corrupt, invalid version, invalid channel, and oversized files fall through safely.
+    for (const badPayload of [
+      '{not-json',
+      JSON.stringify({ version: 2, channel: 'canary' }),
+      JSON.stringify({ version: true, channel: 'canary' }),
+      JSON.stringify({ version: '1', channel: 'canary' }),
+      JSON.stringify({ version: 1, channel: 'beta' }),
+      JSON.stringify({ version: 1, channel: 'CANARY' }),
+      ' '.repeat(MAX_UPDATE_CHANNEL_BYTES + 16),
+    ]) {
+      await writeFile(channelPath, badPayload, 'utf8');
+      assert.equal(await readSavedUpdateChannel(dir), null);
+      assert.equal(
+        await readUpdateChannel(dir, { COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL: 'canary' }),
+        'canary',
+      );
+      assert.equal(await readUpdateChannel(dir, {}), 'stable');
+    }
+
+    // Symlink must be rejected and fall through safely.
+    await rm(channelPath, { force: true });
+    const outsideFile = join(outsideDir, 'target.json');
+    await writeFile(outsideFile, JSON.stringify({ version: 1, channel: 'canary', updatedAtMs: 1 }), 'utf8');
+    await symlink(outsideFile, channelPath);
+    assert.equal(await readSavedUpdateChannel(dir), null);
+    assert.equal(await readUpdateChannel(dir, {}), 'stable');
+
+    // Directory at update-channel.json must be rejected safely.
+    await rm(channelPath, { force: true });
+    await mkdir(channelPath);
+    assert.equal(await readSavedUpdateChannel(dir), null);
+    assert.equal(await readUpdateChannel(dir, {}), 'stable');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    await rm(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/status populates appInfo with version, buildVersion, and platform/config-aware updateChannel', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chmcp-status-appinfo-'));
+  const baseService = createMockHistoryService(dir);
+  let platform = 'darwin';
+  const mockService = {
+    ...baseService,
+    async status() {
+      const s = await baseService.status();
+      return { ...s, platform };
+    },
+  };
+
+  const savedEnv = {
+    short: process.env.COMPUTER_HISTORY_APP_SHORT_VERSION,
+    build: process.env.COMPUTER_HISTORY_APP_BUILD_VERSION,
+    channel: process.env.COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL,
+  };
+  delete process.env.COMPUTER_HISTORY_APP_SHORT_VERSION;
+  delete process.env.COMPUTER_HISTORY_APP_BUILD_VERSION;
+  delete process.env.COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL;
+
+  const srv = await startHttpServer({
+    dataDir: dir,
+    port: 0,
+    service: mockService,
+  });
+
+  try {
+    const authHeaders = { Authorization: `Bearer ${srv.adminToken}` };
+
+    // 1. macOS defaults to MCP_SERVER_INFO.version and stable channel without env/file.
+    const macDefaultRes = await fetch(`${srv.baseUrl}/api/status?permissions=0`, { headers: authHeaders });
+    assert.equal(macDefaultRes.status, 200);
+    const macDefaultBody = (await macDefaultRes.json()) as StatusApiResponse;
+    assert.deepEqual(macDefaultBody.appInfo, {
+      version: MCP_SERVER_INFO.version,
+      updateChannel: 'stable',
+    });
+
+    // 2. Host-injected env vars supply short version, build version, and default channel.
+    process.env.COMPUTER_HISTORY_APP_SHORT_VERSION = '0.9.1-canary.3';
+    process.env.COMPUTER_HISTORY_APP_BUILD_VERSION = '0.9.1.3';
+    process.env.COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL = 'canary';
+    const envRes = await fetch(`${srv.baseUrl}/api/status?permissions=0`, { headers: authHeaders });
+    assert.equal(envRes.status, 200);
+    const envBody = (await envRes.json()) as StatusApiResponse;
+    assert.deepEqual(envBody.appInfo, {
+      version: '0.9.1-canary.3',
+      buildVersion: '0.9.1.3',
+      updateChannel: 'canary',
+    });
+
+    // 3. Persisted update-channel.json overrides env default cleanly.
+    await writeFile(
+      join(dir, UPDATE_CHANNEL_FILENAME),
+      JSON.stringify({ version: 1, channel: 'stable', updatedAtMs: Date.now() }),
+      { mode: 0o600 },
+    );
+    const fileOverrideRes = await fetch(`${srv.baseUrl}/api/status?permissions=0`, { headers: authHeaders });
+    assert.equal(fileOverrideRes.status, 200);
+    const fileOverrideBody = (await fileOverrideRes.json()) as StatusApiResponse;
+    assert.equal(fileOverrideBody.appInfo?.updateChannel, 'stable');
+
+    // 4. Non-darwin omits updateChannel when neither file nor env exists, and includes it when present.
+    platform = 'win32';
+    delete process.env.COMPUTER_HISTORY_APP_SHORT_VERSION;
+    delete process.env.COMPUTER_HISTORY_APP_BUILD_VERSION;
+    delete process.env.COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL;
+    await rm(join(dir, UPDATE_CHANNEL_FILENAME), { force: true });
+
+    const winPlainRes = await fetch(`${srv.baseUrl}/api/status?permissions=0`, { headers: authHeaders });
+    assert.equal(winPlainRes.status, 200);
+    const winPlainBody = (await winPlainRes.json()) as StatusApiResponse;
+    assert.deepEqual(winPlainBody.appInfo, { version: MCP_SERVER_INFO.version });
+
+    await writeFile(
+      join(dir, UPDATE_CHANNEL_FILENAME),
+      JSON.stringify({ version: 1, channel: 'canary', updatedAtMs: Date.now() }),
+      { mode: 0o600 },
+    );
+    const winConfigRes = await fetch(`${srv.baseUrl}/api/status?permissions=0`, { headers: authHeaders });
+    assert.equal(winConfigRes.status, 200);
+    const winConfigBody = (await winConfigRes.json()) as StatusApiResponse;
+    assert.deepEqual(winConfigBody.appInfo, {
+      version: MCP_SERVER_INFO.version,
+      updateChannel: 'canary',
+    });
+  } finally {
+    if (savedEnv.short === undefined) delete process.env.COMPUTER_HISTORY_APP_SHORT_VERSION;
+    else process.env.COMPUTER_HISTORY_APP_SHORT_VERSION = savedEnv.short;
+    if (savedEnv.build === undefined) delete process.env.COMPUTER_HISTORY_APP_BUILD_VERSION;
+    else process.env.COMPUTER_HISTORY_APP_BUILD_VERSION = savedEnv.build;
+    if (savedEnv.channel === undefined) delete process.env.COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL;
+    else process.env.COMPUTER_HISTORY_DEFAULT_UPDATE_CHANNEL = savedEnv.channel;
+    await srv.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Web Control Panel header renders version and update-channel pills from /api/status and clears them on sign-out', async (t) => {
+  const repoRoot = process.cwd();
+  const tmpDir = await mkdtemp(join(tmpdir(), 'chmcp-panel-header-ui-'));
+  const entryPath = join(tmpDir, 'entry.ts');
+  const outPath = join(tmpDir, 'panel.mjs');
+  const savedGlobals = new Map<string, PropertyDescriptor | undefined>();
+  const openedChannels: MessageChannel[] = [];
+  const setGlobal = (name: string, value: unknown) => {
+    if (!savedGlobals.has(name)) {
+      savedGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    }
+    Object.defineProperty(globalThis, name, {
+      value,
+      configurable: true,
+      writable: true,
+    });
+  };
+
+  let dom: JSDOM | null = null;
+  let root: ReturnType<typeof CreateRootFn> | null = null;
+  let actFn: ((cb: () => void | Promise<void>) => Promise<void>) | null = null;
+
+  t.after(async () => {
+    if (root && actFn) {
+      await actFn(async () => {
+        root!.unmount();
+      });
+    }
+    for (const ch of openedChannels) {
+      ch.port1.close();
+      ch.port2.close();
+    }
+    dom?.window.close();
+    for (const [name, desc] of savedGlobals) {
+      if (desc) {
+        Object.defineProperty(globalThis, name, desc);
+      } else {
+        delete (globalThis as Record<string, unknown>)[name];
+      }
+    }
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  await writeFile(
+    entryPath,
+    [
+      `export * as React from 'react';`,
+      `export { act } from 'react';`,
+      `export { createRoot } from 'react-dom/client';`,
+      `export { App } from ${JSON.stringify(join(repoRoot, 'src/web/panel.tsx'))};`,
+    ].join('\n'),
+  );
+
+  await esbuild.build({
+    entryPoints: [entryPath],
+    outfile: outPath,
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    nodePaths: [join(repoRoot, 'node_modules')],
+    jsx: 'automatic',
+  });
+
+  dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://127.0.0.1/',
+  });
+  dom.window.localStorage.setItem('chmcp_lang', 'en');
+  dom.window.localStorage.setItem('chmcp_auto_refresh_ms', '0');
+  dom.window.sessionStorage.setItem('chmcp_admin_token', 'test-admin-token');
+
+  const OriginalMessageChannel = globalThis.MessageChannel;
+  if (typeof OriginalMessageChannel === 'function') {
+    setGlobal(
+      'MessageChannel',
+      class TrackedMessageChannel extends OriginalMessageChannel {
+        constructor() {
+          super();
+          openedChannels.push(this);
+        }
+      },
+    );
+  }
+  setGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  setGlobal('window', dom.window);
+  setGlobal('document', dom.window.document);
+  setGlobal('navigator', dom.window.navigator);
+  setGlobal('localStorage', dom.window.localStorage);
+  setGlobal('sessionStorage', dom.window.sessionStorage);
+  setGlobal('HTMLElement', dom.window.HTMLElement);
+  setGlobal('Node', dom.window.Node);
+  setGlobal('Element', dom.window.Element);
+  setGlobal('Event', dom.window.Event);
+  setGlobal('MouseEvent', dom.window.MouseEvent);
+  setGlobal('KeyboardEvent', dom.window.KeyboardEvent);
+  setGlobal('getComputedStyle', dom.window.getComputedStyle);
+  setGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0));
+  setGlobal('cancelAnimationFrame', (id: number) => clearTimeout(id));
+  setGlobal('fetch', async (input: string | URL) => {
+    const url = String(input);
+    if (url.startsWith('/api/status')) {
+      const payload: StatusApiResponse = {
+        status: {
+          state: 'stopped',
+          reason: 'ready',
+          platform: 'darwin',
+          deviceId: 'dev-ui',
+          dataRoot: '/tmp/chmcp-ui',
+          activeScope: null,
+          mandatoryExcludedApplicationIds: [],
+          storage: null,
+          collector: null,
+          adapters: [],
+        },
+        permissions: {
+          platform: 'darwin',
+          accessibility: 'granted',
+          inputMonitoring: 'granted',
+          screenRecording: 'granted',
+          desktopStatus: 'unlocked',
+          desktopReason: 'ready',
+          checkedAtMs: 1_735_200_000_000,
+        },
+        dataRoot: '/tmp/chmcp-ui',
+        appInfo: {
+          version: '0.9.1-canary.3',
+          buildVersion: '0.9.1.3',
+          updateChannel: 'canary',
+        },
+      };
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url === '/api/leases') {
+      return new Response(JSON.stringify({ leases: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ error: 'unexpected-url' }), { status: 404 });
+  });
+
+  const mod = (await import(pathToFileURL(outPath).href)) as {
+    React: typeof React;
+    act: (cb: () => void | Promise<void>) => Promise<void>;
+    createRoot: typeof CreateRootFn;
+    App: React.ComponentType;
+  };
+  actFn = mod.act;
+
+  const container = dom.window.document.getElementById('root')!;
+  root = mod.createRoot(container);
+
+  await mod.act(async () => {
+    root!.render(mod.React.createElement(mod.App));
+  });
+  await mod.act(async () => {
+    await Promise.resolve();
+  });
+
+  const versionPill = container.querySelector('.chmcp-header .chmcp-brand .chmcp-version-pill');
+  const channelPill = container.querySelector('.chmcp-header .chmcp-brand .chmcp-channel-pill');
+  assert.ok(versionPill, 'version pill must render in header brand');
+  assert.equal(versionPill.textContent, 'v0.9.1-canary.3');
+  assert.equal(versionPill.getAttribute('title'), 'Build: 0.9.1.3');
+  assert.ok(channelPill, 'update channel pill must render in header brand');
+  assert.equal(channelPill.textContent, 'Canary');
+  assert.equal(channelPill.getAttribute('data-channel'), 'canary');
+
+  // Sign out clears appInfo and hides header pills immediately.
+  const signOutBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === 'Sign out');
+  assert.ok(signOutBtn);
+  await mod.act(async () => {
+    signOutBtn.dispatchEvent(new dom!.window.MouseEvent('click', { bubbles: true }));
+  });
+  assert.equal(container.querySelector('.chmcp-version-pill'), null);
+  assert.equal(container.querySelector('.chmcp-channel-pill'), null);
 });

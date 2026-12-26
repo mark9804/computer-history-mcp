@@ -6,6 +6,10 @@
   "ui": {
     "appTitle": "Computer History MCP",
     "appSubtitle": "Local encrypted desktop history & scoped MCP access",
+    "appBuildLabel": "Build",
+    "updateChannelLabel": "Update channel",
+    "updateChannel_stable": "Stable",
+    "updateChannel_canary": "Canary",
     "refresh": "Refresh",
     "autoRefreshLabel": "Auto-refresh interval",
     "autoRefreshOff": "Auto: Off",

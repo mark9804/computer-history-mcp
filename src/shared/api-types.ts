@@ -201,11 +201,20 @@ export interface StdioLauncherSpec {
   args: string[];
 }
 
+export type UpdateChannel = 'stable' | 'canary';
+
+export interface AppBuildInfo {
+  version: string;
+  buildVersion?: string;
+  updateChannel?: UpdateChannel;
+}
+
 export interface StatusApiResponse {
   status: ServiceStatus;
   permissions?: PermissionStatus;
   dataRoot: string;
   stdioLauncher?: StdioLauncherSpec;
+  appInfo?: AppBuildInfo;
 }
 
 export const HISTORY_QUERY_KINDS = [

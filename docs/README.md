@@ -2,9 +2,9 @@
 
 | Document | Scope |
 |---|---|
-| [architecture.md](architecture.md) | Daemon, Web Control Panel, MCP Server, native Collector/Worker isolation, and extension boundaries |
-| [adapters.md](adapters.md) | Declarative `AppAdapterSpec` definitions (macOS Swift & Windows Rust), custom `extractSurface` hooks, Windows UIA mapping, and cross-platform `layout-guides/` |
-| [data-model.md](data-model.md) | Wire `Observation` types, macOS & Windows sources/conventions, deduplication, and cross-platform AEAD `SegmentStore` layout |
-| [privacy-and-security.md](privacy-and-security.md) | Pre-read gates, mandatory macOS/Windows exclusions, Keychain/DPAPI encryption, Admin vs MCP Client leases, and Forget |
-| [roadmap.md](roadmap.md) | Shipped macOS (v0.2 + v1 Swift 6 / modular runtime refactor) & Windows (Phases 0–5B) capabilities and future planned milestones (companion bridges & deeper desktop coverage) |
-| [provenance-and-licenses.md](provenance-and-licenses.md) | Bundled third-party licenses, vendored headers, and reference material boundaries |
+| [architecture.md](architecture.md) | `ComputerHistoryHost.app` Menu Bar host & LaunchAgent, Sparkle 2 `stable`/`canary` updater, Node daemon & 5-tab Web Control Panel, MCP Server (`history_chat_stream`), `AuditStore`, v1/v2/v3 delta `SegmentStore`, macOS Dual-Worker Collector + Visual OCR (`vision.ocr`), Windows Rust UIA Collector, and extension boundaries |
+| [adapters.md](adapters.md) | Declarative `AppAdapterSpec` definitions (macOS Swift & Windows Rust), custom `extractSurface` hooks, WeChat/QQ chat-stream alignment, macOS Visual OCR Layer 0/1 (`OpaqueSurfaceClassifier` + `ScreenCaptureKit`/`Vision`), Windows UIA mapping, and 11 cross-platform `layout-guides/` (including `blender.md`) |
+| [data-model.md](data-model.md) | Wire `Observation` types (including `vision.ocr`), macOS & Windows sources/conventions, scroll/burst deduplication, `SegmentStore` v1/v2 (`text-patch-v1`)/v3 (`surface-node-patch-v1`) AEAD frames, `storageInitProgress`, `<dataRoot>/` layout (`audit/`, `update-channel.json`, `capture-state.json`, `host-app.lock`), and host-side `history_chat_stream` projection |
+| [privacy-and-security.md](privacy-and-security.md) | Pre-read gates, mandatory macOS/Windows exclusions, Opt-In Visual OCR (`vision.ocr`) boundaries, Keychain/DPAPI encryption, Admin vs MCP Client leases, zero-content `AuditStore`, `ComputerHistoryHost.app` / LaunchAgent / Sparkle 2 `stable`/`canary` signed updates, and Forget |
+| [roadmap.md](roadmap.md) | Shipped capabilities through `v0.9.0` (macOS Swift 6, Dual-Worker, Visual OCR, `history_chat_stream`, `ComputerHistoryHost.app`, `AuditStore`, Sparkle 2 `stable`/`canary` release pipeline, Windows Phases 0–5B) and planned milestones on the road to `v1.0.0` |
+| [provenance-and-licenses.md](provenance-and-licenses.md) | Bundled third-party licenses, vendored headers, linked macOS system frameworks (`ScreenCaptureKit`, `Vision`, etc.), `HostCore` / `ComputerHistoryHost` Sparkle 2 integration, and reference material boundaries |
