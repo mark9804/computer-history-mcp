@@ -369,7 +369,7 @@ jobs:
             if grep -qiE 'release not found|HTTP 404' "$canary_err"; then
               echo "CANARY_RELEASE_EXISTS=false" >> "$GITHUB_ENV"
               echo "PREVIOUS_CANARY_APPCAST_PATH=" >> "$GITHUB_ENV"
-              echo "No existing rolling canary release found; will initialize on first canary publish."
+              echo "No existing rolling canary release found; will initialize on publish."
             else
               echo "Failed to query rolling canary GitHub Release (refusing to silently discard appcast history):" >&2
               cat "$canary_err" >&2
@@ -460,8 +460,9 @@ jobs:
                 --latest
             fi
 
-            # Prepend the newly published stable item into the rolling canary feed so canary users
-            # upgrade seamlessly onto the stable release without leaving the canary channel.
+            # Prepend the newly published stable item into the rolling canary feed (or seed the
+            # rolling canary pre-release on first stable publish) so canary clients never hit 404
+            # and upgrade seamlessly onto stable graduations.
             if [ "${CANARY_RELEASE_EXISTS:-false}" = "true" ]; then
               if [ -n "${PREVIOUS_CANARY_APPCAST_PATH:-}" ] && [ -f "$PREVIOUS_CANARY_APPCAST_PATH" ]; then
                 canary_sync_dir="$RUNNER_TEMP/canary-sync"
@@ -478,6 +479,19 @@ jobs:
               else
                 gh release upload canary "$appcast_path" --repo "$REPO_NAME" --clobber
               fi
+              gh release edit canary --repo "$REPO_NAME" --draft=false --prerelease --latest=false
+            else
+              canary_remote_ref="$(git ls-remote --tags origin refs/tags/canary)"
+              if [ -z "$canary_remote_ref" ]; then
+                git push origin HEAD:refs/tags/canary
+              fi
+              gh release create canary "$appcast_path" \
+                --repo "$REPO_NAME" \
+                --title "Computer History Canary Channel Feed" \
+                --notes "Rolling Sparkle 2 appcast feed for macOS Canary updates. Select Canary under Update Channel in the Computer History menu bar." \
+                --verify-tag \
+                --prerelease \
+                --latest=false
             fi
           else
             # Canary releases MUST always be pre-releases and MUST NEVER become Latest.
@@ -498,7 +512,8 @@ jobs:
               gh release upload canary "$appcast_path" --repo "$REPO_NAME" --clobber
               gh release edit canary --repo "$REPO_NAME" --draft=false --prerelease --latest=false
             else
-              if [ -z "$(git ls-remote --tags origin refs/tags/canary)" ]; then
+              canary_remote_ref="$(git ls-remote --tags origin refs/tags/canary)"
+              if [ -z "$canary_remote_ref" ]; then
                 git push origin HEAD:refs/tags/canary
               fi
               gh release create canary "$appcast_path" \

@@ -14,6 +14,7 @@ interface MacosAppBuildModule {
   validateSparkleFeedUrl(rawUrl: string): string;
   validateSparklePublicEdKey(rawKey: string): string;
   validateUpdateChannel(rawChannel: string): 'stable' | 'canary';
+  deriveDefaultBuildVersion(shortVersion: string): string;
   deriveCanaryFeedUrl(stableFeedUrl: string): string;
   parseCliArgs(
     argv: string[],
@@ -54,6 +55,7 @@ test('parseCliArgs tolerates pnpm-forwarded -- separator while still validating 
     validateSparkleFeedUrl,
     validateSparklePublicEdKey,
     validateUpdateChannel,
+    deriveDefaultBuildVersion,
     deriveCanaryFeedUrl,
   } = (await import(
     pathToFileURL(join(ROOT, 'scripts/build-macos-app.mjs')).href,
@@ -126,6 +128,14 @@ test('parseCliArgs tolerates pnpm-forwarded -- separator while still validating 
   assert.equal(validateUpdateChannel('stable'), 'stable');
   assert.equal(validateUpdateChannel('canary'), 'canary');
   assert.throws(() => validateUpdateChannel('beta'), /invalid-update-channel/);
+  assert.equal(deriveDefaultBuildVersion('0.9.0'), '0.9.0.10000');
+  assert.equal(deriveDefaultBuildVersion(' 0.9.0 '), '0.9.0.10000');
+  assert.equal(deriveDefaultBuildVersion('0.9.1-canary.3'), '0.9.1.3');
+  assert.equal(deriveDefaultBuildVersion('0.9.1-canary.9999'), '0.9.1.9999');
+  assert.equal(deriveDefaultBuildVersion('0.9.1-canary.10000'), '0.9.1-canary.10000');
+  assert.equal(deriveDefaultBuildVersion('0.9.0+meta'), '0.9.0+meta');
+  assert.equal(deriveDefaultBuildVersion('1.2.3-custom'), '1.2.3-custom');
+  assert.equal(deriveDefaultBuildVersion('0.9.1-canary.0'), '0.9.1-canary.0');
   assert.equal(validateSparkleFeedUrl(DEFAULT_SPARKLE_FEED_URL), DEFAULT_SPARKLE_FEED_URL);
   assert.equal(validateSparklePublicEdKey(''), '');
   assert.equal(validateSparklePublicEdKey(syntheticEdKey), syntheticEdKey);

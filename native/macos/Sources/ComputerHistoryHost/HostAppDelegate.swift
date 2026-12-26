@@ -12,6 +12,8 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let client: LoopbackAdminClient
     private let launchAgentManager = LaunchAgentManager()
     private let updaterController: HostUpdaterController
+    private let versionMenuTitle: String
+    private let repositoryURL: URL
 
     private var supervisor: NodeWorkerSupervisor?
     private var statusItem: NSStatusItem?
@@ -27,6 +29,8 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let copyMcpItem = NSMenuItem(title: "Copy MCP Endpoint URL", action: #selector(copyMcpEndpointClicked), keyEquivalent: "")
     private let reloadCollectorItem = NSMenuItem(title: "Reload Collector", action: #selector(reloadCollectorClicked), keyEquivalent: "")
     private let launchAtLoginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLoginClicked), keyEquivalent: "")
+    // Right-aligned external-link arrow in AppKit's native shortcut column (zero custom view / width inflation).
+    private let versionItem = NSMenuItem(title: "Computer History", action: #selector(openRepositoryClicked), keyEquivalent: "\u{2197}")
     private let checkForUpdatesItem = NSMenuItem(title: "Check for Updates...", action: #selector(checkForUpdatesClicked), keyEquivalent: "")
     private let updateChannelItem = NSMenuItem(title: "Update Channel", action: nil, keyEquivalent: "")
     private let stableChannelItem = NSMenuItem(title: HostUpdateChannel.stable.menuTitle, action: #selector(selectStableChannelClicked), keyEquivalent: "")
@@ -55,6 +59,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.instanceLock = instanceLock
         self.logWriter = logWriter
         self.client = LoopbackAdminClient(port: options.port, dataDir: options.dataDir)
+        let info = Bundle.main.infoDictionary ?? [:]
+        let resolvedVersionTitle = HostUpdatePolicy.formatVersionMenuTitle(infoDictionary: info)
+        let resolvedRepoURL = HostUpdatePolicy.resolveRepositoryURL(infoDictionary: info)
+        self.versionMenuTitle = resolvedVersionTitle
+        self.repositoryURL = resolvedRepoURL
         let updater = HostUpdaterController(
             executablePath: paths.hostExecutablePath,
             dataDir: options.dataDir,
@@ -65,7 +74,9 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             workerState: .starting,
             status: nil,
             port: options.port,
-            updateState: updater.menuState
+            updateState: updater.menuState,
+            versionMenuTitle: resolvedVersionTitle,
+            repositoryURL: resolvedRepoURL
         )
         super.init()
     }
@@ -154,6 +165,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             copyMcpItem,
             reloadCollectorItem,
             launchAtLoginItem,
+            versionItem,
             checkForUpdatesItem,
             stableChannelItem,
             canaryChannelItem,
@@ -161,6 +173,9 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ] {
             actionItem.target = self
         }
+
+        versionItem.keyEquivalentModifierMask = []
+        versionItem.toolTip = "Open GitHub Repository (\(repositoryURL.absoluteString))"
 
         let channelMenu = NSMenu()
         channelMenu.autoenablesItems = false
@@ -180,6 +195,8 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(copyMcpItem)
         menu.addItem(reloadCollectorItem)
         menu.addItem(launchAtLoginItem)
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(versionItem)
         menu.addItem(checkForUpdatesItem)
         menu.addItem(updateChannelItem)
         menu.addItem(NSMenuItem.separator())
@@ -196,7 +213,9 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             workerState: workerState,
             status: observedStatus,
             port: options.port,
-            updateState: updaterController.menuState
+            updateState: updaterController.menuState,
+            versionMenuTitle: versionMenuTitle,
+            repositoryURL: repositoryURL
         )
         currentProjection = projection
 
@@ -236,6 +255,8 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         copyMcpItem.isEnabled = true
         reloadCollectorItem.isEnabled = !actionInFlight && projection.canReloadCollector
         syncLaunchAtLoginState()
+        versionItem.title = projection.versionMenuTitle
+        versionItem.isEnabled = !terminationStarted
         checkForUpdatesItem.title = projection.updateMenuTitle
         checkForUpdatesItem.isEnabled = !terminationStarted && projection.canCheckForUpdates
         checkForUpdatesItem.toolTip = projection.updateDisabledReason
@@ -441,6 +462,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             logWriter.append(rawText: "[host] failed to update launch-at-login setting: \(error)\n")
         }
         syncLaunchAtLoginState()
+    }
+
+    @objc private func openRepositoryClicked() {
+        guard !terminationStarted else { return }
+        NSWorkspace.shared.open(currentProjection.repositoryURL)
     }
 
     @objc private func checkForUpdatesClicked() {
