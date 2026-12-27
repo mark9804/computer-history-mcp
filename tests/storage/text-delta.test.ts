@@ -862,14 +862,28 @@ test('textView full (default) vs delta, cursor isolation, and full assembly over
       return body;
     };
 
-    // 1. MCP history_search default textView='full' returns complete text on all records.
-    const mcpFull = await mcpCall('history_search', { kind: 'text', limit: 20 });
+    // 1a. MCP history_search default view='compact' returns bounded previews with totalLength.
+    const mcpCompact = await mcpCall('history_search', { kind: 'text', limit: 20 });
+    const mcpCompactData = JSON.parse(mcpCompact.result!.content![0]!.text) as {
+      records: Array<{ eventId: string; payload: { text?: string; textTruncated?: boolean; totalLength?: number } }>;
+      textDeltas?: Record<string, HistoryTextDelta>;
+      bytes: number;
+    };
+    assert.equal(mcpCompactData.records.length, 13);
+    assert.equal(mcpCompactData.textDeltas, undefined);
+    assert.equal(mcpCompactData.records[12]!.payload.textTruncated, true);
+    assert.equal(mcpCompactData.records[12]!.payload.totalLength, expectedByEventId.get('synthetic-instance:13')!.length);
+    assert.ok((mcpCompactData.records[12]!.payload.text?.length ?? 0) <= 360);
+
+    // 1b. MCP history_search with view='full' returns complete text on all records.
+    const mcpFull = await mcpCall('history_search', { kind: 'text', limit: 20, view: 'full' });
     const mcpFullData = JSON.parse(mcpFull.result!.content![0]!.text) as HistoryQueryResult;
     assert.equal(mcpFullData.records.length, 13);
     assert.equal(mcpFullData.textDeltas, undefined);
     assert.equal((mcpFullData.records[12]!.payload as TextSnapshot).text, expectedByEventId.get('synthetic-instance:13'));
 
-    // 2. MCP history_search with textView='delta' returns compact textDeltas with payload.text elided.
+    // 2. MCP history_search with textView='delta' preserves full keyframe text in default compact view
+    //    and elides payload.text on patched entries so textDeltas reconstruct every edit losslessly.
     const mcpDelta = await mcpCall('history_search', { kind: 'text', textView: 'delta', limit: 20 });
     const mcpDeltaData = JSON.parse(mcpDelta.result!.content![0]!.text) as HistoryQueryResult;
     assert.equal(mcpDeltaData.records.length, 13);
@@ -878,6 +892,19 @@ test('textView full (default) vs delta, cursor isolation, and full assembly over
     assert.equal((mcpDeltaData.records[0]!.payload as TextSnapshot).text, expectedByEventId.get('synthetic-instance:1'));
     assert.equal((mcpDeltaData.records[12]!.payload as TextSnapshot).text, undefined);
     assert.ok(mcpDeltaData.bytes < mcpFullData.bytes * 0.65);
+
+    const mcpAssembled = new Map<string, string>();
+    for (const rec of mcpDeltaData.records) {
+      const snap = rec.payload as TextSnapshot;
+      const patchMeta = mcpDeltaData.textDeltas[rec.eventId];
+      if (!patchMeta) {
+        mcpAssembled.set(rec.eventId, snap.text!);
+      } else {
+        const nextText = applySingleSpanPatch(mcpAssembled.get(patchMeta.baseEventId)!, patchMeta);
+        assert.equal(nextText, expectedByEventId.get(rec.eventId));
+        mcpAssembled.set(rec.eventId, nextText!);
+      }
+    }
 
     // 3. MCP history_read ALWAYS returns full backend-assembled text.
     const mcpRead = await mcpCall('history_read', { id: 'synthetic-instance:13' });
