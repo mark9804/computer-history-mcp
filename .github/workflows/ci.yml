@@ -23,6 +23,8 @@ jobs:
     outputs:
       macos: ${{ steps.filter.outputs.macos }}
       windows: ${{ steps.filter.outputs.windows }}
+      has_plugins: ${{ steps.filter.outputs.has_plugins }}
+      plugins: ${{ steps.filter.outputs.plugins }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -40,71 +42,235 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          run_all() {
-            echo "macos=true" >> "$GITHUB_OUTPUT"
-            echo "windows=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          }
+          node --input-type=module -e '
+            import { execFileSync } from "node:child_process";
+            import fs from "node:fs";
+            import path from "node:path";
 
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            if [ -z "$PR_BASE_SHA" ] || [ -z "$PR_HEAD_SHA" ]; then
-              run_all
-            fi
-            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
-              run_all
-            fi
-            files=$(git -c core.quotepath=false diff --name-only "${PR_BASE_SHA}...${PR_HEAD_SHA}" || true)
-          elif [ "$EVENT_NAME" = "push" ]; then
-            if [ -z "$PUSH_BEFORE_SHA" ] || [ "$PUSH_BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
-              run_all
-            fi
-            if ! git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null || ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-              run_all
-            fi
-            files=$(git -c core.quotepath=false diff --name-only "${PUSH_BEFORE_SHA}" "${HEAD_SHA}" || true)
+            function discoverPluginDirs(rootDir) {
+              const found = [];
+              if (!fs.existsSync(rootDir)) return found;
+              const walk = (relDir) => {
+                const absDir = relDir ? path.join(rootDir, relDir) : rootDir;
+                const entries = fs.readdirSync(absDir, { withFileTypes: true });
+                if (relDir && entries.some((e) => e.isFile() && e.name === "package.json")) {
+                  found.push(path.posix.join("plugin", ...relDir.split(path.sep)));
+                  return;
+                }
+                for (const entry of entries) {
+                  if (!entry.isDirectory()) continue;
+                  if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".git") continue;
+                  walk(relDir ? path.join(relDir, entry.name) : entry.name);
+                }
+              };
+              walk("");
+              return found.sort();
+            }
+
+            function discoverBasePluginDirs(baseSha) {
+              if (!baseSha) return [];
+              try {
+                const treeOut = execFileSync(
+                  "git",
+                  ["-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", baseSha, "--", "plugin"],
+                  { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+                );
+                const dirs = new Set();
+                for (const rawLine of treeOut.split(/\r?\n/)) {
+                  const p = rawLine.trim().replaceAll("\\", "/");
+                  if (!p.endsWith("/package.json")) continue;
+                  const dir = p.slice(0, -"/package.json".length);
+                  if (dir.split("/").some((seg) => seg === "node_modules" || seg === "dist")) continue;
+                  dirs.add(dir);
+                }
+                return [...dirs].sort((a, b) => b.length - a.length);
+              } catch {
+                return [];
+              }
+            }
+
+            function commitExists(sha) {
+              if (!sha || /^0+$/.test(sha)) return false;
+              try {
+                execFileSync("git", ["cat-file", "-e", `${sha}^{commit}`], { stdio: "ignore" });
+                return true;
+              } catch {
+                return false;
+              }
+            }
+
+            function writeOutputs(macos, windows, pluginDirs) {
+              const outPath = process.env.GITHUB_OUTPUT;
+              const hasPlugins = pluginDirs.length > 0;
+              fs.appendFileSync(
+                outPath,
+                [
+                  `macos=${macos}`,
+                  `windows=${windows}`,
+                  `has_plugins=${hasPlugins}`,
+                  `plugins=${JSON.stringify(pluginDirs)}`,
+                  "",
+                ].join("\n"),
+                "utf8",
+              );
+              console.log(
+                `Resolved CI targets: macos=${macos} windows=${windows} has_plugins=${hasPlugins} plugins=${JSON.stringify(pluginDirs)}`,
+              );
+            }
+
+            const allPlugins = discoverPluginDirs("plugin");
+            const eventName = process.env.EVENT_NAME || "";
+            const prBaseSha = process.env.PR_BASE_SHA || "";
+            const prHeadSha = process.env.PR_HEAD_SHA || "";
+            const pushBeforeSha = process.env.PUSH_BEFORE_SHA || "";
+            const headSha = process.env.HEAD_SHA || "";
+
+            let diffArgs = null;
+            let baseSha = "";
+            if (eventName === "pull_request" && commitExists(prBaseSha) && commitExists(prHeadSha)) {
+              diffArgs = ["-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", `${prBaseSha}...${prHeadSha}`];
+              baseSha = prBaseSha;
+            } else if (eventName === "push" && commitExists(pushBeforeSha) && commitExists(headSha)) {
+              diffArgs = ["-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", pushBeforeSha, headSha];
+              baseSha = pushBeforeSha;
+            }
+
+            if (!diffArgs) {
+              writeOutputs(true, true, allPlugins);
+              process.exit(0);
+            }
+
+            let files = [];
+            try {
+              const stdout = execFileSync("git", diffArgs, {
+                encoding: "utf8",
+                maxBuffer: 16 * 1024 * 1024,
+              });
+              files = stdout
+                .split(/\r?\n/)
+                .map((line) => line.trim().replaceAll("\\", "/"))
+                .filter(Boolean);
+            } catch {
+              writeOutputs(true, true, allPlugins);
+              process.exit(0);
+            }
+
+            if (files.length === 0) {
+              writeOutputs(true, true, allPlugins);
+              process.exit(0);
+            }
+
+            let runMacos = false;
+            let runWindows = false;
+            let runAllPlugins = false;
+            const selectedPlugins = new Set();
+
+            // Match longest discovered plugin prefix first in case nested plugin layouts are introduced later.
+            const pluginsByLengthDesc = [...allPlugins].sort((a, b) => b.length - a.length);
+            let basePluginsByLengthDesc = null;
+
+            for (const file of files) {
+              if (file === ".github/workflows/ci.yml") {
+                runMacos = true;
+                runWindows = true;
+                runAllPlugins = true;
+                continue;
+              }
+              if (file.startsWith(".github/workflows/")) {
+                continue;
+              }
+              if (file.startsWith("native/macos/") || file.startsWith("fixtures/macos/")) {
+                runMacos = true;
+                continue;
+              }
+              if (file.startsWith("native/windows/")) {
+                runWindows = true;
+                continue;
+              }
+              if (file.startsWith("plugin/")) {
+                const matchedDir = pluginsByLengthDesc.find(
+                  (dir) => file === dir || file.startsWith(`${dir}/`),
+                );
+                if (matchedDir) {
+                  selectedPlugins.add(matchedDir);
+                } else {
+                  if (basePluginsByLengthDesc === null) {
+                    basePluginsByLengthDesc = discoverBasePluginDirs(baseSha);
+                  }
+                  const deletedFromBasePlugin =
+                    !fs.existsSync(file) &&
+                    basePluginsByLengthDesc.some((dir) => file === dir || file.startsWith(`${dir}/`));
+                  if (!deletedFromBasePlugin) {
+                    runAllPlugins = true;
+                  }
+                }
+                continue;
+              }
+              // Pure top-level markdown or docs/ edits do not require native daemon rebuilds.
+              // Runtime markdown under layout-guides/ falls through and triggers full core CI.
+              if (file.startsWith("docs/") || (!file.includes("/") && file.endsWith(".md"))) {
+                continue;
+              }
+              runMacos = true;
+              runWindows = true;
+            }
+
+            const pluginDirs = runAllPlugins
+              ? allPlugins
+              : allPlugins.filter((dir) => selectedPlugins.has(dir));
+
+            writeOutputs(runMacos, runWindows, pluginDirs);
+          '
+
+  plugins:
+    name: Plugin (${{ matrix.dir }})
+    needs: changes
+    if: needs.changes.outputs.has_plugins == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.changes.outputs.plugins) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: '**/pnpm-lock.yaml'
+
+      - name: Install plugin dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f pnpm-lock.yaml ]; then
+            pnpm install --frozen-lockfile
           else
-            run_all
+            pnpm install
           fi
 
-          if [ -z "$files" ]; then
-            run_all
-          fi
+      - name: Typecheck plugin
+        run: pnpm run --if-present typecheck
 
-          has_macos=false
-          has_windows=false
-          has_shared=false
-          while IFS= read -r file; do
-            [ -z "$file" ] && continue
-            case "$file" in
-              native/macos/*|fixtures/macos/*)
-                has_macos=true
-                ;;
-              native/windows/*)
-                has_windows=true
-                ;;
-              *)
-                has_shared=true
-                ;;
-            esac
-          done <<< "$files"
+      - name: Build plugin
+        run: pnpm run --if-present build
 
-          if [ "$has_shared" = "true" ]; then
-            macos=true
-            windows=true
-          elif [ "$has_macos" = "true" ] && [ "$has_windows" = "false" ]; then
-            macos=true
-            windows=false
-          elif [ "$has_windows" = "true" ] && [ "$has_macos" = "false" ]; then
-            macos=false
-            windows=true
-          else
-            macos=true
-            windows=true
-          fi
-
-          echo "Changed scopes: macos=$has_macos windows=$has_windows shared=$has_shared -> run macos=$macos windows=$windows"
-          echo "macos=$macos" >> "$GITHUB_OUTPUT"
-          echo "windows=$windows" >> "$GITHUB_OUTPUT"
+      - name: Run plugin test suite
+        run: pnpm test
 
   macos:
     name: macOS

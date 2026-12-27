@@ -152,12 +152,24 @@ Use the full `node` and `dist/server/cli.js` paths (the Web Control Panel's **Co
 |---|---|---|
 | `history_status` | `read` | Service state, permissions summary, active capture scope, and retained time range |
 | `history_search` | `read` | Search retained observations by keyword, bundle ID, kind, and time window |
-| `history_read` | `read` | Read the full observation record by `eventId` or `snapshotId` |
+| `history_read` | `read` | Read the full observation record by `id` (`eventId` or `snapshotId`) |
 | `history_layout` | `read` | Read window-relative node bounds and text from a surface snapshot |
 | `history_layout_guide` | `read` | Read cross-platform per-app layout guides (or list all 11 built-in guides) for interpreting `history_layout` responses |
 | `history_chat_stream` | `read` | Reconstruct deduplicated chronological WeChat and QQ conversations (messages, speaker attribution basis, reply quotes, unsent composer drafts, and coverage gaps) without paginating raw surface snapshots |
 | `history_pause` | `pause` | Pause active capture immediately (cannot start or resume capture) |
 | `history_reload` | `reload` (opt-in) | Hot-reload the native Collector (`collector`) or restart the local daemon (`server`); preserves an already-running scope only, never auto-starts |
+
+## DeepSeek Harness Plugin
+
+The repository includes a TypeScript DeepSeek Harness bundle in [`plugin/harness/deepseek-harness/`](./plugin/harness/deepseek-harness/README.md). It registers one managed MCP server (`computer_history`) through DSH's official MCP manager, adds a **Settings → 计算机使用历史** page, and contributes an on-demand `computer-history` skill. It adds no always-on prompt and no custom tool wrapper.
+
+- Requires DeepSeek Harness `^0.4.0-rc.1` and Node.js `>=24.12.0`. Connections are validated server-side: HTTP mode allows only loopback `http(s)` URLs (`localhost`, `127.0.0.0/8`, or `[::1]`), and stdio mode allows only `http://127.0.0.1`, `http://localhost`, or `http://[::1]`. Remote hosts and `${...}` credential-template placeholders are rejected; pasted `Authorization` and `COMPUTER_HISTORY_TOKEN`/`URL` values are consumed as the token/URL, while extra stored env/header entries cannot reuse those reserved names.
+- Tools appear as `mcp__computer_history__history_*`. DSH's scope-filtered `tools/list` result is authoritative: `history_pause` and `history_reload` are exposed only when the client token grants those scopes.
+- The settings page lets the user enter the client token and choose **HTTP**, **stdio**, or **Advanced** (paste an MCP config copied from this app's Web UI). The token is stored in DSH credentials as `COMPUTER_HISTORY_MCP_TOKEN`, never in plugin config or the repository; non-secret connection fields are saved through DSH's config editor.
+- The `computer-history` skill is model- and user-invocable and loaded on demand. It explains tool choice, literal search and time fields, layout guides, and chat attribution/coverage fields without prescribing a fixed call order.
+- Raw MCP results are passed through unchanged. The plugin does not capture, store, start capture, change scope, or modify server-side data.
+
+See the [plugin README](./plugin/harness/deepseek-harness/README.md) for the build/install steps, the HTTP / stdio / Advanced settings flow, and limitations.
 
 ## Opt-In Visual OCR Fallback (`vision.ocr`)
 

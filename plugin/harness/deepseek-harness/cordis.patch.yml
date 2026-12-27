@@ -1,0 +1,6 @@
+# Host + Client bundle: one managed MCP server, one on-demand skill, and one
+# owner-only settings page. Connection fields may be saved through the page.
+- insert:
+    - id: computer-history
+      name: dsh-computer-history-harness
+      config: {}
