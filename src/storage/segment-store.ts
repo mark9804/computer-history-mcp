@@ -19,6 +19,7 @@ import type {
   HistoryQuery,
   HistoryQueryKind,
   HistoryQueryResult,
+  HistorySearchExecutionOptions,
   HistoryTextDelta,
   StorageRecordCounts,
   StorageRecoveryEvent,
@@ -115,7 +116,7 @@ const CURSOR_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const CURSOR_PLACEHOLDER = '0'.repeat(43);
 const MAX_PENDING = 64;
 const MAX_PENDING_BYTES = 4 * 1024 * 1024;
-const MAX_QUERY_BYTES = 256 * 1024;
+const MAX_QUERY_BYTES = 2 * 1024 * 1024;
 const OPEN_YIELD_INTERVAL_MS = 40;
 const MAX_LOAD_TEXT_SNAPSHOT_IDS = 200_000;
 
@@ -861,22 +862,26 @@ function buildQueryResult(
   truncated: boolean,
   nextCursor?: string,
   textDeltas?: Record<string, HistoryTextDelta>,
+  deltaJsonBytes = 0,
 ): HistoryQueryResult {
-  const hasDeltas = textDeltas !== undefined && Object.keys(textDeltas).length > 0;
+  const hasDeltas = deltaJsonBytes > 0 && textDeltas !== undefined;
   const result: HistoryQueryResult = {
     records: [],
     truncated,
     bytes: 0,
     hasMore: nextCursor !== undefined,
     ...(nextCursor !== undefined ? { nextCursor } : {}),
-    ...(hasDeltas ? { textDeltas } : {}),
+    ...(hasDeltas ? { textDeltas: {} } : {}),
   };
-  let computed = Buffer.byteLength(JSON.stringify(result), 'utf8') + recordJsonBytes;
+  let computed = Buffer.byteLength(JSON.stringify(result), 'utf8') + recordJsonBytes + deltaJsonBytes;
   while (computed !== result.bytes) {
     result.bytes = computed;
-    computed = Buffer.byteLength(JSON.stringify(result), 'utf8') + recordJsonBytes;
+    computed = Buffer.byteLength(JSON.stringify(result), 'utf8') + recordJsonBytes + deltaJsonBytes;
   }
   result.records = records;
+  if (hasDeltas) {
+    result.textDeltas = textDeltas;
+  }
   return result;
 }
 
@@ -1418,13 +1423,22 @@ export class SegmentStore {
     }, encodedSize);
   }
 
-  search(query: HistoryQuery = {}, cursorScope?: string): Promise<HistoryQueryResult> {
+  search(
+    query: HistoryQuery = {},
+    cursorScopeOrOptions?: string | HistorySearchExecutionOptions,
+  ): Promise<HistoryQueryResult> {
     let normalized: HistoryQuery;
+    let execOptions: HistorySearchExecutionOptions;
     let fingerprint: string;
 
     try {
       normalized = this.#validateSearchQuery(query);
-      fingerprint = this.#computeSearchFingerprint(normalized, cursorScope);
+      execOptions = this.#normalizeSearchExecutionOptions(cursorScopeOrOptions);
+      fingerprint = this.#computeSearchFingerprint(
+        normalized,
+        execOptions.cursorScope,
+        execOptions.maxProjectedBytes,
+      );
       if (normalized.cursor !== undefined) {
         this.#verifySearchCursor(normalized.cursor, fingerprint);
       }
@@ -1550,10 +1564,14 @@ export class SegmentStore {
       }
 
       const byteBudget = normalized.maxBytes ?? 64 * 1024;
+      const maxProjectedBytes = execOptions.maxProjectedBytes;
+      const measureRecordBytes = execOptions.measureRecordBytes;
       const textView = normalized.textView ?? 'full';
       const pageRecords: Observation[] = [];
       const pageTextDeltas: Record<string, HistoryTextDelta> = {};
       let recordJsonBytes = 0;
+      let deltaJsonBytes = 0;
+      let projectedJsonBytes = 0;
       let truncated = false;
 
       for (const item of matched) {
@@ -1574,25 +1592,47 @@ export class SegmentStore {
         const more = pageRecords.length + 1 < matched.length;
         const candidateJsonBytes =
           recordJsonBytes + Buffer.byteLength(JSON.stringify(projected), 'utf8') + (pageRecords.length > 0 ? 1 : 0);
-        const candidateTruncated: boolean = truncated || cov?.truncated === true;
-        const candidateDeltas =
+        const candidateDeltaJsonBytes =
           entryDelta !== undefined
-            ? { ...pageTextDeltas, [entry.record.eventId]: entryDelta }
-            : pageTextDeltas;
+            ? deltaJsonBytes +
+              Buffer.byteLength(JSON.stringify(entry.record.eventId), 'utf8') +
+              1 +
+              Buffer.byteLength(JSON.stringify(entryDelta), 'utf8') +
+              (deltaJsonBytes > 0 ? 1 : 0)
+            : deltaJsonBytes;
+        const candidateTruncated: boolean = truncated || cov?.truncated === true;
         const candidatePage = buildQueryResult(
           [],
           candidateJsonBytes,
           candidateTruncated || more,
           more ? CURSOR_PLACEHOLDER : undefined,
-          candidateDeltas,
+          candidateDeltaJsonBytes > 0 ? pageTextDeltas : undefined,
+          candidateDeltaJsonBytes,
         );
         if (candidatePage.bytes > byteBudget) break;
+
+        if (maxProjectedBytes !== undefined && measureRecordBytes !== undefined) {
+          let itemProjectedBytes: number;
+          try {
+            itemProjectedBytes = measureRecordBytes(projected, entryDelta);
+          } catch {
+            rejectStorage('invalid-input');
+          }
+          if (!Number.isSafeInteger(itemProjectedBytes) || itemProjectedBytes < 0) {
+            rejectStorage('invalid-input');
+          }
+          const candidateProjectedBytes =
+            projectedJsonBytes + itemProjectedBytes + (pageRecords.length > 0 ? 1 : 0);
+          if (candidateProjectedBytes > maxProjectedBytes) break;
+          projectedJsonBytes = candidateProjectedBytes;
+        }
 
         pageRecords.push(projected);
         if (entryDelta !== undefined) {
           pageTextDeltas[entry.record.eventId] = entryDelta;
         }
         recordJsonBytes = candidateJsonBytes;
+        deltaJsonBytes = candidateDeltaJsonBytes;
         truncated = candidateTruncated;
       }
 
@@ -1606,7 +1646,8 @@ export class SegmentStore {
         recordJsonBytes,
         truncated,
         canContinue ? CURSOR_PLACEHOLDER : undefined,
-        pageTextDeltas,
+        deltaJsonBytes > 0 ? pageTextDeltas : undefined,
+        deltaJsonBytes,
       );
       if (result.bytes > byteBudget) {
         rejectStorage('budget-exceeded');
@@ -1632,8 +1673,11 @@ export class SegmentStore {
   }
 
   // Alias for callers using query()
-  query(query: HistoryQuery = {}, cursorScope?: string): Promise<HistoryQueryResult> {
-    return this.search(query, cursorScope);
+  query(
+    query: HistoryQuery = {},
+    cursorScopeOrOptions?: string | HistorySearchExecutionOptions,
+  ): Promise<HistoryQueryResult> {
+    return this.search(query, cursorScopeOrOptions);
   }
 
   read(id: string): Promise<Observation | null> {
@@ -3304,7 +3348,43 @@ export class SegmentStore {
     return { ...(obj as HistoryQuery) };
   }
 
-  #computeSearchFingerprint(options: HistoryQuery, cursorScope?: string): string {
+  #normalizeSearchExecutionOptions(
+    input: string | HistorySearchExecutionOptions | undefined,
+  ): HistorySearchExecutionOptions {
+    if (input === undefined) return {};
+    if (typeof input === 'string') {
+      return { cursorScope: input };
+    }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      rejectStorage('invalid-input');
+    }
+    if (input.cursorScope !== undefined && typeof input.cursorScope !== 'string') {
+      rejectStorage('invalid-input');
+    }
+    if ((input.maxProjectedBytes === undefined) !== (input.measureRecordBytes === undefined)) {
+      rejectStorage('invalid-input');
+    }
+    if (
+      input.maxProjectedBytes !== undefined &&
+      !isSafeInt(input.maxProjectedBytes, 256, MAX_QUERY_BYTES)
+    ) {
+      rejectStorage('invalid-input');
+    }
+    if (input.measureRecordBytes !== undefined && typeof input.measureRecordBytes !== 'function') {
+      rejectStorage('invalid-input');
+    }
+    return {
+      ...(input.cursorScope !== undefined ? { cursorScope: input.cursorScope } : {}),
+      ...(input.maxProjectedBytes !== undefined ? { maxProjectedBytes: input.maxProjectedBytes } : {}),
+      ...(input.measureRecordBytes !== undefined ? { measureRecordBytes: input.measureRecordBytes } : {}),
+    };
+  }
+
+  #computeSearchFingerprint(
+    options: HistoryQuery,
+    cursorScope?: string,
+    maxProjectedBytes?: number,
+  ): string {
     return createHmac('sha256', this.#cursorKey)
       .update(
         canonicalJson([
@@ -3319,6 +3399,7 @@ export class SegmentStore {
           options.kind ?? 'all',
           options.textView ?? 'full',
           options.order ?? 'asc',
+          ...(maxProjectedBytes !== undefined ? [maxProjectedBytes] : []),
         ]),
       )
       .digest('hex');

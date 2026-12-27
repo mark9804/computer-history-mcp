@@ -256,6 +256,12 @@ export interface HistoryQuery {
   cursor?: string;
 }
 
+export interface HistorySearchExecutionOptions {
+  cursorScope?: string;
+  maxProjectedBytes?: number;
+  measureRecordBytes?: (record: Observation, delta?: HistoryTextDelta) => number;
+}
+
 export interface HistoryQueryResult {
   records: Observation[];
   truncated: boolean;
@@ -465,7 +471,7 @@ export interface HistoryServiceContract {
   resume(): Promise<ServiceStatus>;
   stop(): Promise<ServiceStatus>;
   reloadCollector(): Promise<ServiceStatus>;
-  search(query: HistoryQuery): Promise<HistoryQueryResult>;
+  search(query: HistoryQuery, options?: HistorySearchExecutionOptions): Promise<HistoryQueryResult>;
   read(id: string): Promise<HistoryReadResult>;
   layout(req: HistoryLayoutRequest): Promise<HistoryLayoutResult>;
   chatStream(req: HistoryChatStreamRequest): Promise<HistoryChatStreamResult>;

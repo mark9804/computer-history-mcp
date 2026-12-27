@@ -235,14 +235,14 @@ test('End-to-end MCP & Admin audit logs capture tool summaries and referencedIds
       },
     });
 
-    // history_search hitting 64 KiB trim ceiling
+    // history_search hitting 64 KiB trim ceiling (view: 'full' carries raw 18 KB records)
     const bigSearchRes = await postJson(srv.mcpUrl, activeToken, {
       jsonrpc: '2.0',
       id: 5,
       method: 'tools/call',
       params: {
         name: 'history_search',
-        arguments: { applicationId: 'com.example.big', limit: 10 },
+        arguments: { applicationId: 'com.example.big', limit: 10, view: 'full' },
       },
     });
     const bigPayloadText = (
@@ -331,6 +331,8 @@ test('End-to-end MCP & Admin audit logs capture tool summaries and referencedIds
     );
     assert.ok(notesSearchEv);
     assert.equal(notesSearchEv.mcp?.resultSummary?.returnedCount, 1);
+    assert.deepEqual(notesSearchEv.mcp?.resultSummary?.applicationIds, ['com.example.notes']);
+    assert.deepEqual(notesSearchEv.mcp?.resultSummary?.kinds, ['text.snapshot']);
     assert.deepEqual(notesSearchEv.mcp?.referencedIds, ['evt_canary_text']);
 
     // Big search referencedIds must match the exact post-trim records delivered over the wire.
@@ -347,6 +349,8 @@ test('End-to-end MCP & Admin audit logs capture tool summaries and referencedIds
     const readEv = byActionAndTool('mcp.tool-call', 'history_read');
     assert.ok(readEv);
     assert.equal(readEv.mcp?.resultSummary?.found, true);
+    assert.equal(readEv.mcp?.resultSummary?.applicationId, 'com.example.notes');
+    assert.equal(readEv.mcp?.resultSummary?.kind, 'text.snapshot');
     assert.deepEqual(readEv.mcp?.referencedIds, ['evt_canary_text']);
 
     const layoutEv = byActionAndTool('mcp.tool-call', 'history_layout');

@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createHistoryService } from '../../src/host/service/history-service.ts';
 import { AuthStore } from '../../src/server/auth-store.ts';
 import {
   consumeRestartResume,
@@ -23,7 +24,14 @@ import {
   MCP_SERVER_INFO,
   UNTRUSTED_EVIDENCE_NOTE,
 } from '../../src/server/mcp-handler.ts';
+import {
+  projectCompactSearchRecord,
+  safeUnicodeWindow,
+} from '../../src/server/mcp-projection.ts';
 import { runStdioProxy } from '../../src/server/stdio-proxy.ts';
+import type { Observation } from '../../src/shared/protocol/generated.ts';
+import { MemoryKeyProvider } from '../../src/storage/key-provider.ts';
+import { SegmentStore } from '../../src/storage/segment-store.ts';
 import {
   createMockHistoryService,
   makeSampleSurfaceSnapshot,
@@ -131,7 +139,7 @@ test('MCP HTTP endpoint enforces client lease scopes, protocol versions, and imm
     // Scope filtering on tools/list: readOnly vs read+pause.
     const readToolSpecs = batchJson[1]?.result.tools as Array<{
       name: string;
-      inputSchema?: { properties?: Record<string, { enum?: string[] }> };
+      inputSchema?: { properties?: Record<string, { type?: string; enum?: string[] }> };
     }>;
     const readTools = readToolSpecs.map((t) => t.name);
     assert.deepEqual(readTools, [
@@ -142,11 +150,16 @@ test('MCP HTTP endpoint enforces client lease scopes, protocol versions, and imm
       'history_layout_guide',
       'history_chat_stream',
     ]);
+    const statusSpec = readToolSpecs.find((t) => t.name === 'history_status');
+    assert.equal(statusSpec?.inputSchema?.properties?.verbose?.type, 'boolean');
     const searchSpec = readToolSpecs.find((t) => t.name === 'history_search');
     assert.ok(searchSpec?.inputSchema?.properties?.kind?.enum?.includes('exception'));
     assert.ok(searchSpec?.inputSchema?.properties?.kind?.enum?.includes('discarded'));
     assert.ok(searchSpec?.inputSchema?.properties?.kind?.enum?.includes('menu'));
+    assert.deepEqual(searchSpec?.inputSchema?.properties?.view?.enum, ['compact', 'full']);
     assert.deepEqual(searchSpec?.inputSchema?.properties?.textView?.enum, ['full', 'delta']);
+    const readSpec = readToolSpecs.find((t) => t.name === 'history_read');
+    assert.deepEqual(readSpec?.inputSchema?.properties?.view?.enum, ['compact', 'full']);
 
     const fullToolsRes = (await (
       await mcpPost(srv.mcpUrl, readPause.token, { jsonrpc: '2.0', id: 12, method: 'tools/list' })
@@ -367,12 +380,12 @@ test('MCP tools/call strictly enforces 64 KiB (65536 UTF-8 bytes) output ceiling
     assert.equal(innerRead.truncated, true);
     assert.equal(innerRead.preview.isWellFormed(), true);
 
-    // 2) Oversized multi-record history_search result trims trailing records to fit <= 65536 bytes.
+    // 2) Oversized multi-record history_search(view: 'full') trims trailing records to fit <= 65536 bytes.
     const searchRes = await mcpPost(srv.mcpUrl, token, {
       jsonrpc: '2.0',
       id: 'search-bulk-1',
       method: 'tools/call',
-      params: { name: 'history_search', arguments: { text: 'bulk-match-', limit: 45 } },
+      params: { name: 'history_search', arguments: { text: 'bulk-match-', limit: 45, view: 'full' } },
     });
     assert.equal(searchRes.status, 200);
     const rawSearchText = await searchRes.text();
@@ -388,6 +401,30 @@ test('MCP tools/call strictly enforces 64 KiB (65536 UTF-8 bytes) output ceiling
     assert.equal(innerSearch.truncated, true);
     assert.equal(innerSearch.hasMore, true);
     assert.ok(innerSearch.records.length > 0 && innerSearch.records.length < 45);
+
+    // 3) Default view ('compact') fits all 45 bulk records far under 64 KiB without truncating the page.
+    const compactBulkRes = await mcpPost(srv.mcpUrl, token, {
+      jsonrpc: '2.0',
+      id: 'search-bulk-compact',
+      method: 'tools/call',
+      params: { name: 'history_search', arguments: { text: 'bulk-match-', limit: 45 } },
+    });
+    assert.equal(compactBulkRes.status, 200);
+    const rawCompactBulk = await compactBulkRes.text();
+    const compactBulkInnerText =
+      (JSON.parse(rawCompactBulk) as { result: { content: Array<{ text: string }> } }).result.content[0]?.text ?? '{}';
+    assert.ok(Buffer.byteLength(rawCompactBulk, 'utf8') < 40_000);
+    assert.ok(Buffer.byteLength(compactBulkInnerText, 'utf8') < 32_000);
+    const parsedCompactBulk = JSON.parse(compactBulkInnerText) as {
+      records: Array<{ payload: { matchedExcerpt?: string; textTruncated?: boolean } }>;
+      truncated: boolean;
+      hasMore: boolean;
+    };
+    assert.equal(parsedCompactBulk.records.length, 45);
+    assert.equal(parsedCompactBulk.truncated, false);
+    assert.equal(parsedCompactBulk.hasMore, false);
+    assert.equal(parsedCompactBulk.records[0]?.payload.textTruncated, true);
+    assert.ok(parsedCompactBulk.records[0]?.payload.matchedExcerpt?.includes('bulk-match-'));
   } finally {
     await srv.close();
     await rm(dir, { recursive: true, force: true });
@@ -1296,4 +1333,728 @@ test('MCP history_status coalesces concurrent permission checks, sanitizes error
     await srv.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('MCP history_status, history_search, and history_read compact defaults shrink payloads, separate pagination from truncation, and preserve full drill-down', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chmcp-mcp-compact-'));
+  const keyProvider = new MemoryKeyProvider();
+  (await keyProvider.getOrCreateKey()).fill(0);
+  const baseTime = Date.now() - 60_000;
+
+  const makeRichSurfaceObs = (seq: number, captureTruncated: boolean): Observation => {
+    const timeMs = baseTime + seq * 1000;
+    const nodes = Array.from({ length: 80 }, (_, idx) => ({
+      id: `n_${idx}`,
+      ...(idx > 0 ? { parentId: 'n_0' } : {}),
+      role: (idx === 0 ? 'container' : idx === 1 ? 'editable' : 'text') as 'container' | 'editable' | 'text',
+      axRole: idx === 0 ? 'AXWindow' : idx === 1 ? 'AXTextArea' : 'AXStaticText',
+      text:
+        idx === 1
+          ? `Focused editor line for frame ${seq}`
+          : idx >= 2 && idx <= 8
+            ? `Match item #${idx} NEEDLE_NODE in frame ${seq} with context ${'M'.repeat(40)}`
+            : idx % 3 === 0
+              ? 'Repeated Toolbar Label'
+              : `Panel cell ${idx} for snapshot ${seq} details`,
+      ...(idx === 1 ? { focused: true } : {}),
+      observedAtMs: timeMs,
+      bounds: { x: 12, y: idx * 20, width: 640, height: 18 },
+      boundsObservedAtMs: timeMs,
+    }));
+
+    return {
+      protocolVersion: 1,
+      type: 'observation',
+      eventId: `inst-compact:${seq}`,
+      instanceId: 'inst-compact',
+      seq,
+      eventTimeMs: timeMs,
+      monotonicMs: seq * 100,
+      target: {
+        kind: 'resolved',
+        identity: {
+          deviceId: 'compact-device',
+          osSessionId: 'audit-1',
+          desktopId: 'console-audit-1',
+          processId: 4321,
+          processStartTime: '2026-12-27T00:00:00Z',
+          applicationId: 'com.apple.TextEdit',
+          windowId: 'win-compact-1',
+          windowGeneration: 1,
+        },
+      },
+      stamp: {
+        captureEpoch: 1,
+        foregroundGeneration: 1,
+        focusGeneration: 1,
+        policyRevision: 1,
+      },
+      actor: 'unknown',
+      relatedActionIds: [],
+      payload: {
+        kind: 'surface.snapshot',
+        snapshotId: `snap-compact-${seq}`,
+        surfaceId: 'surf-compact-1',
+        revision: seq,
+        source: 'ax.tree',
+        scope: 'window',
+        mode: 'full',
+        consistency: 'non-atomic',
+        geometry: {
+          coordinateSpace: 'window-top-left-point',
+          windowSize: { width: 1280, height: 840 },
+          observedAtMs: timeMs,
+        },
+        nodes,
+        captureStartMs: timeMs - 5,
+        captureEndMs: timeMs,
+        coverage: {
+          status: captureTruncated ? 'partial' : 'complete',
+          truncated: captureTruncated,
+          missingReasons: captureTruncated ? ['node-budget'] : [],
+        },
+        gate: {
+          secure: 'safe',
+          privateState: 'normal',
+          policyRevision: 1,
+        },
+      },
+    };
+  };
+
+  // Seed real SegmentStore with 25 80-node surface snapshots + 1 long astral-surrogate text snapshot.
+  const store = await SegmentStore.open({ root: dir, keyProvider, clock: () => baseTime + 40_000 });
+  const deepDoc =
+    `${'\u{20BB7}a'.repeat(300)} BEFORE_MATCH DEEP_NEEDLE AFTER_MATCH ${'\u{20BB7}b'.repeat(300)}`;
+  try {
+    for (let seq = 1; seq <= 25; seq += 1) {
+      await store.append(makeRichSurfaceObs(seq, seq === 1));
+    }
+    const textObs: Observation = {
+      protocolVersion: 1,
+      type: 'observation',
+      eventId: 'inst-compact:26',
+      instanceId: 'inst-compact',
+      seq: 26,
+      eventTimeMs: baseTime + 26_000,
+      monotonicMs: 2600,
+      target: {
+        kind: 'resolved',
+        identity: {
+          deviceId: 'compact-device',
+          osSessionId: 'audit-1',
+          desktopId: 'console-audit-1',
+          processId: 4321,
+          processStartTime: '2026-12-27T00:00:00Z',
+          applicationId: 'com.apple.Notes',
+          windowId: 'win-notes-1',
+          windowGeneration: 1,
+        },
+      },
+      stamp: { captureEpoch: 1, foregroundGeneration: 1, focusGeneration: 1, policyRevision: 1 },
+      actor: 'unknown',
+      relatedActionIds: [],
+      payload: {
+        kind: 'text.snapshot',
+        snapshotId: 'snap-text-deep',
+        editSessionId: 'edit-deep',
+        nodeId: 'editor-1',
+        source: 'ax.value',
+        scope: 'field',
+        valueState: 'read',
+        text: deepDoc,
+        range: { unit: 'utf16', start: 0, length: deepDoc.length },
+        totalLength: deepDoc.length,
+        composition: 'not-composing',
+        captureStartMs: baseTime + 25_990,
+        captureEndMs: baseTime + 26_000,
+        coverage: { status: 'complete', truncated: false, missingReasons: [] },
+        gate: { secure: 'safe', privateState: 'normal', policyRevision: 1 },
+      },
+    };
+    await store.append(textObs);
+  } finally {
+    await store.close();
+  }
+
+  const service = createHistoryService({
+    dataRoot: dir,
+    keyProvider,
+    platform: 'darwin',
+  });
+  await service.initializeKey();
+  const srv = await startHttpServer({ dataDir: dir, port: 0, service });
+
+  try {
+    const { token } = await srv.authStore.createLease({ label: 'compact-reader', scopes: ['read'], ttlMs: null });
+    const callTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await mcpPost(srv.mcpUrl, token, {
+        jsonrpc: '2.0',
+        id: `${name}-${Math.random()}`,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      assert.equal(res.status, 200);
+      return (await res.json()) as {
+        result?: { content?: Array<{ text: string }>; isError?: boolean };
+        error?: { code: number; message: string };
+      };
+    };
+
+    // 1. history_status default (slim) vs verbose: true.
+    const slimStatusRpc = await callTool('history_status', {});
+    const slimStatusText = slimStatusRpc.result!.content![0]!.text;
+    const slimStatus = JSON.parse(slimStatusText) as Record<string, unknown>;
+    assert.equal('adapters' in slimStatus, false);
+    assert.equal('mandatoryExcludedApplicationIds' in slimStatus, false);
+    assert.equal((slimStatus.storage as { records: number }).records, 26);
+
+    const verboseStatusRpc = await callTool('history_status', { verbose: true });
+    const verboseStatusText = verboseStatusRpc.result!.content![0]!.text;
+    const verboseStatus = JSON.parse(verboseStatusText) as Record<string, unknown>;
+    assert.ok(Array.isArray(verboseStatus.adapters) && (verboseStatus.adapters as unknown[]).length > 0);
+    assert.ok(
+      Array.isArray(verboseStatus.mandatoryExcludedApplicationIds) &&
+        (verboseStatus.mandatoryExcludedApplicationIds as unknown[]).length > 0,
+    );
+    assert.ok(
+      Buffer.byteLength(slimStatusText, 'utf8') < Buffer.byteLength(verboseStatusText, 'utf8') * 0.4,
+      `Slim status (${Buffer.byteLength(slimStatusText, 'utf8')} B) should be <40% of verbose (${Buffer.byteLength(verboseStatusText, 'utf8')} B)`,
+    );
+
+    const badVerbose = await callTool('history_status', { verbose: 'true' });
+    assert.equal(badVerbose.error?.code, -32602);
+
+    // 2. history_search(kind: 'surface', limit: 2) default view='compact' stays tiny and sets truncated=false.
+    const surface2Rpc = await callTool('history_search', { kind: 'surface', limit: 2 });
+    const surface2Text = surface2Rpc.result!.content![0]!.text;
+    assert.ok(
+      Buffer.byteLength(surface2Text, 'utf8') < 2500,
+      `Expected <2.5 KB for 2 compact 80-node surfaces, got ${Buffer.byteLength(surface2Text, 'utf8')} B`,
+    );
+    const surface2 = JSON.parse(surface2Text) as {
+      records: Array<Record<string, unknown>>;
+      truncated: boolean;
+      hasMore: boolean;
+      nextCursor?: string;
+      bytes: number;
+    };
+    assert.equal(surface2.records.length, 2);
+    assert.equal(surface2.hasMore, true);
+    assert.equal(surface2.truncated, false);
+    assert.ok(typeof surface2.nextCursor === 'string' && surface2.nextCursor.length > 0);
+    assert.equal(surface2.bytes, Buffer.byteLength(surface2Text, 'utf8'));
+
+    const rec0 = surface2.records[0]!;
+    const p0 = rec0.payload as Record<string, unknown>;
+    assert.equal(rec0.applicationId, 'com.apple.TextEdit');
+    assert.equal(rec0.windowId, 'win-compact-1');
+    assert.equal('protocolVersion' in rec0, false);
+    assert.equal('stamp' in rec0, false);
+    assert.equal('target' in rec0, false);
+    assert.equal('nodes' in p0, false);
+    assert.equal('gate' in p0, false);
+    assert.equal(p0.kind, 'surface.snapshot');
+    assert.equal(p0.snapshotId, 'snap-compact-1');
+    assert.equal(p0.nodeCount, 80);
+    assert.deepEqual(p0.windowSize, { width: 1280, height: 840 });
+    assert.equal(p0.captureTruncated, true);
+    assert.equal(p0.focusedText, 'Focused editor line for frame 1');
+    assert.equal(typeof p0.textPreview, 'string');
+    assert.equal(p0.textPreviewTruncated, true);
+    // Repeated label should appear only once in deduplicated textPreview.
+    const previewText = p0.textPreview as string;
+    assert.equal(previewText.split('Repeated Toolbar Label').length - 1 <= 1, true);
+
+    const p1 = surface2.records[1]!.payload as Record<string, unknown>;
+    assert.equal('captureTruncated' in p1, false);
+
+    // 3. Default limit (omitted) returns 20 compact surfaces cleanly with truncated=false and paginates to page 2.
+    const defaultPage1Rpc = await callTool('history_search', { kind: 'surface' });
+    const defaultPage1Text = defaultPage1Rpc.result!.content![0]!.text;
+    assert.ok(Buffer.byteLength(defaultPage1Text, 'utf8') < 25_000);
+    const defaultPage1 = JSON.parse(defaultPage1Text) as {
+      records: Array<{ eventId: string }>;
+      truncated: boolean;
+      hasMore: boolean;
+      nextCursor?: string;
+    };
+    assert.equal(defaultPage1.records.length, 20);
+    assert.equal(defaultPage1.hasMore, true);
+    assert.equal(defaultPage1.truncated, false);
+    assert.ok(defaultPage1.nextCursor);
+
+    const defaultPage2Rpc = await callTool('history_search', {
+      kind: 'surface',
+      cursor: defaultPage1.nextCursor,
+    });
+    const defaultPage2 = JSON.parse(defaultPage2Rpc.result!.content![0]!.text) as {
+      records: Array<{ eventId: string }>;
+      truncated: boolean;
+      hasMore: boolean;
+    };
+    assert.equal(defaultPage2.records.length, 5);
+    assert.equal(defaultPage2.hasMore, false);
+    assert.equal(defaultPage2.truncated, false);
+
+    // 4. Cross-view cursor replay (compact cursor reused under view='full') is rejected cleanly.
+    const crossViewRpc = await callTool('history_search', {
+      kind: 'surface',
+      view: 'full',
+      cursor: defaultPage1.nextCursor,
+    });
+    assert.equal(crossViewRpc.result?.isError, true);
+
+    // 5. view='full' on 25 rich 80-node surfaces hits the 48 KiB raw budget and reports truncated=true.
+    const fullSurfaceRpc = await callTool('history_search', { kind: 'surface', limit: 20, view: 'full' });
+    const fullSurface = JSON.parse(fullSurfaceRpc.result!.content![0]!.text) as {
+      records: Array<{ protocolVersion: number; payload: { nodes: unknown[] } }>;
+      truncated: boolean;
+      hasMore: boolean;
+    };
+    assert.ok(fullSurface.records.length >= 1 && fullSurface.records.length < 20);
+    assert.equal(fullSurface.truncated, true);
+    assert.equal(fullSurface.hasMore, true);
+    assert.equal(fullSurface.records[0]?.protocolVersion, 1);
+    assert.equal(fullSurface.records[0]?.payload.nodes.length, 80);
+
+    // 6. Substring query against surface populates bounded matchedNodes (cap 5 + matchedNodeCount).
+    const needleSurfaceRpc = await callTool('history_search', {
+      kind: 'surface',
+      text: 'NEEDLE_NODE',
+      limit: 1,
+    });
+    const needleSurface = JSON.parse(needleSurfaceRpc.result!.content![0]!.text) as {
+      records: Array<{
+        payload: {
+          matchedNodes?: Array<{ id: string; role: string; text: string }>;
+          matchedNodeCount?: number;
+        };
+      }>;
+    };
+    assert.equal(needleSurface.records[0]?.payload.matchedNodes?.length, 5);
+    assert.equal(needleSurface.records[0]?.payload.matchedNodeCount, 7);
+    assert.equal(needleSurface.records[0]?.payload.matchedNodes?.[0]?.id, 'n_2');
+    assert.ok(needleSurface.records[0]?.payload.matchedNodes?.[0]?.text.includes('NEEDLE_NODE'));
+
+    // 7. Substring query against long astral-surrogate text snapshot yields well-formed centered matchedExcerpt.
+    const deepTextRpc = await callTool('history_search', { kind: 'text', text: 'DEEP_NEEDLE' });
+    const deepText = JSON.parse(deepTextRpc.result!.content![0]!.text) as {
+      records: Array<{
+        payload: { matchedExcerpt?: string; text?: string; textTruncated?: boolean; totalLength?: number };
+      }>;
+    };
+    const deepPayload = deepText.records[0]!.payload;
+    assert.equal(deepPayload.text, undefined);
+    assert.equal(deepPayload.textTruncated, true);
+    assert.equal(deepPayload.totalLength, deepDoc.length);
+    assert.ok(deepPayload.matchedExcerpt?.includes('DEEP_NEEDLE'));
+    assert.equal(deepPayload.matchedExcerpt?.startsWith('…'), true);
+    assert.equal(deepPayload.matchedExcerpt?.endsWith('…'), true);
+    assert.equal(deepPayload.matchedExcerpt?.isWellFormed(), true);
+
+    // 8. history_read default (denoised) preserves 100% full text and all 80 surface nodes while stripping noise.
+    const readTextCompactRpc = await callTool('history_read', { id: 'inst-compact:26' });
+    const readTextCompact = JSON.parse(readTextCompactRpc.result!.content![0]!.text) as {
+      found: boolean;
+      record: Record<string, unknown>;
+    };
+    assert.equal(readTextCompact.found, true);
+    assert.equal(readTextCompact.record.applicationId, 'com.apple.Notes');
+    assert.equal(readTextCompact.record.processId, 4321);
+    assert.equal('protocolVersion' in readTextCompact.record, false);
+    assert.equal('stamp' in readTextCompact.record, false);
+    assert.equal((readTextCompact.record.payload as Record<string, unknown>).text, deepDoc);
+    assert.equal('gate' in (readTextCompact.record.payload as Record<string, unknown>), false);
+
+    const readSurfCompactRpc = await callTool('history_read', { id: 'snap-compact-1' });
+    const readSurfCompactText = readSurfCompactRpc.result!.content![0]!.text;
+    const readSurfCompact = JSON.parse(readSurfCompactText) as {
+      found: boolean;
+      record: { payload: { nodes: Array<Record<string, unknown>>; windowSize: { width: number; height: number } } };
+    };
+    assert.equal(readSurfCompact.found, true);
+    assert.equal(readSurfCompact.record.payload.nodes.length, 80);
+    assert.deepEqual(readSurfCompact.record.payload.windowSize, { width: 1280, height: 840 });
+    assert.equal(readSurfCompact.record.payload.nodes[1]?.role, 'AXTextArea');
+    assert.equal(readSurfCompact.record.payload.nodes[1]?.roleCategory, 'editable');
+    assert.equal('observedAtMs' in readSurfCompact.record.payload.nodes[1]!, false);
+    assert.equal('boundsObservedAtMs' in readSurfCompact.record.payload.nodes[1]!, false);
+
+    const readSurfFullRpc = await callTool('history_read', { id: 'snap-compact-1', view: 'full' });
+    const readSurfFullText = readSurfFullRpc.result!.content![0]!.text;
+    const readSurfFull = JSON.parse(readSurfFullText) as {
+      found: boolean;
+      record: Observation;
+    };
+    assert.equal(readSurfFull.found, true);
+    assert.equal(readSurfFull.record.protocolVersion, 1);
+    assert.equal(readSurfFull.record.payload.kind, 'surface.snapshot');
+    assert.ok(
+      Buffer.byteLength(readSurfCompactText, 'utf8') < Buffer.byteLength(readSurfFullText, 'utf8') * 0.78,
+      `Denoised read (${Buffer.byteLength(readSurfCompactText, 'utf8')} B) should shrink raw read (${Buffer.byteLength(readSurfFullText, 'utf8')} B)`,
+    );
+
+    // 9. Invalid view parameter and unknown arguments return JSON-RPC -32602 without echoing huge values.
+    const hugeBadView = await callTool('history_search', { view: 'x'.repeat(2000) });
+    assert.equal(hugeBadView.error?.code, -32602);
+    assert.ok((hugeBadView.error?.message.length ?? 0) < 128);
+    assert.equal((await callTool('history_read', { id: 'inst-compact:26', view: 'raw' })).error?.code, -32602);
+    assert.equal((await callTool('history_status', { full: true })).error?.code, -32602);
+    assert.equal((await callTool('history_search', { mode: 'full' })).error?.code, -32602);
+    assert.equal((await callTool('history_read', { id: 'inst-compact:26', verbose: true })).error?.code, -32602);
+  } finally {
+    await srv.close();
+    await keyProvider.deleteKey();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('MCP compact pagination preserves valid nextCursor under 64 KiB for dense CJK surfaces, limit=100, and textView=delta keyframes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chmcp-mcp-compact-paging-'));
+  const keyProvider = new MemoryKeyProvider();
+  (await keyProvider.getOrCreateKey()).fill(0);
+  const baseTime = Date.now() - 120_000;
+
+  const store = await SegmentStore.open({ root: dir, keyProvider, clock: () => baseTime + 110_000 });
+  try {
+    // 1. Seed 20 high-density CJK surface snapshots (~4.5 KB compact each when matched with text='匹配行').
+    for (let seq = 1; seq <= 20; seq += 1) {
+      const timeMs = baseTime + seq * 1000;
+      const nodes = [
+        {
+          id: 'win',
+          role: 'container' as const,
+          axRole: 'AXWindow',
+          observedAtMs: timeMs,
+          bounds: { x: 0, y: 0, width: 1200, height: 800 },
+          boundsObservedAtMs: timeMs,
+        },
+        {
+          id: 'focused',
+          parentId: 'win',
+          role: 'editable' as const,
+          axRole: 'AXTextArea',
+          focused: true,
+          text: `当前聚焦内容第${seq}帧${'焦'.repeat(210)}`,
+          observedAtMs: timeMs,
+          bounds: { x: 10, y: 10, width: 1000, height: 80 },
+          boundsObservedAtMs: timeMs,
+        },
+        ...Array.from({ length: 6 }, (_, i) => ({
+          id: `hit_${i}`,
+          parentId: 'win',
+          role: 'text' as const,
+          axRole: 'AXStaticText',
+          text: `第${seq}帧节点${i}匹配行${'测'.repeat(170)}`,
+          observedAtMs: timeMs,
+          bounds: { x: 10, y: 100 + i * 30, width: 1000, height: 24 },
+          boundsObservedAtMs: timeMs,
+        })),
+        {
+          id: 'preview',
+          parentId: 'win',
+          role: 'text' as const,
+          axRole: 'AXStaticText',
+          text: `概览正文${seq}${'文'.repeat(380)}`,
+          observedAtMs: timeMs,
+          bounds: { x: 10, y: 320, width: 1000, height: 400 },
+          boundsObservedAtMs: timeMs,
+        },
+      ];
+      await store.append({
+        protocolVersion: 1,
+        type: 'observation',
+        eventId: `inst-dense:${seq}`,
+        instanceId: 'inst-dense',
+        seq,
+        eventTimeMs: timeMs,
+        monotonicMs: seq * 10,
+        target: {
+          kind: 'resolved',
+          identity: {
+            deviceId: 'dense-device',
+            osSessionId: 'audit-1',
+            desktopId: 'console-audit-1',
+            processId: 5001,
+            processStartTime: '2026-12-27T00:00:00Z',
+            applicationId: 'com.example.cjkapp',
+            windowId: 'win-cjk-1',
+            windowGeneration: 1,
+          },
+        },
+        stamp: { captureEpoch: 1, foregroundGeneration: 1, focusGeneration: 1, policyRevision: 1 },
+        actor: 'unknown',
+        relatedActionIds: [],
+        payload: {
+          kind: 'surface.snapshot',
+          snapshotId: `snap-dense-${seq}`,
+          surfaceId: 'surf-cjk-1',
+          revision: seq,
+          source: 'ax.tree',
+          scope: 'window',
+          mode: 'full',
+          consistency: 'non-atomic',
+          geometry: { coordinateSpace: 'window-top-left-point', windowSize: { width: 1200, height: 800 }, observedAtMs: timeMs },
+          nodes,
+          captureStartMs: timeMs - 5,
+          captureEndMs: timeMs,
+          coverage: { status: 'complete', truncated: false, missingReasons: [] },
+          gate: { secure: 'safe', privateState: 'normal', policyRevision: 1 },
+        },
+      });
+    }
+
+    // 2. Seed 12 distinct large text keyframes (7,500 chars each, different windows -> all keyframes in textView='delta').
+    for (let i = 1; i <= 12; i += 1) {
+      const seq = 20 + i;
+      const timeMs = baseTime + seq * 1000;
+      const body = `KEYFRAME_${i}_` + 'K'.repeat(7480);
+      await store.append({
+        protocolVersion: 1,
+        type: 'observation',
+        eventId: `inst-dense:${seq}`,
+        instanceId: 'inst-dense',
+        seq,
+        eventTimeMs: timeMs,
+        monotonicMs: seq * 10,
+        target: {
+          kind: 'resolved',
+          identity: {
+            deviceId: 'dense-device',
+            osSessionId: 'audit-1',
+            desktopId: 'console-audit-1',
+            processId: 5002,
+            processStartTime: '2026-12-27T00:00:00Z',
+            applicationId: 'com.example.deltaapp',
+            windowId: `win-delta-${i}`,
+            windowGeneration: 1,
+          },
+        },
+        stamp: { captureEpoch: 1, foregroundGeneration: 1, focusGeneration: 1, policyRevision: 1 },
+        actor: 'unknown',
+        relatedActionIds: [],
+        payload: {
+          kind: 'text.snapshot',
+          snapshotId: `snap-kf-${i}`,
+          editSessionId: `edit-kf-${i}`,
+          nodeId: `node-kf-${i}`,
+          source: 'ax.value',
+          scope: 'field',
+          valueState: 'read',
+          text: body,
+          range: { unit: 'utf16', start: 0, length: body.length },
+          totalLength: body.length,
+          composition: 'not-composing',
+          captureStartMs: timeMs - 5,
+          captureEndMs: timeMs,
+          coverage: { status: 'complete', truncated: false, missingReasons: [] },
+          gate: { secure: 'safe', privateState: 'normal', policyRevision: 1 },
+        },
+      });
+    }
+  } finally {
+    await store.close();
+  }
+
+  const service = createHistoryService({ dataRoot: dir, keyProvider, platform: 'darwin' });
+  await service.initializeKey();
+  const srv = await startHttpServer({ dataDir: dir, port: 0, service });
+
+  try {
+    try {
+      const { token } = await srv.authStore.createLease({ label: 'dense-reader', scopes: ['read'], ttlMs: null });
+    const callSearch = async (args: Record<string, unknown>) => {
+      const res = await mcpPost(srv.mcpUrl, token, {
+        jsonrpc: '2.0',
+        id: `dense-${Math.random()}`,
+        method: 'tools/call',
+        params: { name: 'history_search', arguments: args },
+      });
+      assert.equal(res.status, 200);
+      const raw = await res.text();
+      assert.ok(Buffer.byteLength(raw, 'utf8') <= MAX_MCP_TOOL_OUTPUT_BYTES);
+      const rpc = JSON.parse(raw) as { result?: { content?: Array<{ text: string }>; isError?: boolean } };
+      return {
+        isError: rpc.result?.isError === true,
+        payload: JSON.parse(rpc.result?.content?.[0]?.text ?? '{}') as {
+          records: Array<{ eventId: string }>;
+          truncated: boolean;
+          hasMore: boolean;
+          nextCursor?: string;
+        },
+      };
+    };
+
+    // A. Default limit=20 dense CJK surface query must page through ALL 20 records via nextCursor without dead-ending.
+    const collectedCjk: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    while (true) {
+      pages += 1;
+      const { isError, payload } = await callSearch({
+        applicationId: 'com.example.cjkapp',
+        kind: 'surface',
+        text: '匹配行',
+        ...(cursor ? { cursor } : {}),
+      });
+      assert.equal(isError, false);
+      assert.ok(payload.records.length > 0);
+      collectedCjk.push(...payload.records.map((r) => r.eventId));
+      if (payload.hasMore) {
+        assert.equal(payload.truncated, true);
+        assert.ok(typeof payload.nextCursor === 'string' && payload.nextCursor.length > 0);
+        cursor = payload.nextCursor;
+      } else {
+        assert.equal(payload.truncated, false);
+        assert.equal(payload.nextCursor, undefined);
+        break;
+      }
+      assert.ok(pages < 10, 'pagination loop must terminate');
+    }
+    assert.ok(pages >= 2, 'dense CJK surface search should split cleanly across multiple pages');
+    assert.equal(collectedCjk.length, 20);
+    assert.equal(new Set(collectedCjk).size, 20);
+
+    // B. textView='delta' across 12 large keyframes (90 KB total) must page cleanly with valid nextCursor
+    //    AND still reject cross-view cursor replay against view='full'.
+    const collectedDelta: string[] = [];
+    let deltaCursor: string | undefined;
+    let firstDeltaCursor: string | undefined;
+    let deltaPages = 0;
+    while (true) {
+      deltaPages += 1;
+      const { isError, payload } = await callSearch({
+        applicationId: 'com.example.deltaapp',
+        kind: 'text',
+        textView: 'delta',
+        limit: 20,
+        ...(deltaCursor ? { cursor: deltaCursor } : {}),
+      });
+      assert.equal(isError, false);
+      assert.ok(payload.records.length > 0);
+      collectedDelta.push(...payload.records.map((r) => r.eventId));
+      if (payload.hasMore) {
+        assert.equal(payload.truncated, true);
+        assert.ok(payload.nextCursor);
+        if (!firstDeltaCursor) firstDeltaCursor = payload.nextCursor;
+        deltaCursor = payload.nextCursor;
+      } else {
+        assert.equal(payload.truncated, false);
+        break;
+      }
+      assert.ok(deltaPages < 10);
+    }
+    assert.ok(deltaPages >= 2);
+    assert.equal(collectedDelta.length, 12);
+    assert.ok(firstDeltaCursor);
+
+    const crossDeltaReplay = await callSearch({
+      applicationId: 'com.example.deltaapp',
+      kind: 'text',
+      textView: 'delta',
+      limit: 20,
+      view: 'full',
+      cursor: firstDeltaCursor,
+    });
+      assert.equal(crossDeltaReplay.isError, true);
+    } finally {
+      await srv.close();
+    }
+
+    // Verify a throwing measureRecordBytes callback fails with non-fatal invalid-input without damaging SegmentStore.
+    const isolatedStore = await SegmentStore.open({ root: dir, keyProvider, clock: () => baseTime + 115_000 });
+    try {
+      await assert.rejects(
+        isolatedStore.search(
+          { kind: 'text', limit: 5 },
+          {
+            cursorScope: 'test:throwing-measure',
+            maxProjectedBytes: 16 * 1024,
+            measureRecordBytes: () => {
+              throw new TypeError('simulated projection bug');
+            },
+          },
+        ),
+        (err: unknown) => err instanceof Error && 'code' in err && (err as { code: string }).code === 'invalid-input',
+      );
+      assert.equal(isolatedStore.status().state, 'open');
+      const healthyRes = await isolatedStore.search({ kind: 'text', limit: 1 });
+      assert.equal(healthyRes.records.length, 1);
+    } finally {
+      await isolatedStore.close();
+    }
+  } finally {
+    await keyProvider.deleteKey();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('mcp-projection safeUnicodeWindow preserves trailing surrogate matches and exact-first matchedNodes priority', () => {
+  // Empty string never reports clippedStart/clippedEnd.
+  assert.deepEqual(safeUnicodeWindow('', 5, 10), { slice: '', clippedStart: false, clippedEnd: false });
+
+  // Trailing ASCII match when window start lands on a low surrogate (P1-2 repro 1).
+  const trailingAscii = `${'A'.repeat(41)}\u{20BB7}${'B'.repeat(358)}Z`;
+  const textObsAscii = makeSampleTextSnapshot('evt_trail_ascii', trailingAscii);
+  const compactAscii = projectCompactSearchRecord(textObsAscii, { queryText: 'Z' }).payload as {
+    matchedExcerpt?: string;
+    textTruncated?: boolean;
+  };
+  assert.equal(compactAscii.textTruncated, true);
+  assert.equal(compactAscii.matchedExcerpt?.endsWith('Z'), true);
+  assert.equal(compactAscii.matchedExcerpt?.startsWith('…'), true);
+  assert.equal(compactAscii.matchedExcerpt?.endsWith('…'), false);
+  assert.equal(compactAscii.matchedExcerpt?.isWellFormed(), true);
+
+  // Trailing astral surrogate pair match when window start lands on a low surrogate (P1-2 repro 2).
+  const trailingAstral = `${'A'.repeat(41)}\u{10437}${'B'.repeat(357)}\u{20BB7}`;
+  const textObsAstral = makeSampleTextSnapshot('evt_trail_astral', trailingAstral);
+  const compactAstral = projectCompactSearchRecord(textObsAstral, { queryText: '\u{20BB7}' }).payload as {
+    matchedExcerpt?: string;
+    textTruncated?: boolean;
+  };
+  assert.equal(compactAstral.textTruncated, true);
+  assert.equal(compactAstral.matchedExcerpt?.endsWith('\u{20BB7}'), true);
+  assert.equal(compactAstral.matchedExcerpt?.startsWith('…'), true);
+  assert.equal(compactAstral.matchedExcerpt?.endsWith('…'), false);
+  assert.equal(compactAstral.matchedExcerpt?.isWellFormed(), true);
+
+  // Exact-first surface matchedNodes: 5 earlier lowercase hits must NOT crowd out exact 'ERROR' hit (P2-1).
+  const surfaceObs = makeSampleSurfaceSnapshot('evt_exact_prio', 'snap_exact_prio', 'header');
+  if (surfaceObs.payload.kind === 'surface.snapshot') {
+    const now = surfaceObs.eventTimeMs;
+    surfaceObs.payload.nodes = [
+      ...Array.from({ length: 5 }, (_, i) => ({
+        id: `low_${i}`,
+        role: 'text' as const,
+        axRole: 'AXStaticText',
+        text: `minor error entry ${i}`,
+        observedAtMs: now,
+      })),
+      {
+        id: 'exact_5',
+        role: 'text' as const,
+        axRole: 'AXStaticText',
+        text: 'FATAL ERROR CODE 500',
+        observedAtMs: now,
+      },
+    ];
+  }
+  const exactCompact = projectCompactSearchRecord(surfaceObs, { queryText: 'ERROR' }).payload as {
+    matchedNodes?: Array<{ id: string; text: string }>;
+    matchedNodeCount?: number;
+  };
+  assert.deepEqual(
+    exactCompact.matchedNodes?.map((n) => n.id),
+    ['exact_5'],
+  );
+  assert.equal(exactCompact.matchedNodeCount, undefined);
+
+  // When no exact match exists, case-insensitive fallback still populates matchedNodes.
+  const foldCompact = projectCompactSearchRecord(surfaceObs, { queryText: 'MINOR' }).payload as {
+    matchedNodes?: Array<{ id: string }>;
+  };
+  assert.equal(foldCompact.matchedNodes?.length, 5);
+  assert.equal(foldCompact.matchedNodes?.[0]?.id, 'low_0');
 });

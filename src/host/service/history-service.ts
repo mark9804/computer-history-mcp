@@ -15,6 +15,7 @@ import type {
   HistoryQuery,
   HistoryQueryResult,
   HistoryReadResult,
+  HistorySearchExecutionOptions,
   HistoryServiceContract,
   NormalizedCaptureStartOptions,
   OpenSourceRequest,
@@ -909,10 +910,10 @@ export function createHistoryService(options: HistoryServiceOptions = {}): Histo
       });
     },
 
-    search: (query: HistoryQuery = {}) =>
+    search: (query: HistoryQuery = {}, options?: HistorySearchExecutionOptions) =>
       exclusive(async () => {
         const persistence = await openStore();
-        return persistence.search(query);
+        return persistence.search(query, options);
       }),
 
     read: (id: string): Promise<HistoryReadResult> =>
