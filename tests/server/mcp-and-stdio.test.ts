@@ -1480,7 +1480,6 @@ test('MCP history_status, history_search, and history_read compact defaults shri
   const service = createHistoryService({
     dataRoot: dir,
     keyProvider,
-    platform: 'darwin',
   });
   await service.initializeKey();
   const srv = await startHttpServer({ dataDir: dir, port: 0, service });
@@ -1857,7 +1856,7 @@ test('MCP compact pagination preserves valid nextCursor under 64 KiB for dense C
     await store.close();
   }
 
-  const service = createHistoryService({ dataRoot: dir, keyProvider, platform: 'darwin' });
+  const service = createHistoryService({ dataRoot: dir, keyProvider });
   await service.initializeKey();
   const srv = await startHttpServer({ dataDir: dir, port: 0, service });
 
