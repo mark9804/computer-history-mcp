@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "计算机使用历史",
+    "description": "将 DSH 连接到本地 computer-history MCP 服务，注册按需加载的 computer-history skill，并提供“设置 → 计算机使用历史”页面来填写客户端令牌和调用方式（HTTP、stdio 或直接粘贴 MCP 配置）。只暴露令牌允许的工具，不自动注入历史。"
+  }
+}

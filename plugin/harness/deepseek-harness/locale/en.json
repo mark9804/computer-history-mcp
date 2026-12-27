@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Computer History",
+    "description": "Connects DSH to the local computer-history MCP server, adds an on-demand computer-history skill, and provides Settings → Computer History for choosing HTTP, stdio, or pasted MCP configuration and storing the client token in DSH credentials. Only tools allowed by the token are exposed; history is never injected automatically."
+  }
+}
