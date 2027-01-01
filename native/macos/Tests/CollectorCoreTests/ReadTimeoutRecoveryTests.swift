@@ -907,4 +907,64 @@ final class ReadTimeoutRecoveryTests: XCTestCase {
             XCTAssertEqual(h.reason, .string("worker-retirement-ack-failed"))
         }
     }
+
+    func testSecureInputDeferredTimeoutGapSurvivesInterveningScreenLockAndEmitsOnUnlock() throws {
+        let h = try TimeoutRecoveryHarness(inputActivity: true)
+        let retiringTicket = try XCTUnwrap(h.engine.outstanding)
+        h.env.abortResult = .reaped
+        h.env.ready = true
+        h.env.secureInputBlocked = true
+        h.engine.secureInputDetected()
+        h.clock.advance(retiringTicket.deadlineMonotonicMs - h.clock.monotonicMs)
+        h.engine.workerRetiringReadDeadlineReached(retiringTicket)
+        XCTAssertEqual(h.reason, .string("secure-input-suppressed"))
+
+        // Screen locks before Secure Input clears; worker reap already completed (ready == true).
+        h.env.secureInputBlocked = false
+        h.env.desktop = .locked
+        h.env.desktopReason = "screen-locked"
+        h.engine.desktopChanged(.locked, accessibility: false)
+        XCTAssertEqual(h.engine.state, "paused")
+        XCTAssertEqual(h.reason, .string("screen-locked"))
+
+        // Unlocking resumes cleanly and emits the preserved deferred timeout gap.
+        h.env.desktop = .unlocked
+        h.engine.desktopChanged(.unlocked, accessibility: true)
+        XCTAssertEqual(h.engine.state, "running")
+        XCTAssertEqual(h.reason, .string("desktop-unlocked"))
+        XCTAssertEqual(h.observations("gap").last?["payload"]?["diagnostic"]?["code"], .string("read-deadline"))
+    }
+
+    func testSecureInputIndicatedDuringPendingTimeoutReapDoesNotFalselyLatch() throws {
+        let h = try TimeoutRecoveryHarness(inputActivity: true)
+        let retiringTicket = try XCTUnwrap(h.engine.outstanding)
+        h.env.abortResult = .awaitingExit
+        h.env.cleanupResult = .awaitingExit
+        h.env.ready = false
+        h.env.secureInputBlocked = true
+        h.engine.secureInputDetected()
+        h.clock.advance(retiringTicket.deadlineMonotonicMs - h.clock.monotonicMs)
+        h.engine.workerRetiringReadDeadlineReached(retiringTicket)
+        XCTAssertEqual(h.reason, .string("secure-input-suppressed"))
+
+        // macOS kCGSSessionSecureInputPID (`secure-input-indicated`) reports desktop == .unknown
+        // with accessibility == true and secureInputBlocked == true while reap is awaiting exit.
+        h.env.desktop = .unknown
+        h.env.desktopReason = "secure-input-indicated"
+        h.engine.desktopChanged(.unknown, accessibility: true)
+        XCTAssertEqual(h.engine.state, "paused")
+        XCTAssertEqual(h.reason, .string("secure-input-suppressed"),
+                       "secure-input-indicated during pending secure-input reap must NOT latch as desktop failure")
+
+        // Once child reaps cleanly (exit 76) and Secure Input clears, recovery succeeds normally.
+        h.env.cleanupResult = .reaped
+        h.env.ready = true
+        h.env.secureInputBlocked = false
+        h.env.desktop = .unlocked
+        h.env.desktopReason = "ready"
+        h.engine.desktopChanged(.unlocked, accessibility: true)
+        XCTAssertEqual(h.engine.state, "running")
+        XCTAssertEqual(h.reason, .string("secure-input-cleared"))
+        XCTAssertEqual(h.observations("gap").last?["payload"]?["diagnostic"]?["code"], .string("read-deadline"))
+    }
 }

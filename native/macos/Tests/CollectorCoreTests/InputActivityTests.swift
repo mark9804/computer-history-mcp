@@ -120,7 +120,14 @@ final class InputActivityTests: XCTestCase {
             XCTAssertTrue(activities(h).isEmpty, boundary)
             XCTAssertGreaterThan(h.env.inputEnds, 0)
             h.engine.desktopChanged(.unlocked, accessibility: true)
-            XCTAssertEqual(h.env.inputBegins, 1)
+            if boundary == "desktop" {
+                XCTAssertEqual(h.engine.state, "running")
+                XCTAssertEqual(h.frames.last?["reason"], .string("desktop-unlocked"))
+                XCTAssertEqual(h.env.inputBegins, 2)
+                XCTAssertTrue(activities(h).isEmpty, "Pre-lock partial input bucket must never flush after unlock")
+            } else {
+                XCTAssertEqual(h.env.inputBegins, 1, boundary)
+            }
         }
     }
     func testApplicationChangeClearsButDoesNotRestartListener() {

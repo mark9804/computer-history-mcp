@@ -26,6 +26,7 @@ const EXPECTED_DISCARDED_CODES: readonly GapDiagnostic['code'][] = [
   'input-context-unverified',
   'surface-boundary-unverified',
   'application-not-allowed',
+  'application-unavailable',
   'browser-excluded',
   'secure-field',
   'field-security-unknown',
@@ -45,7 +46,6 @@ const EXPECTED_EXCEPTION_CODES: readonly GapDiagnostic['code'][] = [
   'input-text-backpressure',
   'input-text-read-unavailable',
   'accessibility-denied',
-  'application-unavailable',
   'visible-range-unavailable',
   'text-read-unavailable',
   'text-result-invalid',
@@ -94,8 +94,8 @@ test('gap classification exhaustively covers every wire schema diagnostic code a
   const schemaCodes = [...schema.$defs.GapDiagnostic.properties.code.enum].sort();
   const tableCodes = Object.keys(GAP_DIAGNOSTIC_DISPOSITION).sort();
   assert.deepEqual(tableCodes, schemaCodes);
-  assert.equal(EXPECTED_DISCARDED_CODES.length, 16);
-  assert.equal(EXPECTED_EXCEPTION_CODES.length, 20);
+  assert.equal(EXPECTED_DISCARDED_CODES.length, 17);
+  assert.equal(EXPECTED_EXCEPTION_CODES.length, 19);
   assert.deepEqual([...EXPECTED_DISCARDED_CODES, ...EXPECTED_EXCEPTION_CODES].sort(), schemaCodes);
 
   for (const code of EXPECTED_DISCARDED_CODES) {

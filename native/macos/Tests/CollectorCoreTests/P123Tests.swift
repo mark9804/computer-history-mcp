@@ -351,7 +351,7 @@ final class P123Tests: XCTestCase {
         h.clock.advance(51); h.engine.tick(); XCTAssertEqual(h.env.launched.count, count + 1)
         XCTAssertGreaterThan(h.env.launched.last!.captureEpoch, ticket.captureEpoch)
     }
-    func testSecureSuppressionCannotRecoverAcrossFaultOwnerPauseStopOrRealDesktopBoundary() {
+    func testSecureSuppressionCannotRecoverAcrossFaultOwnerPauseOrStopAndRecoversCleanlyAfterScreenLock() {
         let h = Harness(); configure(h, policy: CapturePolicy(inputText: true))
         h.engine.secureInputDetected(); h.engine.inputSessionUnavailable("input-monitoring-disabled")
         h.env.workerReady = true; h.engine.desktopChanged(.unlocked, accessibility: true)
@@ -360,9 +360,22 @@ final class P123Tests: XCTestCase {
         h.engine.desktopChanged(.unlocked, accessibility: true)
         XCTAssertEqual(h.engine.state, "paused"); XCTAssertEqual(h.frames.last?["reason"], .string("user-paused"))
         h.control("resume", lease: 30000); h.engine.secureInputDetected()
+        let epochBeforeLock = h.engine.captureEpoch
         h.env.secureInputBlocked = false; h.env.desktopReason = "screen-locked"; h.engine.desktopChanged(.locked, accessibility: false)
-        h.engine.desktopChanged(.unlocked, accessibility: true)
         XCTAssertEqual(h.engine.state, "paused"); XCTAssertEqual(h.frames.last?["reason"], .string("screen-locked"))
+        let epochAtLock = h.engine.captureEpoch
+        XCTAssertGreaterThan(epochAtLock, epochBeforeLock)
+        // Verified unlock transitions through a fresh captureEpoch with desktop-unlocked (not secure-input-cleared).
+        h.engine.desktopChanged(.unlocked, accessibility: true)
+        XCTAssertEqual(h.engine.state, "running"); XCTAssertEqual(h.frames.last?["requestId"], .string("desktop"))
+        XCTAssertEqual(h.frames.last?["reason"], .string("desktop-unlocked"))
+        XCTAssertGreaterThan(h.engine.captureEpoch, epochAtLock)
+        // AX revocation while locked/paused still latches permanently.
+        h.engine.secureInputDetected()
+        h.env.secureInputBlocked = false; h.engine.desktopChanged(.unlocked, accessibility: false)
+        XCTAssertEqual(h.engine.state, "paused"); XCTAssertEqual(h.frames.last?["reason"], .string("permission-denied"))
+        h.engine.desktopChanged(.unlocked, accessibility: true)
+        XCTAssertEqual(h.engine.state, "paused"); XCTAssertEqual(h.frames.last?["reason"], .string("permission-denied"))
         h.control("resume", lease: 30000); h.engine.secureInputDetected(); h.control("stop")
         h.engine.desktopChanged(.unlocked, accessibility: true); h.engine.secureInputDetected()
         XCTAssertEqual(h.engine.state, "stopped")
@@ -511,5 +524,99 @@ final class P123Tests: XCTestCase {
         XCTAssertTrue(h.engine.shouldExit)
         XCTAssertEqual(h.frames.last?["reason"], .string("lease-expired"))
         XCTAssertGreaterThan(h.env.inputEnds, endsBeforeLeaseRace)
+    }
+
+    func testScreenLockNeverLaundersPendingRetirementAndHandlesSecureInputAndTransitionUpgrade() {
+        // 1. Pending retirement handshake (!workerReady) encountering lock MUST latch as worker-exit-unconfirmed.
+        for fromSecureInput in [false, true] {
+            let h = Harness(); h.env.inputAvailable = true
+            configure(h, policy: CapturePolicy(inputActivity: true, inputText: true))
+            if fromSecureInput {
+                h.env.secureInputBlocked = true
+                h.engine.secureInputDetected()
+            }
+            h.env.workerReady = false
+            h.env.secureInputBlocked = false
+            h.env.desktopReason = "screen-locked"
+            h.engine.desktopChanged(.locked, accessibility: false)
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.frames.last?["reason"], .string("worker-exit-unconfirmed"))
+            // Even after cancel clears workerReady, unlock must NOT auto-resume over an unconfirmed retirement.
+            h.env.workerReady = true
+            h.engine.desktopChanged(.unlocked, accessibility: true)
+            XCTAssertEqual(h.engine.state, "paused", "Pending retirement before lock must latch (fromSecureInput=\(fromSecureInput))")
+            XCTAssertEqual(h.frames.last?["reason"], .string("worker-exit-unconfirmed"))
+        }
+
+        // 2. AX revocation + secure-input-indicated during beginInputActivity rebuild latches permission-denied
+        //    (never stays in transientDesktop or emits mismatched secure-input-indicated).
+        for fromTransientLock in [false, true] {
+            let h = Harness(); h.env.inputAvailable = true
+            configure(h, policy: CapturePolicy(inputActivity: true, inputText: true))
+            if fromTransientLock {
+                h.env.desktopReason = "screen-locked"
+                h.engine.desktopChanged(.locked, accessibility: false)
+            } else {
+                h.env.secureInputBlocked = true
+                h.engine.secureInputDetected()
+                h.env.secureInputBlocked = false
+            }
+            h.env.inputAvailable = false
+            h.env.desktopReason = "secure-input-indicated"
+            h.env.inputActivityReason = "desktop-unavailable"
+            h.engine.desktopChanged(.unlocked, accessibility: true)
+            XCTAssertEqual(h.engine.state, "paused")
+            XCTAssertEqual(h.frames.last?["reason"], .string("permission-denied"))
+            h.env.inputAvailable = true
+            h.env.desktopReason = "ready"
+            h.engine.desktopChanged(.unlocked, accessibility: true)
+            XCTAssertEqual(h.engine.state, "paused", "AX revocation during rebuild must stay latched (fromTransientLock=\(fromTransientLock))")
+            XCTAssertEqual(h.frames.last?["reason"], .string("permission-denied"))
+        }
+
+        // 2. desktop-lock-transition upgrades to screen-locked (directly and on beginInputActivity rebuild failure),
+        //    and unlocking while Secure Input is active waits silently without duplicate paused frames until clear.
+        let h = Harness(); h.env.inputAvailable = true
+        configure(h, policy: CapturePolicy(inputActivity: true, inputText: true))
+        h.env.desktopReason = "desktop-lock-transition"
+        h.engine.desktopChanged(.unknown, accessibility: false)
+        XCTAssertEqual(h.frames.last?["reason"], .string("desktop-lock-transition"))
+
+        // Unlock hits beginInputActivity failure with upgraded screen-locked reason.
+        h.env.inputAvailable = false
+        h.env.desktopReason = "screen-locked"
+        h.env.inputActivityReason = "desktop-unavailable"
+        h.engine.desktopChanged(.unlocked, accessibility: true)
+        XCTAssertEqual(h.engine.state, "paused")
+        XCTAssertEqual(h.frames.last?["reason"], .string("screen-locked"))
+
+        // Unlock while Secure Input is active stays paused without duplicate paused frames, then resumes when clear.
+        h.env.inputAvailable = true
+        h.env.secureInputBlocked = true
+        let frameCountBeforeSecureUnlock = h.frames.count
+        h.engine.desktopChanged(.unlocked, accessibility: true)
+        XCTAssertEqual(h.engine.state, "paused")
+        XCTAssertEqual(h.frames.count, frameCountBeforeSecureUnlock, "Unlock during Secure Input must not spam paused frames")
+        h.env.secureInputBlocked = false
+        h.engine.desktopChanged(.unlocked, accessibility: true)
+        XCTAssertEqual(h.engine.state, "running")
+        XCTAssertEqual(h.frames.last?["requestId"], .string("desktop"))
+        XCTAssertEqual(h.frames.last?["reason"], .string("desktop-unlocked"))
+
+        // 3. Initial start and resume when AX permission is missing alongside secure-input-indicated
+        //    must latch with "permission-denied" rather than misreporting "secure-input-indicated".
+        let hPerm = Harness()
+        hPerm.env.desktop = .unknown
+        hPerm.env.accessibility = false
+        hPerm.env.desktopReason = "secure-input-indicated"
+        hPerm.configure()
+        hPerm.control("start", lease: 30000)
+        XCTAssertEqual(hPerm.engine.state, "paused")
+        XCTAssertEqual(hPerm.frames.last?["requestId"], .string("start"))
+        XCTAssertEqual(hPerm.frames.last?["reason"], .string("permission-denied"))
+        hPerm.control("resume", lease: 30000)
+        XCTAssertEqual(hPerm.engine.state, "paused")
+        XCTAssertEqual(hPerm.frames.last?["requestId"], .string("resume"))
+        XCTAssertEqual(hPerm.frames.last?["reason"], .string("permission-denied"))
     }
 }

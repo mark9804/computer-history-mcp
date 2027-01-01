@@ -291,13 +291,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           self.workerState == .running,
                           !self.terminationStarted,
                           self.statusEpoch == expectedEpoch else { return }
-                    let mergedPermissions = status.permissions ?? self.observedStatus?.permissions
-                    self.observedStatus = ObservedStatus(
-                        state: status.state,
-                        reason: status.reason,
-                        storageInitProgress: status.storageInitProgress,
-                        permissions: mergedPermissions
-                    )
+                    self.observedStatus = status.mergingPermissions(fallback: self.observedStatus?.permissions)
                     self.applyProjection()
                     return
                 }
@@ -343,13 +337,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                       !self.terminationStarted,
                       self.statusEpoch == requestEpoch else { return }
                 // Preserve last known permissions when background timer polls with permissions=0.
-                let mergedPermissions = fresh.permissions ?? self.observedStatus?.permissions
-                self.observedStatus = ObservedStatus(
-                    state: fresh.state,
-                    reason: fresh.reason,
-                    storageInitProgress: fresh.storageInitProgress,
-                    permissions: mergedPermissions
-                )
+                self.observedStatus = fresh.mergingPermissions(fallback: self.observedStatus?.permissions)
                 self.applyProjection()
             } catch {
                 // Keep prior projection during transient startup/reload gaps.
@@ -373,13 +361,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let updated = try await work(client)
                 guard !self.terminationStarted, self.workerState == .running else { return }
                 self.statusEpoch &+= 1
-                let mergedPermissions = updated.permissions ?? self.observedStatus?.permissions
-                self.observedStatus = ObservedStatus(
-                    state: updated.state,
-                    reason: updated.reason,
-                    storageInitProgress: updated.storageInitProgress,
-                    permissions: mergedPermissions
-                )
+                self.observedStatus = updated.mergingPermissions(fallback: self.observedStatus?.permissions)
                 self.applyProjection()
                 self.refreshStatus(includePermissions: true)
             } catch {

@@ -220,4 +220,41 @@ final class ReadDiagnosticTests: XCTestCase {
         XCTAssertEqual(h.frames.count, count)
         XCTAssertNoThrow(try ContractValidator().encodeFrame(XCTUnwrap(h.frames.last)))
     }
+
+    func testTypedApplicationCheckSeparatesFocusChangePolicyDenialAndSecureInputFromUnavailable() {
+        final class TypedAppProvider: TextFieldProvider {
+            let base = FakeProvider()
+            var outcome: TextFieldApplicationCheck = .unavailable
+            func application() -> ApplicationIdentity? {
+                if case .available(let app) = outcome { return app }
+                return nil
+            }
+            func checkApplication() -> TextFieldApplicationCheck { outcome }
+            func resolveFocusedField() -> Bool { base.resolveFocusedField() }
+            func role() -> String? { base.role() }
+            func secureStatus() -> SecureStatus { base.secureStatus() }
+            func numberOfCharacters() -> Int? { base.numberOfCharacters() }
+            func stringForRange(start: Int, length: Int) -> String? { base.stringForRange(start: start, length: length) }
+            func boundedKnownLengthValue() -> String? { base.boundedKnownLengthValue() }
+            func selectedRange() -> TextSelection? { base.selectedRange() }
+            func remainsSameFocusAndWindow() -> Bool { base.remainsSameFocusAndWindow() }
+        }
+
+        let cases: [(TextFieldApplicationCheck, String, ReadDiagnostic.Code)] = [
+            (.unavailable, "policy-boundary", .applicationUnavailable),
+            (.focusChanged, "stale", .focusChanged),
+            (.denied(reason: "application-excluded", code: .applicationNotAllowed), "application-excluded", .applicationNotAllowed),
+            (.denied(reason: "policy-boundary", code: .browserExcluded), "policy-boundary", .browserExcluded),
+            (.secureInput, "secure-input-active", .secureField),
+        ]
+        for (check, expectedReason, expectedCode) in cases {
+            let clock = FakeClock()
+            let provider = TypedAppProvider()
+            provider.outcome = check
+            let result = BoundedTextReader().read(ticket: ticket(clock), provider: provider, clock: clock)
+            XCTAssertEqual(result.reason, expectedReason)
+            XCTAssertEqual(result.diagnostic, ReadDiagnostic(code: expectedCode))
+            XCTAssertNil(result.text)
+        }
+    }
 }

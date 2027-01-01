@@ -160,6 +160,7 @@ export interface CollectorAcceptedCounts {
 export interface CollectorStatusSummary {
   state: 'stopped' | 'starting' | 'running' | 'paused' | 'failed';
   reason: string;
+  pauseAutoResumable?: boolean;
   instanceId: string | null;
   received: number;
   dropped: number;

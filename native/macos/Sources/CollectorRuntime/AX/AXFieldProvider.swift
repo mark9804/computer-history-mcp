@@ -205,38 +205,53 @@ final class AXFieldProvider: TextFieldProvider {
     var isOwnershipBoundaryFailed: Bool { ownershipBoundaryFailed }
     var isWindowBoundaryFailed: Bool { windowBoundaryFailed }
 
-    func application() -> ApplicationIdentity? {
-        guard !secureInputObserved else { return nil }
+    func checkApplication() -> TextFieldApplicationCheck {
+        guard !secureInputObserved else { return .secureInput }
         guard !WorkerProgress.withValue(api: .isSecureEventInputEnabled, { IsSecureEventInputEnabled() }) else {
             secureInputObserved = true
             secureInput()
-            return nil
+            return .secureInput
         }
         guard let current = WorkerProgress.withValue(api: .frontmostApplication, { NSWorkspace.shared.frontmostApplication }) else {
-            return nil
+            return .unavailable
         }
         if let verified = verifiedApplicationKey,
            current.processIdentifier == verified.processId,
            current.bundleIdentifier == verified.bundleId,
            current.launchDate?.timeIntervalSince1970 == verified.launchTimeInterval {
-            return expected
+            return .available(expected)
         }
-        guard AppIdentityGate.permittedApplication(current, policy: policy),
-              let identity = WorkerProgress.withValue(api: .applicationIdentity, { AppIdentityGate.identity(current) }) else {
-            return nil
+        guard let bundleId = current.bundleIdentifier else {
+            return .unavailable
+        }
+        if case let .denied(reason, code) = ApplicationPolicy.evaluate(bundleId, policy: policy) {
+            return .denied(reason: reason, code: code)
+        }
+        guard AppIdentityGate.permittedApplication(current, policy: policy) else {
+            return .denied(reason: "policy-boundary", code: .browserExcluded)
+        }
+        guard let identity = WorkerProgress.withValue(api: .applicationIdentity, { AppIdentityGate.identity(current) }) else {
+            return .unavailable
         }
         guard identity == expected else {
             boundaryDiagnostic?.note(.boundaryMismatch)
-            return nil
+            return .focusChanged
         }
-        if let bundleId = current.bundleIdentifier, let launchDate = current.launchDate {
+        if let launchDate = current.launchDate {
             verifiedApplicationKey = VerifiedApplicationKey(
                 processId: current.processIdentifier,
                 bundleId: bundleId,
                 launchTimeInterval: launchDate.timeIntervalSince1970
             )
         }
-        return expected
+        return .available(expected)
+    }
+
+    func application() -> ApplicationIdentity? {
+        if case .available(let resolved) = checkApplication() {
+            return resolved
+        }
+        return nil
     }
 
     func permitCall(_ attributeCost: Int = 1, deadlineMs: Int64? = nil) -> Bool {

@@ -97,6 +97,28 @@ final class MenuProjectionTests: XCTestCase {
         XCTAssertEqual(faultPaused.badgeState, .attention)
         XCTAssertEqual(faultPaused.headlineText, "Capture Paused (input-monitoring-disabled)")
 
+        for transientReason in ["screen-locked", "desktop-lock-transition", "secure-input-suppressed", "read-timeout-recovering"] {
+            let transientPaused = MenuProjection.project(
+                workerState: .running,
+                status: ObservedStatus(state: "paused", reason: transientReason, pauseAutoResumable: true),
+                port: 43180
+            )
+            XCTAssertEqual(transientPaused.badgeState, .paused, transientReason)
+            XCTAssertEqual(transientPaused.headlineText, "Capture Paused (\(transientReason))", transientReason)
+            XCTAssertEqual(transientPaused.primaryCaptureAction, .resume, transientReason)
+
+            // When the collector reports a latched (non-auto-resumable) pause carrying a desktop or
+            // recovery reason (e.g. read-timeout recovery interrupted by screen-locked), surface attention.
+            let latchedPaused = MenuProjection.project(
+                workerState: .running,
+                status: ObservedStatus(state: "paused", reason: transientReason, pauseAutoResumable: false),
+                port: 43180
+            )
+            XCTAssertEqual(latchedPaused.badgeState, .attention, "latched \(transientReason)")
+            XCTAssertEqual(latchedPaused.headlineText, "Capture Paused (\(transientReason))", "latched \(transientReason)")
+            XCTAssertEqual(latchedPaused.primaryCaptureAction, .resume, "latched \(transientReason)")
+        }
+
         let stopped = MenuProjection.project(
             workerState: .running,
             status: ObservedStatus(state: "stopped", reason: ""),
@@ -239,5 +261,33 @@ final class MenuProjectionTests: XCTestCase {
         let scopeObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: scopeData) as? [String: Any])
         XCTAssertEqual(scopeObj["applicationScope"] as? String, "denylist")
         XCTAssertEqual(scopeObj["visualOcrLanguages"] as? [String], ["en", "zh-Hans"])
+        XCTAssertNil(parsed.status.pauseAutoResumable)
+
+        for expected in [true, false] {
+            let pausedJson = """
+            {
+              "status": {
+                "state": "paused",
+                "reason": "screen-locked",
+                "collector": {
+                  "state": "paused",
+                  "reason": "screen-locked",
+                  "pauseAutoResumable": \(expected ? "true" : "false")
+                }
+              }
+            }
+            """
+            let parsedPaused = try StatusResponseParser.parse(Data(pausedJson.utf8))
+            XCTAssertEqual(parsedPaused.status.pauseAutoResumable, expected)
+            let merged = parsedPaused.status.mergingPermissions(
+                fallback: ObservedPermissions(
+                    accessibility: "granted",
+                    inputMonitoring: "granted",
+                    screenRecording: "granted"
+                )
+            )
+            XCTAssertEqual(merged.pauseAutoResumable, expected)
+            XCTAssertEqual(merged.permissions?.accessibility, "granted")
+        }
     }
 }

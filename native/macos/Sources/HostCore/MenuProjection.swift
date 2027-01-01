@@ -69,17 +69,30 @@ public struct ObservedStatus: Sendable, Equatable {
     public let reason: String
     public let storageInitProgress: ObservedStorageInitProgress?
     public let permissions: ObservedPermissions?
+    public let pauseAutoResumable: Bool?
 
     public init(
         state: String,
         reason: String,
         storageInitProgress: ObservedStorageInitProgress? = nil,
-        permissions: ObservedPermissions? = nil
+        permissions: ObservedPermissions? = nil,
+        pauseAutoResumable: Bool? = nil
     ) {
         self.state = state
         self.reason = reason
         self.storageInitProgress = storageInitProgress
         self.permissions = permissions
+        self.pauseAutoResumable = pauseAutoResumable
+    }
+
+    public func mergingPermissions(fallback: ObservedPermissions?) -> ObservedStatus {
+        ObservedStatus(
+            state: state,
+            reason: reason,
+            storageInitProgress: storageInitProgress,
+            permissions: permissions ?? fallback,
+            pauseAutoResumable: pauseAutoResumable
+        )
     }
 }
 
@@ -140,6 +153,12 @@ public enum StatusResponseParser {
             )
         }
 
+        var pauseAutoResumable: Bool? = nil
+        if let collectorObj = statusObject["collector"] as? [String: Any],
+           let autoResumable = collectorObj["pauseAutoResumable"] as? Bool {
+            pauseAutoResumable = autoResumable
+        }
+
         var activeScopeJSON: Data? = nil
         if let rawScope = statusObject["activeScope"], !(rawScope is NSNull) {
             if JSONSerialization.isValidJSONObject(rawScope) {
@@ -152,7 +171,8 @@ public enum StatusResponseParser {
                 state: state,
                 reason: reason,
                 storageInitProgress: initProgress,
-                permissions: permissions
+                permissions: permissions,
+                pauseAutoResumable: pauseAutoResumable
             ),
             activeScopeJSON: activeScopeJSON
         )
@@ -209,6 +229,21 @@ public struct MenuProjection: Sendable, Equatable {
         "user-paused",
         "stopped",
         "ready",
+    ]
+
+    private static let transientGatePausedReasons: Set<String> = [
+        "desktop-unavailable",
+        "session-unavailable",
+        "console-unavailable",
+        "login-incomplete",
+        "lock-state-unavailable",
+        "screen-locked",
+        "desktop-signal-invalid",
+        "desktop-session-changed",
+        "desktop-session-mismatch",
+        "desktop-lock-transition",
+        "secure-input-suppressed",
+        "read-timeout-recovering",
     ]
 
     private static func formatUpdateTitle(pendingVersion: String?) -> String {
@@ -279,7 +314,11 @@ public struct MenuProjection: Sendable, Equatable {
 
         let needsKeychainAuth = status.reason == "keychain-ui-required" || status.reason == "key-denied"
         let accessibilityNotGranted = status.permissions?.accessibility == "not-granted"
-        let pausedFault = status.state == "paused" && !benignPausedReasons.contains(status.reason)
+        let isTransientGatePause =
+            status.state == "paused" &&
+            status.pauseAutoResumable != false &&
+            transientGatePausedReasons.contains(status.reason)
+        let pausedFault = status.state == "paused" && !benignPausedReasons.contains(status.reason) && !isTransientGatePause
 
         let badgeState: HostBadgeState
         if needsKeychainAuth || status.state == "failed" || accessibilityNotGranted || pausedFault {
@@ -309,7 +348,7 @@ public struct MenuProjection: Sendable, Equatable {
             case "running":
                 headlineText = "Capturing Desktop History"
             case "paused":
-                if pausedFault {
+                if pausedFault || isTransientGatePause {
                     headlineText = "Capture Paused (\(status.reason))"
                 } else {
                     headlineText = "Capture Paused"
