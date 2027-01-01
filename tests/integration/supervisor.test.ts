@@ -1419,65 +1419,7 @@ test('transient desktop lock auto-resumes on desktop-unlocked even with inputTex
     assert.equal(h.terminated, 0);
   }
 
-  // 6. Matched control reply (heartbeat) reporting paused/permission-denied from either running or
-  //    transient-desktop upgrades pauseOrigin to latched-fault so subsequent lock/unlock fails closed.
-  for (const preLocked of [false, true]) {
-    t.mock.timers.enable({ apis: ['setInterval'] });
-    try {
-      const h = await setup(t, {
-        multiSource: true,
-        heartbeatPauseReason: 'permission-denied',
-        requestTimeoutMs: 500,
-        leaseDurationMs: 1_500,
-      });
-      await h.supervisor.start(inputPolicy);
-      let nextEpoch = h.stamp.captureEpoch + 1;
-      if (preLocked) {
-        h.send({
-          protocolVersion: 1,
-          type: 'state',
-          requestId: 'desktop',
-          instanceId: h.instance,
-          state: 'paused',
-          stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
-          reason: 'screen-locked',
-        });
-        assert.equal(h.supervisor.status().reason, 'screen-locked');
-      }
-      // Trigger the matched heartbeat control reply carrying `paused / permission-denied`.
-      t.mock.timers.tick(500);
-      await turn();
-      await turn();
-      assert.equal(h.supervisor.status().state, 'paused', `preLocked=${preLocked}`);
-      assert.equal(h.supervisor.status().reason, 'permission-denied', `preLocked=${preLocked}`);
-
-      const relockEpoch = Math.max(nextEpoch, h.stamp.captureEpoch + 1);
-      h.send({
-        protocolVersion: 1,
-        type: 'state',
-        requestId: 'desktop',
-        instanceId: h.instance,
-        state: 'paused',
-        stamp: { ...h.stamp, captureEpoch: relockEpoch },
-        reason: 'screen-locked',
-      });
-      h.send({
-        protocolVersion: 1,
-        type: 'state',
-        requestId: 'desktop',
-        instanceId: h.instance,
-        state: 'running',
-        stamp: { ...h.stamp, captureEpoch: relockEpoch + 1 },
-        reason: 'desktop-unlocked',
-      });
-      assert.equal(h.supervisor.status().state, 'failed', `preLocked=${preLocked}`);
-      assert.equal(h.supervisor.status().reason, 'unexpected-helper-response', `preLocked=${preLocked}`);
-    } finally {
-      t.mock.timers.reset();
-    }
-  }
-
-  // 7. Rejected matched `resume` reply returning `paused/screen-locked` after an intervening
+  // 6. Rejected matched `resume` reply returning `paused/screen-locked` after an intervening
   //    lock upgrade latches pauseOrigin so subsequent `desktop-unlocked` fails closed.
   {
     const h = await setup(t, { multiSource: true, blockedCommand: 'resume' });
@@ -2005,50 +1947,7 @@ test('transient desktop lock auto-resumes on desktop-unlocked even with inputTex
     assert.equal(h1.supervisor.status().pauseAutoResumable, false);
     assert.equal(h1.supervisor.status().accepted.text, 0);
 
-    // 15b. Matched `heartbeat` reply carrying `secure-input-suppressed` while in `transient-desktop`.
-    t.mock.timers.enable({ apis: ['setInterval'] });
-    try {
-      const h2 = await setup(t, {
-        multiSource: true,
-        leaseDurationMs: 1_500,
-        requestTimeoutMs: 500,
-        heartbeatPauseReason: 'secure-input-suppressed',
-      });
-      await h2.supervisor.start(inputPolicy);
-      const lockEpoch2 = h2.stamp.captureEpoch + 1;
-      h2.send({
-        protocolVersion: 1,
-        type: 'state',
-        requestId: 'desktop',
-        instanceId: h2.instance,
-        state: 'paused',
-        stamp: { ...h2.stamp, captureEpoch: lockEpoch2 },
-        reason: 'screen-locked',
-      });
-      assert.equal(h2.supervisor.status().pauseAutoResumable, true);
-      t.mock.timers.tick(500);
-      await turn();
-      await turn();
-      assert.equal(h2.supervisor.status().state, 'paused');
-      assert.equal(h2.supervisor.status().reason, 'secure-input-suppressed');
-      assert.equal(h2.supervisor.status().pauseAutoResumable, false);
-      const latchedEpoch = Math.max(lockEpoch2, h2.stamp.captureEpoch);
-      h2.send({
-        protocolVersion: 1,
-        type: 'state',
-        requestId: 'secure-input',
-        instanceId: h2.instance,
-        state: 'running',
-        stamp: { ...h2.stamp, captureEpoch: latchedEpoch },
-        reason: 'secure-input-cleared',
-      });
-      assert.equal(h2.supervisor.status().state, 'failed');
-      assert.equal(h2.supervisor.status().reason, 'unexpected-helper-response');
-    } finally {
-      t.mock.timers.reset();
-    }
-
-    // 15c. Read-timeout recovery (`pauseAutoResumable: true`) interrupted by `screen-locked`
+    // 15b. Read-timeout recovery (`pauseAutoResumable: true`) interrupted by `screen-locked`
     //      latches (`pauseAutoResumable: false`), while owner pause is also `pauseAutoResumable: false`.
     const h3 = await setup(t, { multiSource: true });
     await h3.supervisor.start(inputPolicy);
@@ -2087,9 +1986,11 @@ test('transient desktop lock auto-resumes on desktop-unlocked even with inputTex
   // 16. Same-batch `start ACK (running) -> screen-locked -> desktop-unlocked` must fail closed
   //     and terminate the child instead of leaking a running heartbeat-less helper process.
   {
-    const h = await setup(t, { multiSource: true, blockedCommand: 'start' });
+    const h = await setup(t, { multiSource: true, blockedCommand: 'start', requestTimeoutMs: 2_000 });
     const starting = h.supervisor.start(inputPolicy);
-    while (h.blockedReplies === 0) await turn();
+    const waitDeadline = Date.now() + 2_000;
+    while (h.blockedReplies === 0 && Date.now() < waitDeadline) await turn();
+    assert.equal(h.blockedReplies, 1);
     const lockEpoch = h.stamp.captureEpoch + 1;
     const unlockEpoch = lockEpoch + 1;
     h.releaseReplies();
@@ -2126,5 +2027,116 @@ test('transient desktop lock auto-resumes on desktop-unlocked even with inputTex
     assert.equal(h.terminated, 1);
     assert.equal(h.supervisor.status().state, 'failed');
     assert.equal(h.supervisor.status().accepted.text, 0);
+  }
+});
+
+test('matched heartbeat pause replies latch permission-denied and block illegal transient-desktop downgrade', async t => {
+  const inputPolicy: CapturePolicy = { ...policy, inputText: true, inputActivity: true };
+
+  // 1. Matched heartbeat reply reporting paused/permission-denied from either running or
+  //    transient-desktop upgrades pauseOrigin to latched-fault so subsequent lock/unlock fails closed.
+  for (const preLocked of [false, true]) {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    let h: Awaited<ReturnType<typeof setup>> | undefined;
+    try {
+      h = await setup(t, {
+        multiSource: true,
+        heartbeatPauseReason: 'permission-denied',
+        requestTimeoutMs: 500,
+        leaseDurationMs: 1_500,
+      });
+      await h.supervisor.start(inputPolicy);
+      let nextEpoch = h.stamp.captureEpoch + 1;
+      if (preLocked) {
+        h.send({
+          protocolVersion: 1,
+          type: 'state',
+          requestId: 'desktop',
+          instanceId: h.instance,
+          state: 'paused',
+          stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+          reason: 'screen-locked',
+        });
+        assert.equal(h.supervisor.status().reason, 'screen-locked');
+      }
+      t.mock.timers.tick(500);
+      await turn();
+      await turn();
+      assert.equal(h.supervisor.status().state, 'paused', `preLocked=${preLocked}`);
+      assert.equal(h.supervisor.status().reason, 'permission-denied', `preLocked=${preLocked}`);
+
+      const relockEpoch = Math.max(nextEpoch, h.stamp.captureEpoch + 1);
+      h.send({
+        protocolVersion: 1,
+        type: 'state',
+        requestId: 'desktop',
+        instanceId: h.instance,
+        state: 'paused',
+        stamp: { ...h.stamp, captureEpoch: relockEpoch },
+        reason: 'screen-locked',
+      });
+      h.send({
+        protocolVersion: 1,
+        type: 'state',
+        requestId: 'desktop',
+        instanceId: h.instance,
+        state: 'running',
+        stamp: { ...h.stamp, captureEpoch: relockEpoch + 1 },
+        reason: 'desktop-unlocked',
+      });
+      assert.equal(h.supervisor.status().state, 'failed', `preLocked=${preLocked}`);
+      assert.equal(h.supervisor.status().reason, 'unexpected-helper-response', `preLocked=${preLocked}`);
+    } finally {
+      await h?.supervisor.stop();
+      t.mock.timers.reset();
+    }
+  }
+
+  // 2. Matched heartbeat reply carrying `secure-input-suppressed` while in `transient-desktop`
+  //    latches as `latched-fault` (`pauseAutoResumable: false`) so `secure-input-cleared` fails closed.
+  {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    let h2: Awaited<ReturnType<typeof setup>> | undefined;
+    try {
+      h2 = await setup(t, {
+        multiSource: true,
+        leaseDurationMs: 1_500,
+        requestTimeoutMs: 500,
+        heartbeatPauseReason: 'secure-input-suppressed',
+      });
+      await h2.supervisor.start(inputPolicy);
+      const lockEpoch2 = h2.stamp.captureEpoch + 1;
+      h2.send({
+        protocolVersion: 1,
+        type: 'state',
+        requestId: 'desktop',
+        instanceId: h2.instance,
+        state: 'paused',
+        stamp: { ...h2.stamp, captureEpoch: lockEpoch2 },
+        reason: 'screen-locked',
+      });
+      assert.equal(h2.supervisor.status().pauseAutoResumable, true);
+      t.mock.timers.tick(500);
+      await turn();
+      await turn();
+      assert.equal(h2.supervisor.status().state, 'paused');
+      assert.equal(h2.supervisor.status().reason, 'secure-input-suppressed');
+      assert.equal(h2.supervisor.status().pauseAutoResumable, false);
+      const latchedEpoch = Math.max(lockEpoch2, h2.stamp.captureEpoch);
+      h2.send({
+        protocolVersion: 1,
+        type: 'state',
+        requestId: 'secure-input',
+        instanceId: h2.instance,
+        state: 'running',
+        stamp: { ...h2.stamp, captureEpoch: latchedEpoch },
+        reason: 'secure-input-cleared',
+      });
+      assert.equal(h2.supervisor.status().state, 'failed');
+      assert.equal(h2.supervisor.status().reason, 'unexpected-helper-response');
+    } finally {
+      await h2?.supervisor.stop();
+      t.mock.timers.reset();
+    }
   }
 });
