@@ -715,6 +715,24 @@ final class AXWorkerSession {
             staticTextProbe: adapter.spec.staticTextProbe
         )
         guard !secureInputDetected else { return failure("secure-input-active", .secureField) }
+        // Pre-focus application rejections happened before AX focus/surface work:
+        // avoid attaching the prior app's diagnosticApplication or a bogus anchorUnavailable.
+        if provider.app == nil {
+            if result.reason == "application-excluded" ||
+               result.diagnostic?.code == .applicationNotAllowed ||
+               result.diagnostic?.code == .browserExcluded {
+                menuPipeline.clearState()
+                diagnosticApplication = nil
+                return failure(result.reason ?? "policy-boundary", result.diagnostic?.code)
+            }
+            if result.diagnostic?.code == .applicationUnavailable {
+                diagnosticApplication = nil
+                return failure("policy-boundary", .applicationUnavailable)
+            }
+            if result.diagnostic?.code == .focusChanged {
+                return failure("stale", .focusChanged)
+            }
+        }
         if result.diagnostic?.code != .secureField { result.diagnosticApplication = diagnosticApplication }
         result.enablement = enabled
         if provider.privateWindowBlocked || provider.surfaceFailure == .securityExcluded {

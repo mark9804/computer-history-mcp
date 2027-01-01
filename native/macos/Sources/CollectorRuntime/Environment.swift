@@ -15,6 +15,7 @@ struct DesktopValidationSnapshot: Sendable {
 
 final class NativeEnvironment: CollectorEnvironment {
     private static let desktopPatrolIntervalMs: Int64 = 250
+    static let unlockVerificationWindowMs: Int64 = 5_000
 
     private let fixture: Bool
     private let scenario: String
@@ -34,8 +35,12 @@ final class NativeEnvironment: CollectorEnvironment {
     private var monitoringGeneration: UInt64 = 0
     private var negativeBoundaryEpoch: UInt64 = 0
     private var positiveValidationEpoch: UInt64 = 0
+    private var desktopSignalSeq: UInt64 = 0
+    private var latestLockSignalSeq: UInt64 = 0
+    private var latestWakeSignalSeq: UInt64 = 0
     private var nextDesktopProbeId: UInt64 = 0
     private var inFlightDesktopProbeId: UInt64?
+    private var unlockVerificationDeadlineMs: Int64?
     private var inputMonitor: InputActivityMonitor?
     private var fixtureInput = false
     private var nextFixtureInput: Int64 = 0
@@ -97,7 +102,8 @@ final class NativeEnvironment: CollectorEnvironment {
         func consider(_ deadline: Int64) {
             if let existing = next { next = min(existing, deadline) } else { next = deadline }
         }
-        if active && !fixture && !boundary.isLatched && inFlightDesktopProbeId == nil {
+        let now = clock.monotonicMs
+        if active && !fixture && inFlightDesktopProbeId == nil && (!boundary.isLatched || isUnlockVerificationActive(at: now)) {
             consider(nextCheck)
         }
         if let disabledDeadline = inputMonitor?.pendingDisabledDeadlineMs {
@@ -111,6 +117,37 @@ final class NativeEnvironment: CollectorEnvironment {
             consider(clock.monotonicMs + remainingUnixMs)
         }
         return next
+    }
+
+    private func isUnlockVerificationActive(at now: Int64) -> Bool {
+        guard boundary.isLatched, let deadline = unlockVerificationDeadlineMs else { return false }
+        return now < deadline
+    }
+
+    func noteDesktopLockBoundary(reason: String, status: DesktopStatus, phase: Int64) {
+        guard active else { return }
+        CollectorDebugTrace.record("desktop-boundary-signal", numbers: ["phase": phase])
+        desktopSignalSeq &+= 1
+        latestLockSignalSeq = desktopSignalSeq
+        negativeBoundaryEpoch &+= 1
+        unlockVerificationDeadlineMs = nil
+        boundary.block()
+        secureInputBlocked = false
+        desktopReason = reason
+        desktopEvent(status, false)
+        onWakeup()
+    }
+
+    func noteDesktopWakeOrUnlockSignal(phase: Int64) {
+        guard active else { return }
+        CollectorDebugTrace.record("desktop-unlock-signal", numbers: ["phase": phase])
+        desktopSignalSeq &+= 1
+        latestWakeSignalSeq = desktopSignalSeq
+        guard boundary.isLatched else { return }
+        let now = clock.monotonicMs
+        unlockVerificationDeadlineMs = now + Self.unlockVerificationWindowMs
+        nextCheck = now
+        onWakeup()
     }
 
     func beginMonitoring() -> (desktop: DesktopStatus, accessibility: Bool) {
@@ -156,33 +193,57 @@ final class NativeEnvironment: CollectorEnvironment {
                 self.onWakeup()
             }
             observers.append((center, token))
-            for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.screensDidSleepNotification] {
+            let lockTransitions: [(Notification.Name, Int64)] = [
+                (NSWorkspace.sessionDidResignActiveNotification, 2),
+                (NSWorkspace.screensDidSleepNotification, 3),
+                (NSWorkspace.willSleepNotification, 5),
+            ]
+            for (name, phase) in lockTransitions {
                 let token = center.addObserver(forName: name, object: nil, queue: .main) { _ in
                     dispatchPrecondition(condition: .onQueue(.main))
-                    guard let self = weakEnv.value, self.active else { return }
-                    CollectorDebugTrace.record("desktop-boundary-signal", numbers: ["phase": name == NSWorkspace.screensDidSleepNotification ? 3 : 2])
-                    self.negativeBoundaryEpoch &+= 1
-                    self.boundary.block(); self.secureInputBlocked = false; self.desktopReason = "desktop-lock-transition"; self.desktopEvent(.unknown, false)
-                    self.onWakeup()
+                    guard let self = weakEnv.value else { return }
+                    self.noteDesktopLockBoundary(reason: "desktop-lock-transition", status: .unknown, phase: phase)
+                }
+                observers.append((center, token))
+            }
+            // Wake/active notifications never mark the desktop unlocked on their own;
+            // they only arm a bounded off-main verification window so DarkWake stays 0 Hz.
+            let wakeSignals: [(Notification.Name, Int64)] = [
+                (NSWorkspace.didWakeNotification, 10),
+                (NSWorkspace.screensDidWakeNotification, 11),
+                (NSWorkspace.sessionDidBecomeActiveNotification, 12),
+            ]
+            for (name, phase) in wakeSignals {
+                let token = center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                    dispatchPrecondition(condition: .onQueue(.main))
+                    guard let self = weakEnv.value else { return }
+                    self.noteDesktopWakeOrUnlockSignal(phase: phase)
                 }
                 observers.append((center, token))
             }
             let distributed = DistributedNotificationCenter.default()
-            // A lock/sleep notification is sticky. Compatibility polling cannot
-            // erase it; explicit resume/start is required, followed by fresh gates.
+            // Lock notifications latch immediately; unlock notifications only trigger
+            // bounded SkyLight/IOKit verification rather than trusting the broadcast.
             let lock = distributed.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { _ in
                 dispatchPrecondition(condition: .onQueue(.main))
-                guard let self = weakEnv.value, self.active else { return }
-                CollectorDebugTrace.record("desktop-boundary-signal", numbers: ["phase": 4])
-                self.negativeBoundaryEpoch &+= 1
-                self.boundary.block(); self.secureInputBlocked = false; self.desktopReason = "screen-locked"; self.desktopEvent(.locked, false)
-                self.onWakeup()
+                guard let self = weakEnv.value else { return }
+                self.noteDesktopLockBoundary(reason: "screen-locked", status: .locked, phase: 4)
             }
             observers.append((distributed, lock))
+            let unlock = distributed.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { _ in
+                dispatchPrecondition(condition: .onQueue(.main))
+                guard let self = weakEnv.value else { return }
+                self.noteDesktopWakeOrUnlockSignal(phase: 13)
+            }
+            observers.append((distributed, unlock))
         }
         monitoringGeneration &+= 1
         negativeBoundaryEpoch &+= 1
+        desktopSignalSeq &+= 1
+        latestLockSignalSeq = desktopSignalSeq
+        latestWakeSignalSeq = 0
         inFlightDesktopProbeId = nil
+        unlockVerificationDeadlineMs = nil
         boundary.resetForUserAction() // beginMonitoring requires user start/resume.
         let fresh = validateBeforeAccept()
         nextCheck = clock.monotonicMs + Self.desktopPatrolIntervalMs
@@ -229,8 +290,13 @@ final class NativeEnvironment: CollectorEnvironment {
                                                       category: .pointerRelease, callbackTimeMs: now))
             }
         }
-        guard active, !fixture, !boundary.isLatched else { return }
-        guard inFlightDesktopProbeId == nil, clock.monotonicMs >= nextCheck else { return }
+        let now = clock.monotonicMs
+        if let deadline = unlockVerificationDeadlineMs,
+           (!boundary.isLatched || (inFlightDesktopProbeId == nil && now >= deadline)) {
+            unlockVerificationDeadlineMs = nil
+        }
+        guard active, !fixture, (!boundary.isLatched || isUnlockVerificationActive(at: now)) else { return }
+        guard inFlightDesktopProbeId == nil, now >= nextCheck else { return }
         // Run periodic desktop patrol off the main run loop so WindowServer/IOKit
         // latency spikes cannot stall `CFRunLoopGetMain` and starve CGEventTap.
         launchBackgroundDesktopProbe()
@@ -279,6 +345,9 @@ final class NativeEnvironment: CollectorEnvironment {
         }
         desktopReason = snapshot.assessment.reason
         let desktop = boundary.observe(snapshot.assessment)
+        if boundary.isLatched {
+            unlockVerificationDeadlineMs = nil
+        }
         let markerOnly = desktop == .unknown && desktopReason == "secure-input-indicated" && !boundary.isLatched
         let accessibility = (desktop == .unlocked || markerOnly) && snapshot.accessibilityTrusted
         secureInputBlocked = markerOnly || desktop == .unlocked && (secureBefore || secureAfter)
@@ -301,6 +370,7 @@ final class NativeEnvironment: CollectorEnvironment {
         let generation = monitoringGeneration
         let observationNegativeEpoch = negativeBoundaryEpoch
         let observationPositiveEpoch = positiveValidationEpoch
+        let observationSignalSeq = desktopSignalSeq
         let sampleStages = consumeDesktopTraceSampleFlag()
         let startedNs = CollectorDebugTrace.enabled ? DispatchTime.now().uptimeNanoseconds : 0
         let runner = desktopProbeRunner
@@ -318,6 +388,7 @@ final class NativeEnvironment: CollectorEnvironment {
                     generation: generation,
                     observationNegativeEpoch: observationNegativeEpoch,
                     observationPositiveEpoch: observationPositiveEpoch,
+                    observationSignalSeq: observationSignalSeq,
                     snapshot: snapshot,
                     secureBefore: secureBefore,
                     elapsedMs: elapsedMs
@@ -331,6 +402,7 @@ final class NativeEnvironment: CollectorEnvironment {
         generation: UInt64,
         observationNegativeEpoch: UInt64,
         observationPositiveEpoch: UInt64,
+        observationSignalSeq: UInt64,
         snapshot: DesktopValidationSnapshot,
         secureBefore: Bool,
         elapsedMs: Int64
@@ -342,13 +414,46 @@ final class NativeEnvironment: CollectorEnvironment {
         if CollectorDebugTrace.enabled, elapsedMs >= 50 {
             CollectorDebugTrace.record("desktop-patrol-slow", numbers: ["elapsedMs": elapsedMs])
         }
+        let now = clock.monotonicMs
         // Advance `nextCheck` AFTER the probe completes so a slow WindowServer/AX
         // probe (>= 250ms) never schedules an immediate 1ms retry or piles up probes.
-        nextCheck = clock.monotonicMs + Self.desktopPatrolIntervalMs
-        guard !boundary.isLatched else {
-            secureInputBlocked = false
-            onWakeup()
-            return
+        nextCheck = now + Self.desktopPatrolIntervalMs
+        if boundary.isLatched {
+            let hasPendingPostProbeWake =
+                latestWakeSignalSeq > observationSignalSeq && latestWakeSignalSeq > latestLockSignalSeq
+            guard let deadline = unlockVerificationDeadlineMs,
+                  observationNegativeEpoch == negativeBoundaryEpoch else {
+                if hasPendingPostProbeWake {
+                    // A newer unlock/wake signal arrived while this stale probe was in flight;
+                    // refresh the bounded verification window so the post-unlock check runs immediately.
+                    unlockVerificationDeadlineMs = max(
+                        unlockVerificationDeadlineMs ?? 0,
+                        now + Self.unlockVerificationWindowMs
+                    )
+                    nextCheck = now
+                } else if let deadline = unlockVerificationDeadlineMs, now >= deadline {
+                    unlockVerificationDeadlineMs = nil
+                }
+                secureInputBlocked = false
+                onWakeup()
+                return
+            }
+            let lockCleared = snapshot.assessment.desktopStatus == .unlocked || snapshot.assessment.isSecureInputOnly
+            if !lockCleared {
+                desktopReason = snapshot.assessment.reason
+                secureInputBlocked = false
+                if hasPendingPostProbeWake {
+                    unlockVerificationDeadlineMs = max(deadline, now + Self.unlockVerificationWindowMs)
+                    nextCheck = now
+                } else if nextCheck >= deadline || now >= deadline {
+                    unlockVerificationDeadlineMs = nil
+                }
+                onWakeup()
+                return
+            }
+            // Fresh post-signal OS assessment proved the desktop boundary cleared.
+            boundary.resetAfterVerifiedUnlock()
+            unlockVerificationDeadlineMs = nil
         }
         let secureAfter = secureInputProvider()
         if !snapshot.assessment.requiresBoundaryLatch {
@@ -373,8 +478,20 @@ final class NativeEnvironment: CollectorEnvironment {
                 return
             }
         }
+        let wasLatched = boundary.isLatched
         let fresh = applyDesktopProbe(snapshot, secureBefore: secureBefore, secureAfter: secureAfter)
         desktopEvent(fresh.desktop, fresh.accessibility)
+        if !wasLatched,
+           boundary.isLatched,
+           latestWakeSignalSeq > observationSignalSeq,
+           latestWakeSignalSeq > latestLockSignalSeq {
+            // A wake/unlock notification arrived while this probe was in flight and
+            // before the lock boundary latched; arm a bounded verification probe to
+            // confirm live OS state instead of leaving capture stranded at 0 Hz.
+            let now = clock.monotonicMs
+            unlockVerificationDeadlineMs = now + Self.unlockVerificationWindowMs
+            nextCheck = now
+        }
         onWakeup()
     }
 
@@ -382,7 +499,6 @@ final class NativeEnvironment: CollectorEnvironment {
         guard active else { return (.unknown, false) }
         if fixture { return (scenario == "locked" ? .locked : scenario == "unknown" ? .unknown : .unlocked, true) }
         guard !boundary.isLatched else {
-            negativeBoundaryEpoch &+= 1
             secureInputBlocked = false
             return (.unknown, false)
         }
@@ -491,7 +607,11 @@ final class NativeEnvironment: CollectorEnvironment {
         active = false; secureInputBlocked = false
         monitoringGeneration &+= 1
         negativeBoundaryEpoch &+= 1
+        desktopSignalSeq &+= 1
+        latestLockSignalSeq = desktopSignalSeq
+        latestWakeSignalSeq = 0
         inFlightDesktopProbeId = nil
+        unlockVerificationDeadlineMs = nil
         for (center, observer) in observers { center.removeObserver(observer) }
         observers.removeAll()
     }

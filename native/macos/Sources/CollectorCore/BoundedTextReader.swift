@@ -1,8 +1,18 @@
 import Foundation
 
+/// Typed result for resolving the foreground application before AX focus queries.
+public enum TextFieldApplicationCheck: Equatable {
+    case available(ApplicationIdentity)
+    case unavailable
+    case focusChanged
+    case denied(reason: String, code: ReadDiagnostic.Code)
+    case secureInput
+}
+
 /// Focused-field AX surface interface.
 public protocol TextFieldProvider: AnyObject {
     func application() -> ApplicationIdentity?
+    func checkApplication() -> TextFieldApplicationCheck
     func resolveFocusedField() -> Bool
     func role() -> String?
     func secureStatus() -> SecureStatus
@@ -16,6 +26,10 @@ public protocol TextFieldProvider: AnyObject {
 }
 
 public extension TextFieldProvider {
+    func checkApplication() -> TextFieldApplicationCheck {
+        if let app = application() { return .available(app) }
+        return .unavailable
+    }
     func visibleRange() -> TextSelection? { nil }
     func markerStringForRange(start: Int, length: Int) -> String? { nil }
 }
@@ -45,7 +59,19 @@ public struct BoundedTextReader {
         guard ticket.policy.enabled else { return failure("stale", .invalidSamplingPolicy) }
         guard clock.monotonicMs < ticket.deadlineMonotonicMs else { return failure("stale", .readDeadline) }
         guard ticket.policy.hasValidTextSettings else { return failure("policy-boundary", .invalidSamplingPolicy) }
-        guard let app = provider.application() else { return failure("policy-boundary", .applicationUnavailable) }
+        let app: ApplicationIdentity
+        switch provider.checkApplication() {
+        case .available(let resolved):
+            app = resolved
+        case .unavailable:
+            return failure("policy-boundary", .applicationUnavailable)
+        case .focusChanged:
+            return failure("stale", .focusChanged)
+        case .denied(let reason, let code):
+            return failure(reason, code)
+        case .secureInput:
+            return failure("secure-input-active", .secureField)
+        }
         guard ApplicationPolicy.allows(app.applicationId, policy: ticket.policy) else {
             return failure(ApplicationPolicy.isSystemUI(app.applicationId) ? "application-excluded" : "policy-boundary", .applicationNotAllowed)
         }

@@ -251,8 +251,8 @@ final class SnapshotDeduplicationTests: XCTestCase {
         for kind in ["text.snapshot", "surface.snapshot", "selection.snapshot"] { XCTAssertEqual(frames(h, kind).count, 1) }
         h.env.desktop = .unlocked
         h.engine.desktopChanged(.unlocked, accessibility: true)
-        XCTAssertEqual(h.engine.state, "paused")
-        h.control("resume", lease: 30000)
+        XCTAssertEqual(h.engine.state, "running")
+        XCTAssertEqual(h.frames.last?["reason"], .string("desktop-unlocked"))
         next(h); h.engine.complete(try reply(h, baseline: baseline))
         for kind in ["text.snapshot", "surface.snapshot", "selection.snapshot"] { XCTAssertEqual(frames(h, kind).count, 2) }
         try validate(h)

@@ -11,7 +11,10 @@ import type {
 import { formatBytes, formatDurationDays, formatTime } from '../format.ts';
 import type { MessageKey, Translate } from '../i18n.ts';
 import { computeInitProgressView, INITIAL_KEY_PROGRESS } from '../init-progress.ts';
+import { formatServiceReason } from '../service-reason.ts';
 import { Button } from '../ui.tsx';
+
+export { formatServiceReason };
 
 type OverviewTabProps = {
   status: ServiceStatus;
@@ -150,7 +153,15 @@ export function OverviewTab({
           <div className="chmcp-card-header">
             <div>
               <h2>{t('serviceStateTitle')}</h2>
-              <p className="chmcp-muted">{status.reason}</p>
+              <p className="chmcp-muted">
+                {formatServiceReason(
+                  status.reason,
+                  t,
+                  status.state,
+                  status.platform,
+                  status.collector?.pauseAutoResumable,
+                )}
+              </p>
             </div>
             <span className="chmcp-badge">
               <span className="chmcp-dot" data-tone={STATE_TONE[status.state]} />

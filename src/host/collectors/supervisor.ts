@@ -60,6 +60,27 @@ export const NATIVE_REASONS: ReadonlySet<string> = new Set([
   'worker-exit-unconfirmed',
 ]);
 
+export const TRANSIENT_DESKTOP_REASONS: ReadonlySet<string> = new Set([
+  'desktop-unavailable',
+  'session-unavailable',
+  'console-unavailable',
+  'login-incomplete',
+  'lock-state-unavailable',
+  'screen-locked',
+  'desktop-signal-invalid',
+  'desktop-session-changed',
+  'desktop-session-mismatch',
+  'desktop-lock-transition',
+]);
+
+type PauseOrigin =
+  | 'none'
+  | 'owner'
+  | 'transient-desktop'
+  | 'secure-input'
+  | 'read-recovery'
+  | 'latched-fault';
+
 const nativeReason = (value: string, fallback: string): string =>
   NATIVE_REASONS.has(value) ? value : fallback;
 
@@ -90,6 +111,7 @@ const heartbeatErrorCode = (error: unknown): string =>
 
 interface PendingReply {
   expected: WireMessage['type'];
+  command?: 'start' | 'pause' | 'resume' | 'stop' | 'heartbeat';
   resolve(message: WireMessage): void;
   reject(error: Error): void;
   timer: ReturnType<typeof setTimeout>;
@@ -139,9 +161,18 @@ export class CollectorSupervisor {
         epoch: number;
         cleared: boolean;
         requestId?: string;
+        acceptedAck?: boolean;
         runningAck?: boolean;
+        securePausedAfterAck?: boolean;
         recovered?: boolean;
         pausedLogged?: boolean;
+      }
+    | undefined;
+  private pauseRace:
+    | {
+        epoch: number;
+        origin: 'none' | 'transient-desktop' | 'secure-input';
+        pausedCaptureEpoch: number | undefined;
       }
     | undefined;
   private requests = new Map<string, PendingReply>();
@@ -181,6 +212,8 @@ export class CollectorSupervisor {
   private dispatchEnabled = false;
   private configuredRequestId: string | undefined;
   private userPaused = false;
+  private pauseOrigin: PauseOrigin = 'none';
+  private pausedCaptureEpoch: number | undefined;
   private readRecovery: { stamp: Stamp; controlEpoch: number } | undefined;
   private stopping: Promise<SupervisorStatus> | undefined;
   private debugTrace: CollectorDebugTrace;
@@ -202,6 +235,13 @@ export class CollectorSupervisor {
     return this.options.leaseDurationMs ?? 12000;
   }
 
+  private isDesktopUnlockReason(reason: string): boolean {
+    return (
+      reason === 'desktop-unlocked' ||
+      (reason === '' && this.policy?.inputText !== true && this.policy?.inputActivity !== true)
+    );
+  }
+
   private get heartbeatTimeout(): number {
     if (this.options.requestTimeoutMs !== undefined) return this.timeout;
     return Math.max(this.timeout, Math.floor(this.lease / 2));
@@ -211,6 +251,12 @@ export class CollectorSupervisor {
     return {
       state: this.state,
       reason: this.reason,
+      pauseAutoResumable:
+        this.state === 'paused' &&
+        !this.userPaused &&
+        (this.pauseOrigin === 'transient-desktop' ||
+          this.pauseOrigin === 'secure-input' ||
+          this.pauseOrigin === 'read-recovery'),
       instanceId: this.instanceId ?? null,
       received: this.received,
       dropped: this.dropped,
@@ -314,6 +360,9 @@ export class CollectorSupervisor {
     this.admission = undefined;
     this.dispatchEnabled = false;
     this.userPaused = false;
+    this.pauseOrigin = 'none';
+    this.pausedCaptureEpoch = undefined;
+    this.pauseRace = undefined;
     this.configuredRequestId = undefined;
     this.controlBusy = false;
     this.readRecovery = undefined;
@@ -463,7 +512,11 @@ export class CollectorSupervisor {
         throw new Error(this.reason);
       }
 
-      const latestSuppressed = latest.state === 'paused' && latest.reason === 'secure-input-suppressed';
+      const currentPauseOrigin = this.pauseOrigin as PauseOrigin;
+      const latestSuppressed =
+        latest.state === 'paused' &&
+        latest.reason === 'secure-input-suppressed' &&
+        (currentPauseOrigin === 'secure-input' || activation.cleared);
       const latestRecovery = latest.state === 'paused' && latest.reason === 'read-timeout-recovering';
       if (
         this.controlEpoch !== launchControlEpoch ||
@@ -485,6 +538,9 @@ export class CollectorSupervisor {
           ? 'read-timeout-recovering'
           : 'secure-input-suppressed'
         : '';
+      this.pauseOrigin = blocked ? (latestRecovery ? 'read-recovery' : 'secure-input') : 'none';
+      const activeStamp = this.currentStamp as Stamp | undefined;
+      this.pausedCaptureEpoch = blocked ? (activeStamp ?? started.stamp).captureEpoch : undefined;
       if (blocked && !latestRecovery && !activation.pausedLogged) {
         this.logLifecycle('collection-paused', { reason: this.reason });
       }
@@ -543,7 +599,10 @@ export class CollectorSupervisor {
       if (this.activation === activation) {
         this.activation = undefined;
       }
-      if (launchControlEpoch !== this.controlEpoch && !['failed', 'paused'].includes(this.status().state)) {
+      if (
+        launchControlEpoch !== this.controlEpoch &&
+        (this.stopping !== undefined || this.status().state === 'stopped')
+      ) {
         if (this.stopping) await this.stopping;
         throw new Error(this.reason || 'start-cancelled');
       }
@@ -762,18 +821,78 @@ export class CollectorSupervisor {
             message.state === 'running' && !this.userPaused && !this.stopping && message.captureDiagnostics
               ? { ...message.captureDiagnostics }
               : null;
+          const isCurrentActivationReply =
+            this.activation !== undefined &&
+            this.activation.child === this.process &&
+            this.activation.epoch === this.controlEpoch &&
+            message.requestId === this.activation.requestId;
           if (message.state === 'paused') {
             this.dispatchEnabled = false;
             if (this.state !== 'stopped') {
+              const isActivationReply = pending.command === 'start' || pending.command === 'resume';
+              const acceptedSecureInput = isCurrentActivationReply && message.reason === 'secure-input-suppressed';
+              const interruptedRecovery = this.readRecovery !== undefined || this.pauseOrigin === 'read-recovery';
               this.state = 'paused';
               this.reason = nativeReason(message.reason, this.reason || 'user-paused');
               if (this.reason !== 'read-timeout-recovering' || message.reason !== 'read-timeout-recovering') {
                 this.readRecovery = undefined;
               }
+              if (acceptedSecureInput) {
+                // Helper accepted `start`/`resume` and immediately entered Secure Input;
+                // clear any prior owner/fault latch and reset pre-ACK clear flags.
+                this.activation!.acceptedAck = true;
+                this.activation!.cleared = false;
+                this.activation!.securePausedAfterAck = false;
+                this.userPaused = false;
+                this.pauseOrigin = 'secure-input';
+              } else {
+                if (isCurrentActivationReply) {
+                  this.activation!.acceptedAck = false;
+                  this.activation!.cleared = false;
+                  this.activation!.securePausedAfterAck = false;
+                }
+                if (this.userPaused || this.pauseOrigin === 'owner') {
+                  this.pauseOrigin = 'owner';
+                } else if (
+                  this.pauseOrigin === 'latched-fault' ||
+                  (interruptedRecovery && message.reason !== 'read-timeout-recovering')
+                ) {
+                  this.pauseOrigin = 'latched-fault';
+                } else if (isActivationReply) {
+                  // On the native helper, `start`/`resume` returning any non-secure-input
+                  // `paused` state enters `.latched`, never `.transientDesktop`.
+                  this.pauseOrigin = 'latched-fault';
+                } else if (
+                  message.reason === 'secure-input-suppressed' &&
+                  (this.pauseOrigin === 'none' || this.pauseOrigin === 'secure-input')
+                ) {
+                  this.pauseOrigin = 'secure-input';
+                } else if (
+                  message.reason === 'read-timeout-recovering' &&
+                  this.pauseOrigin === 'read-recovery'
+                ) {
+                  this.pauseOrigin = 'read-recovery';
+                } else if (
+                  this.pauseOrigin === 'transient-desktop' &&
+                  TRANSIENT_DESKTOP_REASONS.has(message.reason)
+                ) {
+                  this.pauseOrigin = 'transient-desktop';
+                } else {
+                  this.pauseOrigin = 'latched-fault';
+                }
+              }
+              this.pausedCaptureEpoch = message.stamp.captureEpoch;
+              this.applicationAnchor = undefined;
             }
           }
-          if (message.requestId === this.activation?.requestId && message.state === 'running') {
-            this.activation.runningAck = true;
+          if (isCurrentActivationReply && message.state === 'running') {
+            this.activation!.acceptedAck = true;
+            this.activation!.runningAck = true;
+            this.activation!.cleared = false;
+            this.activation!.securePausedAfterAck = false;
+            this.userPaused = false;
+            this.pauseOrigin = 'none';
+            this.pausedCaptureEpoch = undefined;
           }
           if (message.state === 'stopped' && this.state !== 'stopped') {
             this.fail('collector-stopped');
@@ -811,16 +930,6 @@ export class CollectorSupervisor {
         return;
       }
 
-      if (
-        message.type === 'state' &&
-        message.state === 'running' &&
-        message.requestId === 'desktop' &&
-        (this.policy?.inputText === true || this.policy?.inputActivity === true)
-      ) {
-        this.fail('unexpected-helper-response');
-        return;
-      }
-
       if (message.type === 'state' && message.stamp.policyRevision === this.revision && this.advance(message.stamp)) {
         this.captureDiagnostics =
           message.state === 'running' && !this.userPaused && !this.stopping && message.captureDiagnostics
@@ -828,23 +937,82 @@ export class CollectorSupervisor {
             : null;
         const activation = this.activation;
         if (message.state === 'paused') {
-          if (activation) activation.cleared = false;
+          if (activation) {
+            activation.cleared = false;
+            activation.securePausedAfterAck = false;
+          }
+          const isValidSecureInputPause =
+            message.requestId === 'secure-input' && message.reason === 'secure-input-suppressed';
+          const isValidTransientDesktopPause =
+            (message.requestId === 'desktop' || message.requestId === 'native-lock') &&
+            TRANSIENT_DESKTOP_REASONS.has(message.reason);
+          const isCurrentActivation =
+            activation !== undefined &&
+            activation.child === this.process &&
+            activation.epoch === this.controlEpoch;
+          const acceptedBeforePause = isCurrentActivation && activation.acceptedAck === true;
+          const isPreAckResume =
+            isCurrentActivation &&
+            this.state !== 'starting' &&
+            activation.acceptedAck === undefined;
+          if (acceptedBeforePause) {
+            // A matched `start`/`resume` ACK already cleared the prior owner/fault latch on
+            // the helper before this same-batch boundary pause arrived.
+            this.userPaused = false;
+            this.pauseOrigin = 'none';
+            if (isValidSecureInputPause) {
+              activation.securePausedAfterAck = true;
+            }
+          }
+          const interruptedRecovery = this.readRecovery !== undefined || this.pauseOrigin === 'read-recovery';
           this.readRecovery = undefined;
           this.dispatchEnabled = false;
           if (
             this.pauseEpoch !== this.controlEpoch &&
-            !(
-              message.reason === 'secure-input-suppressed' &&
-              activation &&
-              activation.child === this.process &&
-              activation.epoch === this.controlEpoch
-            )
+            !isPreAckResume &&
+            !(isCurrentActivation && isValidSecureInputPause)
           ) {
             this.controlEpoch++;
             this.controlBusy = false;
           }
+          if (this.pauseRace?.epoch === this.controlEpoch) {
+            if (
+              isValidSecureInputPause &&
+              (this.pauseRace.origin === 'none' || this.pauseRace.origin === 'secure-input')
+            ) {
+              this.pauseRace = {
+                epoch: this.controlEpoch,
+                origin: 'secure-input',
+                pausedCaptureEpoch: message.stamp.captureEpoch,
+              };
+            } else if (isValidTransientDesktopPause) {
+              this.pauseRace = {
+                epoch: this.controlEpoch,
+                origin: 'transient-desktop',
+                pausedCaptureEpoch: message.stamp.captureEpoch,
+              };
+            } else {
+              this.pauseRace = undefined;
+            }
+          }
           this.state = 'paused';
           this.reason = nativeReason(message.reason, this.reason || 'desktop-unavailable');
+          if (this.userPaused || this.pauseOrigin === 'owner') {
+            this.pauseOrigin = 'owner';
+          } else if (interruptedRecovery || this.pauseOrigin === 'latched-fault') {
+            this.pauseOrigin = 'latched-fault';
+          } else if (
+            isValidSecureInputPause &&
+            (this.pauseOrigin === 'none' || this.pauseOrigin === 'secure-input')
+          ) {
+            this.pauseOrigin = 'secure-input';
+          } else if (isValidTransientDesktopPause) {
+            this.pauseOrigin = 'transient-desktop';
+          } else {
+            this.pauseOrigin = 'latched-fault';
+          }
+          this.pausedCaptureEpoch = message.stamp.captureEpoch;
+          this.applicationAnchor = undefined;
           if (activation && activation.child === this.process) {
             activation.pausedLogged = true;
           }
@@ -853,30 +1021,103 @@ export class CollectorSupervisor {
         }
         if (
           message.state === 'running' &&
+          this.pauseEpoch === this.controlEpoch &&
+          this.pauseRace?.epoch === this.controlEpoch
+        ) {
+          const racingDesktopUnlock =
+            this.pauseRace.origin === 'transient-desktop' &&
+            message.requestId === 'desktop' &&
+            this.isDesktopUnlockReason(message.reason) &&
+            this.pauseRace.pausedCaptureEpoch !== undefined &&
+            message.stamp.captureEpoch > this.pauseRace.pausedCaptureEpoch;
+          const racingSecureClear =
+            this.pauseRace.origin === 'secure-input' &&
+            message.requestId === 'secure-input' &&
+            message.reason === 'secure-input-cleared';
+          if (racingDesktopUnlock || racingSecureClear) {
+            // Mirror the helper returning to running while our owner `pause` is still in
+            // flight; keep dispatch disabled and owner authority intact until pause ACK.
+            this.pauseRace = {
+              epoch: this.controlEpoch,
+              origin: 'none',
+              pausedCaptureEpoch: undefined,
+            };
+            this.applicationAnchor = undefined;
+            return;
+          }
+        }
+        if (
+          message.state === 'running' &&
           message.requestId === 'secure-input' &&
           message.reason === 'secure-input-cleared' &&
           this.state === 'paused' &&
+          this.pauseOrigin === 'secure-input' &&
           this.reason === 'secure-input-suppressed' &&
+          !this.userPaused &&
           activation &&
           activation.child === this.process &&
           activation.epoch === this.controlEpoch
         ) {
-          activation.cleared = true;
+          // Only mark `activation.cleared` for post-ACK clears; pre-ACK clears are absorbed
+          // without poisoning a subsequent matched `paused/secure-input-suppressed` ACK.
+          if (activation.acceptedAck === true) {
+            activation.cleared = true;
+          }
+          activation.securePausedAfterAck = false;
+          this.pauseOrigin = 'none';
+          this.pausedCaptureEpoch = undefined;
+          this.applicationAnchor = undefined;
           return;
         }
         if (
           message.state === 'running' &&
-          (message.requestId === 'desktop' ||
-            (message.requestId === 'secure-input' &&
-              message.reason === 'secure-input-cleared' &&
-              this.reason === 'secure-input-suppressed')) &&
+          message.requestId === 'desktop' &&
+          this.isDesktopUnlockReason(message.reason) &&
           this.state === 'paused' &&
+          this.pauseOrigin === 'transient-desktop' &&
           !this.userPaused &&
-          !this.controlBusy
+          this.pausedCaptureEpoch !== undefined &&
+          message.stamp.captureEpoch > this.pausedCaptureEpoch &&
+          activation &&
+          activation.child === this.process &&
+          activation.epoch === this.controlEpoch
         ) {
+          // Absorb a racing auto-unlock emitted before the helper reads our in-flight
+          // `resume` control command; keep dispatch gated until the matched `resume` ACK.
+          this.pauseOrigin = 'none';
+          this.pausedCaptureEpoch = undefined;
+          this.applicationAnchor = undefined;
+          return;
+        }
+        const activationPending = activation !== undefined && activation.child === this.process;
+        const canResumeSecureInput =
+          message.state === 'running' &&
+          this.state === 'paused' &&
+          this.pauseOrigin === 'secure-input' &&
+          message.requestId === 'secure-input' &&
+          message.reason === 'secure-input-cleared' &&
+          this.reason === 'secure-input-suppressed' &&
+          !this.userPaused &&
+          !this.controlBusy &&
+          !activationPending;
+        const canResumeTransientDesktop =
+          message.state === 'running' &&
+          this.state === 'paused' &&
+          this.pauseOrigin === 'transient-desktop' &&
+          message.requestId === 'desktop' &&
+          this.isDesktopUnlockReason(message.reason) &&
+          this.pausedCaptureEpoch !== undefined &&
+          message.stamp.captureEpoch > this.pausedCaptureEpoch &&
+          !this.userPaused &&
+          !this.controlBusy &&
+          !activationPending;
+        if (canResumeSecureInput || canResumeTransientDesktop) {
           this.dispatchEnabled = true;
           this.state = 'running';
           this.reason = '';
+          this.pauseOrigin = 'none';
+          this.pausedCaptureEpoch = undefined;
+          this.applicationAnchor = undefined;
           const resumedReason =
             message.reason === 'secure-input-cleared' || message.reason === 'desktop-unlocked'
               ? message.reason
@@ -1090,6 +1331,8 @@ export class CollectorSupervisor {
       this.dispatchEnabled = false;
       this.state = 'paused';
       this.reason = reason;
+      this.pauseOrigin = 'read-recovery';
+      this.pausedCaptureEpoch = stamp.captureEpoch;
       this.readRecovery = { stamp: structuredClone(stamp), controlEpoch: this.controlEpoch };
       this.logLifecycle('read-recovery', { state: message.state, reason });
       return;
@@ -1112,6 +1355,8 @@ export class CollectorSupervisor {
       this.dispatchEnabled = true;
       this.state = 'running';
       this.reason = '';
+      this.pauseOrigin = 'none';
+      this.pausedCaptureEpoch = undefined;
       this.logLifecycle('read-recovery', { state: message.state, reason });
       return;
     }
@@ -1132,7 +1377,11 @@ export class CollectorSupervisor {
       this.readRecovery = undefined;
       this.dispatchEnabled = false;
       this.state = 'paused';
-      if (!this.userPaused) this.reason = reason;
+      if (!this.userPaused) {
+        this.reason = reason;
+        this.pauseOrigin = 'latched-fault';
+      }
+      this.pausedCaptureEpoch = stamp.captureEpoch;
       this.logLifecycle('read-recovery', { state: message.state, reason });
       return;
     }
@@ -1183,6 +1432,7 @@ export class CollectorSupervisor {
     message: WireMessage & { requestId: string },
     expected: WireMessage['type'],
     timeoutMs = this.timeout,
+    command?: 'start' | 'pause' | 'resume' | 'stop' | 'heartbeat',
   ): Promise<WireMessage> {
     const child = this.process;
     if (!child?.stdin || child.stdin.destroyed) {
@@ -1200,6 +1450,7 @@ export class CollectorSupervisor {
     return new Promise((resolve, reject) => {
       const pending: PendingReply = {
         expected,
+        ...(command ? { command } : {}),
         resolve,
         reject,
         timer: setTimeout(() => {
@@ -1248,6 +1499,7 @@ export class CollectorSupervisor {
       },
       'state',
       timeoutMs,
+      command,
     );
     if (response.type !== 'state') throw new Error('wrong-control-response');
     return response;
@@ -1261,9 +1513,19 @@ export class CollectorSupervisor {
     const epoch = ++this.controlEpoch;
     const current = () => this.process === child && this.controlEpoch === epoch && !this.stopping;
     if (this.activation) this.activation.cleared = false;
+    const priorPauseOrigin = this.pauseOrigin;
+    const priorPausedCaptureEpoch = this.pausedCaptureEpoch;
+    this.pauseRace =
+      this.state === 'running' && priorPauseOrigin === 'none'
+        ? { epoch, origin: 'none', pausedCaptureEpoch: undefined }
+        : this.state === 'paused' &&
+            (priorPauseOrigin === 'transient-desktop' || priorPauseOrigin === 'secure-input')
+          ? { epoch, origin: priorPauseOrigin, pausedCaptureEpoch: priorPausedCaptureEpoch }
+          : undefined;
     this.readRecovery = undefined;
     this.dispatchEnabled = false;
     this.userPaused = true;
+    this.pauseOrigin = 'owner';
     this.generation++;
     this.controlBusy = true;
     this.pauseEpoch = epoch;
@@ -1281,6 +1543,7 @@ export class CollectorSupervisor {
       if (current()) this.fail('pause-failed');
       throw new Error('pause-failed');
     } finally {
+      if (this.pauseRace?.epoch === epoch) this.pauseRace = undefined;
       if (this.pauseEpoch === epoch) this.pauseEpoch = undefined;
       if (this.controlEpoch === epoch) this.controlBusy = false;
     }
@@ -1296,25 +1559,26 @@ export class CollectorSupervisor {
     this.readRecovery = undefined;
     this.dispatchEnabled = false;
     this.controlBusy = true;
-    const activation = { child, epoch, cleared: false };
+    const activation: NonNullable<CollectorSupervisor['activation']> = { child, epoch, cleared: false };
     this.activation = activation;
     try {
       const response = await this.command('resume');
       if (!current()) throw new Error('resume-cancelled');
       const suppressed = response.state === 'paused' && response.reason === 'secure-input-suppressed';
       if (response.state !== 'running' && !suppressed) throw new Error('resume-rejected');
-      const blocked =
-        (suppressed || (this.state === 'paused' && this.reason === 'secure-input-suppressed')) &&
-        !activation.cleared;
+      const blocked = (suppressed || activation.securePausedAfterAck === true) && !activation.cleared;
       this.dispatchEnabled = !blocked;
       this.userPaused = false;
       this.state = blocked ? 'paused' : 'running';
       this.reason = blocked ? 'secure-input-suppressed' : '';
+      this.pauseOrigin = blocked ? 'secure-input' : 'none';
+      this.pausedCaptureEpoch = blocked ? this.currentStamp?.captureEpoch : undefined;
       return this.status();
     } catch {
       if (current()) {
         this.dispatchEnabled = false;
         this.userPaused = true;
+        this.pauseOrigin = 'owner';
       }
       throw new Error('resume-failed');
     } finally {
@@ -1332,6 +1596,9 @@ export class CollectorSupervisor {
     if (this.activation) this.activation.cleared = false;
     this.readRecovery = undefined;
     this.dispatchEnabled = false;
+    this.pauseOrigin = 'none';
+    this.pausedCaptureEpoch = undefined;
+    this.pauseRace = undefined;
     this.generation++;
     this.controlEpoch++;
     this.reason = reason;
@@ -1497,6 +1764,9 @@ export class CollectorSupervisor {
     if (this.state === 'stopped') {
       this.reason = '';
       this.userPaused = false;
+      this.pauseOrigin = 'none';
+      this.pausedCaptureEpoch = undefined;
+      this.pauseRace = undefined;
       this.controlBusy = false;
       this.clearOpaqueCandidates();
     }

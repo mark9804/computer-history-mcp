@@ -60,6 +60,7 @@ public struct DesktopBoundaryLatch {
     public init() {}
     public mutating func block() { isLatched = true }
     public mutating func resetForUserAction() { isLatched = false }
+    public mutating func resetAfterVerifiedUnlock() { isLatched = false }
     public mutating func observe(_ value: DesktopAssessment) -> DesktopStatus {
         // Also latch when sessionAvailable is false to prevent 4Hz SkyLight polling
         // if WindowServer crashes while the collector stays alive (an extreme edge

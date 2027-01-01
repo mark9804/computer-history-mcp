@@ -270,9 +270,10 @@ public final class CollectorEngine {
                 secureInputDetected(request); return
             }
             guard desktop == .unlocked, status.accessibility else {
-                let requiresResume = policy?.inputActivity == true || policy?.inputText == true
-                lifecycle = .paused(requiresResume ? .latched(primaryReason: nil) : .transientDesktop(primaryReason: nil))
-                stateMessage(request, desktop != .unlocked ? environment.desktopReason : "permission-denied"); return
+                lifecycle = .paused(.latched(primaryReason: nil))
+                let isPermissionDenied =
+                    !status.accessibility && (desktop == .unlocked || environment.desktopReason == "secure-input-indicated")
+                stateMessage(request, isPermissionDenied ? "permission-denied" : environment.desktopReason); return
             }
             if let policy, policy.inputActivity == true {
                 guard environment.beginInputActivity(policy: policy) else {
@@ -283,12 +284,13 @@ public final class CollectorEngine {
                     }
                     environment.endInputActivity()
                     lifecycle = .paused(.latched(primaryReason: nil))
+                    if reason == "permission-denied" ||
+                       (reason == "desktop-unavailable" && environment.desktopReason == "secure-input-indicated") {
+                        stateMessage(request, "permission-denied"); return
+                    }
                     if reason == "desktop-unavailable" {
                         desktop = environment.desktopReason == "screen-locked" ? .locked : .unknown
                         stateMessage(request, environment.desktopReason); return
-                    }
-                    if reason == "permission-denied" {
-                        stateMessage(request, "permission-denied"); return
                     }
                     stateMessage(request, reason); return
                 }
@@ -412,13 +414,18 @@ public final class CollectorEngine {
             return
         }
 
-        if lifecycle.isSecureInputPaused, (policy?.inputActivity == true || policy?.inputText == true), !environment.inputMonitoringGranted() {
+        if (lifecycle.isSecureInputPaused || (lifecycle.isTransientDesktopPaused && newStatus == .unlocked && accessibility)),
+           (policy?.inputActivity == true || policy?.inputText == true),
+           !environment.inputMonitoringGranted() {
             lifecycle = .paused(.latched(primaryReason: nil))
             boundary("policy-boundary")
             stateMessage("input", "input-monitoring-required"); return
         }
         if environment.secureInputBlocked && accessibility {
-            secureInputDetected(); return
+            if !lifecycle.isTransientDesktopPaused {
+                secureInputDetected()
+            }
+            return
         }
         if lifecycle.isSecureInputPaused, secureInputTimeoutReapStartedMs != nil, newStatus == .unlocked, accessibility {
             if !resolveSecureInputTimeoutReap() { return }
@@ -426,38 +433,73 @@ public final class CollectorEngine {
         if lifecycle.isSecureInputPaused && !environment.readyForRead(), newStatus == .unlocked, accessibility { return }
 
         if newStatus != .unlocked || !accessibility {
+            let isPermissionLoss = !accessibility && (newStatus == .unlocked || environment.desktopReason == "secure-input-indicated")
             let wasSecure = lifecycle.isSecureInputPaused
+            let wasTransientDesktop = lifecycle.isTransientDesktopPaused
             let wasRunning = lifecycle.isRunning
-            let requiresResume = wasSecure || policy?.inputActivity == true || policy?.inputText == true
-            if wasSecure {
-                lifecycle = .paused(.latched(primaryReason: nil))
-            } else if wasRunning {
-                lifecycle = .paused(requiresResume ? .latched(primaryReason: nil) : .transientDesktop(primaryReason: nil))
+            let workerPendingCleanup = !environment.readyForRead() || secureInputTimeoutReapStartedMs != nil
+            if isPermissionLoss || workerPendingCleanup {
+                let latchedReason = isPermissionLoss ? "permission-denied" : "worker-exit-unconfirmed"
+                if wasSecure || wasTransientDesktop || wasRunning {
+                    lifecycle = .paused(.latched(primaryReason: nil))
+                    boundary("desktop-unavailable")
+                    stateMessage("desktop", latchedReason)
+                } else if changed {
+                    boundary("desktop-unavailable")
+                    stateMessage("desktop", latchedReason)
+                }
+            } else {
+                let upgradeLockReason = wasTransientDesktop && newStatus == .locked && lifecycle.pauseMode?.primaryReason == "desktop-lock-transition"
+                let preserveTimeoutGap = (wasSecure || wasTransientDesktop) && pendingSecureInputTimeoutGap
+                if wasSecure || wasRunning || upgradeLockReason {
+                    lifecycle = .paused(.transientDesktop(primaryReason: nil))
+                }
+                if wasSecure || changed || wasRunning || upgradeLockReason {
+                    boundary("desktop-unavailable")
+                    if preserveTimeoutGap {
+                        pendingSecureInputTimeoutGap = true
+                    }
+                    stateMessage("desktop", environment.desktopReason)
+                }
             }
-            if wasSecure || changed || wasRunning {
-                boundary("desktop-unavailable")
-                stateMessage("desktop", newStatus != .unlocked ? environment.desktopReason : "permission-denied")
-            }
-        } else if lifecycle.isSecureInputPaused && clock.monotonicMs < leaseUntil && environment.readyForRead() {
+        } else if lifecycle.isTransientDesktopPaused && !environment.readyForRead() {
+            lifecycle = .paused(.latched(primaryReason: nil))
+            boundary("policy-boundary")
+            stateMessage("desktop", "worker-exit-unconfirmed")
+        } else if (lifecycle.isSecureInputPaused || lifecycle.isTransientDesktopPaused) && clock.monotonicMs < leaseUntil && environment.readyForRead() {
+            let resumingSecureInput = lifecycle.isSecureInputPaused
             if let policy, policy.inputActivity == true, !inputListenerActive {
                 guard environment.beginInputActivity(policy: policy) else {
-                    guard !shouldExit, lifecycle.isSecureInputPaused else { return }
+                    guard !shouldExit, (resumingSecureInput ? lifecycle.isSecureInputPaused : lifecycle.isTransientDesktopPaused) else { return }
                     guard clock.monotonicMs < leaseUntil else { stop("lease-expired", requestId: "lease"); return }
                     let reason = environment.inputActivityReason
                     if reason == "secure-input-active" { return }
-                    if reason == "desktop-unavailable" || reason == "permission-denied" {
-                        if reason == "desktop-unavailable" {
-                            desktop = environment.desktopReason == "screen-locked" ? .locked : .unknown
-                        }
+                    if reason == "permission-denied" ||
+                       (reason == "desktop-unavailable" && environment.desktopReason == "secure-input-indicated") {
                         lifecycle = .paused(.latched(primaryReason: nil))
                         boundary("desktop-unavailable")
-                        stateMessage("desktop", reason == "desktop-unavailable" ? environment.desktopReason : "permission-denied")
+                        stateMessage("desktop", "permission-denied")
+                        return
+                    }
+                    if reason == "desktop-unavailable" {
+                        desktop = environment.desktopReason == "screen-locked" ? .locked : .unknown
+                        let upgradeLockReason = !resumingSecureInput && desktop == .locked && lifecycle.pauseMode?.primaryReason == "desktop-lock-transition"
+                        let preservedPrimary = (resumingSecureInput || upgradeLockReason) ? nil : lifecycle.pauseMode?.primaryReason
+                        let preserveTimeoutGap = pendingSecureInputTimeoutGap
+                        lifecycle = .paused(.transientDesktop(primaryReason: preservedPrimary))
+                        boundary("desktop-unavailable")
+                        if preserveTimeoutGap {
+                            pendingSecureInputTimeoutGap = true
+                        }
+                        if resumingSecureInput || upgradeLockReason {
+                            stateMessage("desktop", environment.desktopReason)
+                        }
                         return
                     }
                     inputActivityUnavailable(reason)
                     return
                 }
-                guard !shouldExit, lifecycle.isSecureInputPaused else {
+                guard !shouldExit, (resumingSecureInput ? lifecycle.isSecureInputPaused : lifecycle.isTransientDesktopPaused) else {
                     environment.endInputActivity()
                     return
                 }
@@ -469,20 +511,25 @@ public final class CollectorEngine {
                 inputListenerActive = true
             }
             let emitTimeoutGap = pendingSecureInputTimeoutGap
-            // Retire completed before this fresh result; drop all pre/end-of-interval
+            // Retire/cancel completed before this fresh result; drop all pre-boundary
             // buckets, dedup baselines and timestamp fences before the new read.
             boundary("not-observed", endInput: false)
             inputSessionEstablished = false
             noteUserInteraction()
             lifecycle = .running; schedule()
-            stateMessage("secure-input", "secure-input-cleared")
-            if emitTimeoutGap {
-                gap("timeout", diagnostic: ReadDiagnostic(code: .readDeadline))
+            if resumingSecureInput {
+                stateMessage("secure-input", "secure-input-cleared")
+                if emitTimeoutGap {
+                    gap("timeout", diagnostic: ReadDiagnostic(code: .readDeadline))
+                }
+                CollectorDebugTrace.record("collector-secure-input", flags: ["blocked": false])
+            } else {
+                stateMessage("desktop", "desktop-unlocked")
+                if emitTimeoutGap {
+                    gap("timeout", diagnostic: ReadDiagnostic(code: .readDeadline))
+                }
+                CollectorDebugTrace.record("collector-desktop-unlocked")
             }
-            CollectorDebugTrace.record("collector-secure-input", flags: ["blocked": false])
-        } else if case .paused(.transientDesktop) = lifecycle, policy?.inputActivity != true && policy?.inputText != true {
-            boundary("not-observed"); noteUserInteraction(); lifecycle = .running; schedule()
-            stateMessage("desktop", "desktop-unlocked")
         }
     }
 

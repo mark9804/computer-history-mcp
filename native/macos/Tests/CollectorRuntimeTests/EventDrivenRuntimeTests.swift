@@ -1568,4 +1568,305 @@ final class EventDrivenRuntimeTests: XCTestCase {
             XCTAssertEqual(env.inputActivityReason, "desktop-unavailable")
         }
     }
+
+    func testLatchedDesktopLockStaysIdleDuringDarkWakeAndAutoRecoversOnVerifiedUnlock() {
+        final class FakeClock: CollectorClock {
+            var monotonicMs: Int64 = 1_000
+            var unixMs: Int64 = 10_000
+        }
+        let unlocked = DesktopValidationSnapshot(
+            assessment: DesktopAssessment(
+                sessionAvailable: true,
+                onConsole: true,
+                loginDone: true,
+                screenLocked: false
+            ),
+            accessibilityTrusted: true
+        )
+        let locked = DesktopValidationSnapshot(
+            assessment: DesktopAssessment(
+                sessionAvailable: true,
+                onConsole: true,
+                loginDone: true,
+                screenLocked: true
+            ),
+            accessibilityTrusted: false
+        )
+
+        let nextSnapshot = Mutex(unlocked)
+        let probeStarted = DispatchSemaphore(value: 0)
+        let probeRelease = DispatchSemaphore(value: 0)
+        let blockNextProbe = Mutex(false)
+        let clock = FakeClock()
+        let worker = WorkerManager(executable: "/usr/bin/true", fixture: false, scenario: "allowed", eventQueue: nil, clock: clock)
+        let env = NativeEnvironment(
+            fixture: false,
+            scenario: "allowed",
+            worker: worker,
+            clock: clock,
+            desktopProbeRunner: { _ in
+                let shouldBlock = blockNextProbe.withLock { flag -> Bool in
+                    let current = flag
+                    flag = false
+                    return current
+                }
+                if shouldBlock {
+                    probeStarted.signal()
+                    _ = probeRelease.wait(timeout: .now() + .seconds(2))
+                }
+                return nextSnapshot.withLock { $0 }
+            },
+            secureInputProvider: { false }
+        )
+        defer { env.endMonitoring() }
+
+        var events: [(DesktopStatus, Bool, String)] = []
+        var wakeups = 0
+        env.desktopEvent = { [weak env] status, ax in events.append((status, ax, env?.desktopReason ?? "")) }
+        env.onWakeup = { wakeups += 1 }
+
+        func drainUntilWakeups(_ target: Int) {
+            let deadline = Date().addingTimeInterval(2.0)
+            while wakeups < target && Date() < deadline {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+            }
+            XCTAssertGreaterThanOrEqual(wakeups, target)
+        }
+
+        _ = env.beginMonitoring()
+
+        // 1. Lock signal latches boundary and halts periodic patrol to 0 Hz.
+        nextSnapshot.withLock { $0 = locked }
+        clock.monotonicMs = 1_000
+        env.noteDesktopLockBoundary(reason: "screen-locked", status: .locked, phase: 4)
+        XCTAssertEqual(events.last?.0, .locked)
+        XCTAssertEqual(events.last?.2, "screen-locked")
+        XCTAssertNil(env.nextWakeDeadlineMs, "Latched screen lock must halt periodic patrol")
+
+        // 2. DarkWake signal while still locked OR non-latching `.unknown` (console-unavailable /
+        //    lock-state-unavailable) runs bounded verification without unlatching and returns to 0 Hz.
+        let consoleUnavailable = DesktopValidationSnapshot(
+            assessment: DesktopAssessment(
+                sessionAvailable: true,
+                onConsole: false,
+                loginDone: true,
+                screenLocked: false
+            ),
+            accessibilityTrusted: false
+        )
+        let lockStateUnavailable = DesktopValidationSnapshot(
+            assessment: DesktopAssessment(
+                sessionAvailable: true,
+                onConsole: true,
+                loginDone: true,
+                screenLocked: nil
+            ),
+            accessibilityTrusted: false
+        )
+        for (idx, darkSnapshot) in [locked, consoleUnavailable, lockStateUnavailable].enumerated() {
+            let baseMs = Int64(1_000 + idx * 10_000)
+            nextSnapshot.withLock { $0 = darkSnapshot }
+            clock.monotonicMs = baseMs
+            let wakeupsBeforeDarkWake = wakeups
+            env.noteDesktopWakeOrUnlockSignal(phase: 10)
+            XCTAssertEqual(env.nextWakeDeadlineMs, baseMs)
+            let eventsBeforeDarkWake = events.count
+            env.poll()
+            drainUntilWakeups(wakeupsBeforeDarkWake + 2)
+            XCTAssertEqual(events.count, eventsBeforeDarkWake, "DarkWake non-unlocked probe must not unlatch or spam desktopEvent")
+            // Advance past the 5s verification window so bounded probing terminates back to 0 Hz.
+            clock.monotonicMs = baseMs + NativeEnvironment.unlockVerificationWindowMs
+            env.poll()
+            XCTAssertNil(env.nextWakeDeadlineMs, "Expired DarkWake verification window must return to 0 Hz")
+        }
+
+        // 3. Re-lock arriving while an unlock-verification probe is in flight drops the stale unlocked completion.
+        nextSnapshot.withLock { $0 = unlocked }
+        blockNextProbe.withLock { $0 = true }
+        clock.monotonicMs = 40_000
+        env.noteDesktopWakeOrUnlockSignal(phase: 13)
+        env.poll()
+        XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+
+        let wakeupsBeforeRelock = wakeups
+        let eventsBeforeRelock = events.count
+        env.noteDesktopLockBoundary(reason: "screen-locked", status: .locked, phase: 4)
+        XCTAssertEqual(events.count, eventsBeforeRelock + 1)
+        XCTAssertEqual(events.last?.0, .locked)
+        probeRelease.signal()
+        drainUntilWakeups(wakeupsBeforeRelock + 2)
+        XCTAssertEqual(events.count, eventsBeforeRelock + 1, "Stale unlocked probe must never override a newer lock boundary")
+        XCTAssertNil(env.nextWakeDeadlineMs)
+
+        // 4. In-flight unlock probe launched before the 5s cutoff is preserved even if an
+        //    intervening `poll()` runs at `>= deadline` before the probe completes.
+        nextSnapshot.withLock { $0 = unlocked }
+        blockNextProbe.withLock { $0 = true }
+        clock.monotonicMs = 50_000
+        env.noteDesktopWakeOrUnlockSignal(phase: 13)
+        XCTAssertEqual(env.nextWakeDeadlineMs, 50_000)
+        clock.monotonicMs = 50_000 + NativeEnvironment.unlockVerificationWindowMs - 50
+        env.poll()
+        XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+
+        // Intervening heartbeat/step poll past deadline must NOT drop the in-flight probe.
+        clock.monotonicMs = 50_000 + NativeEnvironment.unlockVerificationWindowMs + 10
+        env.poll()
+        let wakeupsBeforeUnlock = wakeups
+        probeRelease.signal()
+        drainUntilWakeups(wakeupsBeforeUnlock + 1)
+        XCTAssertEqual(events.last?.0, .unlocked)
+        XCTAssertEqual(events.last?.1, true)
+        XCTAssertEqual(env.nextWakeDeadlineMs, clock.monotonicMs + 250, "Verified unlock must restore normal 250ms desktop patrol")
+
+        // 5. Fast lock->unlock where Probe #1 started while unlatched, observed screen-locked
+        //    on the background queue, and `noteDesktopWakeOrUnlockSignal` arrived on main before
+        //    Probe #1 completed must still fail-closed on Probe #1 AND arm bounded unlock verification
+        //    so Probe #2 auto-recovers instead of stranding at 0 Hz.
+        let probe1Snapshot = Mutex(locked)
+        var probeCalls = 0
+        let probeCallsLock = Mutex(0)
+        let probe1Started = DispatchSemaphore(value: 0)
+        let probe1Release = DispatchSemaphore(value: 0)
+        let fastClock = FakeClock()
+        fastClock.monotonicMs = 10_000
+        let fastWorker = WorkerManager(executable: "/usr/bin/true", fixture: false, scenario: "allowed", eventQueue: nil, clock: fastClock)
+        let fastEnv = NativeEnvironment(
+            fixture: false,
+            scenario: "allowed",
+            worker: fastWorker,
+            clock: fastClock,
+            desktopProbeRunner: { _ in
+                let call = probeCallsLock.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if call == 1 {
+                    return unlocked
+                }
+                if call == 2 {
+                    // Background Probe #1 captures `.locked`, then waits while main receives unlock.
+                    let snap = probe1Snapshot.withLock { $0 }
+                    probe1Started.signal()
+                    _ = probe1Release.wait(timeout: .now() + .seconds(2))
+                    return snap
+                }
+                return unlocked
+            },
+            secureInputProvider: { false }
+        )
+        defer { fastEnv.endMonitoring() }
+
+        var fastEvents: [(DesktopStatus, Bool, String)] = []
+        var fastWakeups = 0
+        fastEnv.desktopEvent = { [weak fastEnv] status, ax in
+            fastEvents.append((status, ax, fastEnv?.desktopReason ?? ""))
+        }
+        fastEnv.onWakeup = { fastWakeups += 1 }
+
+        func drainFastWakeups(_ target: Int) {
+            let deadline = Date().addingTimeInterval(2.0)
+            while fastWakeups < target && Date() < deadline {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+            }
+            XCTAssertGreaterThanOrEqual(fastWakeups, target)
+        }
+
+        let initial = fastEnv.beginMonitoring()
+        XCTAssertEqual(initial.desktop, .unlocked)
+        XCTAssertTrue(initial.accessibility)
+
+        // Launch Probe #1 while unlatched; it reads `.locked` on background queue and blocks.
+        fastClock.monotonicMs = 10_250
+        fastEnv.poll()
+        XCTAssertEqual(probe1Started.wait(timeout: .now() + .seconds(2)), .success)
+
+        // User unlocks quickly before Probe #1 returns to main (`boundary.isLatched` is still false).
+        fastClock.monotonicMs = 10_350
+        fastEnv.noteDesktopWakeOrUnlockSignal(phase: 13)
+
+        // Release Probe #1: must fail-closed with `.locked`, AND immediately arm unlock verification.
+        let wakeupsBeforeProbe1Done = fastWakeups
+        fastClock.monotonicMs = 10_450
+        probe1Release.signal()
+        drainFastWakeups(wakeupsBeforeProbe1Done + 1)
+        XCTAssertEqual(fastEvents.last?.0, .locked)
+        XCTAssertEqual(fastEvents.last?.2, "screen-locked")
+        XCTAssertEqual(fastEnv.nextWakeDeadlineMs, 10_450, "Pending wake signal during in-flight lock probe must arm immediate verification")
+
+        // Next poll runs Probe #2, verifies `.unlocked`, clears latch, and restores 250ms patrol.
+        let wakeupsBeforeProbe2 = fastWakeups
+        fastEnv.poll()
+        drainFastWakeups(wakeupsBeforeProbe2 + 1)
+        probeCalls = probeCallsLock.withLock { $0 }
+        XCTAssertGreaterThanOrEqual(probeCalls, 3)
+        XCTAssertEqual(fastEvents.last?.0, .unlocked)
+        XCTAssertEqual(fastEvents.last?.1, true)
+        XCTAssertEqual(fastEnv.nextWakeDeadlineMs, 10_450 + 250)
+
+        // 6. Scenario A (slow wake probe spans screenIsUnlocked near/past 5s deadline) and
+        //    Scenario B (pre-lock patrol probe completes after lock + screenIsUnlocked near/past 5s):
+        //    neither stale in-flight probe may swallow the newer unlock signal or strand capture at 0 Hz.
+        // Scenario A:
+        nextSnapshot.withLock { $0 = locked }
+        clock.monotonicMs = 70_000
+        env.noteDesktopLockBoundary(reason: "screen-locked", status: .locked, phase: 4)
+        XCTAssertNil(env.nextWakeDeadlineMs)
+
+        blockNextProbe.withLock { $0 = true }
+        env.noteDesktopWakeOrUnlockSignal(phase: 10) // didWake arms window [70_000, 75_000)
+        env.poll()
+        XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+
+        // User unlocks via Touch ID while the slow didWake probe is still blocked holding `.locked`.
+        clock.monotonicMs = 70_200
+        env.noteDesktopWakeOrUnlockSignal(phase: 13) // screenIsUnlocked (seq advances past Probe #1)
+
+        // Slow Probe #1 finally finishes near the deadline with stale `.locked`;
+        // nextCheck must arm immediately at `now` instead of clearing the verification window.
+        clock.monotonicMs = 75_000
+        let wakeupsBeforeSlowWakeDone = wakeups
+        let eventsBeforeSlowWakeDone = events.count
+        probeRelease.signal()
+        drainUntilWakeups(wakeupsBeforeSlowWakeDone + 1)
+        XCTAssertEqual(events.count, eventsBeforeSlowWakeDone, "Stale locked wake probe must not unlatch")
+        XCTAssertEqual(env.nextWakeDeadlineMs, 75_000, "Newer screenIsUnlocked must refresh verification immediately")
+
+        nextSnapshot.withLock { $0 = unlocked }
+        let wakeupsBeforeScenarioARecover = wakeups
+        env.poll()
+        drainUntilWakeups(wakeupsBeforeScenarioARecover + 1)
+        XCTAssertEqual(events.last?.0, .unlocked)
+        XCTAssertEqual(events.last?.1, true)
+        XCTAssertEqual(env.nextWakeDeadlineMs, 75_000 + 250)
+
+        // Scenario B: unlatched patrol probe starts, then lock + fast unlock arrive while it is in flight,
+        // and the stale pre-lock probe completes past the initial 5s cutoff.
+        nextSnapshot.withLock { $0 = unlocked }
+        blockNextProbe.withLock { $0 = true }
+        clock.monotonicMs = 90_000
+        env.poll()
+        XCTAssertEqual(probeStarted.wait(timeout: .now() + .seconds(2)), .success)
+
+        clock.monotonicMs = 90_050
+        env.noteDesktopLockBoundary(reason: "screen-locked", status: .locked, phase: 4)
+        clock.monotonicMs = 90_100
+        env.noteDesktopWakeOrUnlockSignal(phase: 13) // arms [90_100, 95_100)
+
+        // Pre-lock stale probe completes past 95_100 (`observationNegativeEpoch != negativeBoundaryEpoch`).
+        clock.monotonicMs = 95_150
+        let wakeupsBeforeStalePatrolDone = wakeups
+        let eventsBeforeStalePatrolDone = events.count
+        probeRelease.signal()
+        drainUntilWakeups(wakeupsBeforeStalePatrolDone + 1)
+        XCTAssertEqual(events.count, eventsBeforeStalePatrolDone, "Stale pre-lock probe must be dropped without unlatching")
+        XCTAssertEqual(env.nextWakeDeadlineMs, 95_150, "Stale pre-lock probe must preserve newer unlock signal immediately")
+
+        let wakeupsBeforeScenarioBRecover = wakeups
+        env.poll()
+        drainUntilWakeups(wakeupsBeforeScenarioBRecover + 1)
+        XCTAssertEqual(events.last?.0, .unlocked)
+        XCTAssertEqual(events.last?.1, true)
+        XCTAssertEqual(env.nextWakeDeadlineMs, 95_150 + 250)
+    }
 }

@@ -25,7 +25,7 @@ import { CollectorDebugLog } from '../../src/host/collectors/debug-log.ts';
 import type { DebugLogEntry } from '../../src/shared/ipc-types.ts';
 
 const policy: CapturePolicy = { enabled: true, allowedApplicationIds: [target.applicationId], maxTextCodeUnits: 4096, maxPending: 4, debounceMs: 10, maxWaitMs: 30, readTimeoutMs: 50 };
-async function setup(t: TestContext, options: {debugTrace?:boolean;onObservation?:(m:Observation,valid:()=>boolean)=>Promise<void>;wrongAck?:boolean;noHello?:boolean;unconfirmedExit?:boolean;exitOnStop?:boolean;allowFixture?:boolean;visibleCapability?:Capability['support']|false;visibleDirection?:Capability['direction'];multiSource?:boolean;diagnostics?:boolean;blockedCommand?:Control['command'];startReason?:string;pauseRunning?:boolean;pauseAfterCommand?:'start'|'resume';terminalAfterStartReply?:boolean;secureClearAfterCommand?:'start'|'resume';secureBlockAfterCommand?:'start'|'resume'; recoveryInStartBatch?: 'waiting' | 'resumed'; requestTimeoutMs?: number | null; leaseDurationMs?: number | null} = {}) {
+async function setup(t: TestContext, options: {debugTrace?:boolean;onObservation?:(m:Observation,valid:()=>boolean)=>Promise<void>;wrongAck?:boolean;noHello?:boolean;unconfirmedExit?:boolean;exitOnStop?:boolean;allowFixture?:boolean;visibleCapability?:Capability['support']|false;visibleDirection?:Capability['direction'];multiSource?:boolean;diagnostics?:boolean;blockedCommand?:Control['command'];startReason?:string;pauseRunning?:boolean;pauseAfterCommand?:'start'|'resume';terminalAfterStartReply?:boolean;secureClearAfterCommand?:'start'|'resume';secureBlockAfterCommand?:'start'|'resume'; recoveryInStartBatch?: 'waiting' | 'resumed'; heartbeatPauseReason?: string; requestTimeoutMs?: number | null; leaseDurationMs?: number | null} = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'dsh-supervisor-')));
   t.after(async () => { assert.ok(dir.startsWith(join(await realpath(tmpdir()), 'dsh-supervisor-'))); await rm(dir, { recursive: true, force: true }); });
   const binary = join(dir, 'fake-helper'); const content = 'synthetic managed process fixture'; await writeFile(binary, content, { mode: 0o700 }); await chmod(binary, 0o700);
@@ -46,8 +46,9 @@ async function setup(t: TestContext, options: {debugTrace?:boolean;onObservation
         if (message.command === 'start'||message.command==='resume') { state='running'; stamp={...stamp,captureEpoch:stamp.captureEpoch+1}; }
         if (message.command === 'start' && options.startReason || message.command === options.secureClearAfterCommand) state='paused';
         if (message.command === 'pause') { state=options.pauseRunning?'running':'paused'; stamp={...stamp,captureEpoch:stamp.captureEpoch+1}; }
+        if (message.command === 'heartbeat' && options.heartbeatPauseReason) { state='paused'; stamp={...stamp,captureEpoch:stamp.captureEpoch+1}; }
         if (message.command === 'stop') state='stopped';
-        const reply: WireMessage = {protocolVersion:1,type:'state',requestId:message.requestId,instanceId:instance,state,stamp:{...stamp},reason:message.command===options.secureClearAfterCommand?'secure-input-suppressed':message.command==='start'?options.startReason??'':message.command==='pause'&&!options.pauseRunning?'user-paused':'',...(options.diagnostics&&state==='running'?{captureDiagnostics:{axEnablement:'enabled' as const,axAttribute:'manual' as const,observer:'best-effort' as const}}:{})};
+        const reply: WireMessage = {protocolVersion:1,type:'state',requestId:message.requestId,instanceId:instance,state,stamp:{...stamp},reason:message.command==='heartbeat'&&options.heartbeatPauseReason?options.heartbeatPauseReason:message.command===options.secureClearAfterCommand?'secure-input-suppressed':message.command==='start'?options.startReason??'':message.command==='pause'&&!options.pauseRunning?'user-paused':'',...(options.diagnostics&&state==='running'?{captureDiagnostics:{axEnablement:'enabled' as const,axAttribute:'manual' as const,observer:'best-effort' as const}}:{})};
         if (message.command === options.blockedCommand) blockedReplies.push(reply);
         else if (message.command === 'start' && options.terminalAfterStartReply) {
           const last: WireMessage={protocolVersion:1,type:'state',requestId:'owner',instanceId:instance,state:'stopped',stamp:{...stamp,captureEpoch:stamp.captureEpoch+1},reason:'signal'};
@@ -124,7 +125,7 @@ async function setup(t: TestContext, options: {debugTrace?:boolean;onObservation
   t.after(()=>supervisor.stop());
   function context() { stamp={...stamp,focusGeneration:stamp.focusGeneration+1};send({...observation(),instanceId:instance,eventId:`${instance}:${++seq}`,seq,stamp:{...stamp},payload:{kind:'context.changed',reason:'focus'}}); }
   function text(extra:Partial<Observation>={}) { const m:Observation={...observation(),instanceId:instance,eventId:`${instance}:${++seq}`,seq,stamp:{...stamp},...extra}; send(m); return m; }
-  return {supervisor,accepted,context,text,send,commands,leases,spawnSpecs,stderr,debugLog,releaseReplies(){for(const reply of blockedReplies.splice(0))send(reply);},get blockedReplies(){return blockedReplies.length;},get terminated(){return terminated;},get instance(){return instance;},get stamp(){return {...stamp};},activity(extra:Partial<Observation>={}){const value={...activityObservation(++seq,{...stamp},instance),...extra};send(value);return value;}};
+  return {supervisor,accepted,context,text,send,commands,leases,spawnSpecs,stderr,debugLog,releaseReplies(transform?:(reply:WireMessage)=>WireMessage){for(const reply of blockedReplies.splice(0))send(transform?transform(reply):reply);},get blockedReplies(){return blockedReplies.length;},get terminated(){return terminated;},get instance(){return instance;},get stamp(){return {...stamp};},activity(extra:Partial<Observation>={}){const value={...activityObservation(++seq,{...stamp},instance),...extra};send(value);return value;}};
 }
 const turn = () => new Promise<void>(resolve=>setImmediate(resolve));
 
@@ -1233,4 +1234,897 @@ test('host admission gates vision.ocr surface snapshots by visualFallbackApplica
   const admittedSurfaces = h.accepted.filter((r) => r.payload.kind === 'surface.snapshot');
   assert.equal(admittedSurfaces.length, 1);
   assert.equal(admittedSurfaces[0]?.payload.kind === 'surface.snapshot' && admittedSurfaces[0].payload.source, 'vision.ocr');
+});
+
+test('transient desktop lock auto-resumes on desktop-unlocked even with inputText/inputActivity while rejecting forged resumes', async t => {
+  const inputPolicy: CapturePolicy = { ...policy, inputText: true, inputActivity: true };
+
+  // 1. Valid screen-locked -> desktop-unlocked with incremented captureEpoch resumes cleanly.
+  {
+    const h = await setup(t, { multiSource: true });
+    await h.supervisor.start(inputPolicy);
+    const lockedStamp = { ...h.stamp, captureEpoch: h.stamp.captureEpoch + 1 };
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: lockedStamp,
+      reason: 'screen-locked',
+    });
+    assert.equal(h.supervisor.status().state, 'paused');
+    assert.equal(h.supervisor.status().reason, 'screen-locked');
+
+    // Observations while paused must be dropped.
+    h.text({ stamp: lockedStamp });
+    await turn();
+    assert.equal(h.accepted.length, 0);
+
+    const unlockedStamp = { ...lockedStamp, captureEpoch: lockedStamp.captureEpoch + 1 };
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: unlockedStamp,
+      reason: 'desktop-unlocked',
+    });
+    assert.equal(h.supervisor.status().state, 'running');
+    assert.equal(h.supervisor.status().reason, '');
+
+    // Pre-lock epoch observations stay fenced; fresh post-unlock observations are admitted.
+    h.text({ stamp: lockedStamp });
+    const ctxStamp = { ...unlockedStamp, focusGeneration: unlockedStamp.focusGeneration + 1 };
+    h.text({ stamp: ctxStamp, payload: { kind: 'context.changed', reason: 'focus' } });
+    h.text({ stamp: ctxStamp });
+    await turn();
+    assert.equal(h.supervisor.status().accepted.text, 1);
+    assert.equal(h.terminated, 0);
+  }
+
+  // 2. Non-incremented captureEpoch on desktop-unlocked must fail closed.
+  {
+    const h = await setup(t, { multiSource: true });
+    await h.supervisor.start(inputPolicy);
+    const lockedStamp = { ...h.stamp, captureEpoch: h.stamp.captureEpoch + 1 };
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: lockedStamp,
+      reason: 'screen-locked',
+    });
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: lockedStamp,
+      reason: 'desktop-unlocked',
+    });
+    assert.equal(h.supervisor.status().state, 'failed');
+    assert.equal(h.supervisor.status().reason, 'unexpected-helper-response');
+  }
+
+  // 3. Owner pause, permission-denied, and input fault must NEVER be reopened by desktop-unlocked
+  //    (even if a secondary screen-locked notice arrives afterward).
+  for (const kind of ['owner', 'permission-denied', 'input-monitoring-disabled'] as const) {
+    const h = await setup(t, { multiSource: true });
+    await h.supervisor.start(inputPolicy);
+    let nextEpoch = h.stamp.captureEpoch + 1;
+    if (kind === 'owner') {
+      await h.supervisor.pause();
+    } else {
+      h.send({
+        protocolVersion: 1,
+        type: 'state',
+        requestId: kind === 'permission-denied' ? 'desktop' : 'input',
+        instanceId: h.instance,
+        state: 'paused',
+        stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+        reason: kind,
+      });
+    }
+    // Secondary lock notification must not downgrade latched/owner pause into transient-desktop.
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+      reason: 'screen-locked',
+    });
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+      reason: 'desktop-unlocked',
+    });
+    assert.equal(h.supervisor.status().state, 'failed', kind);
+    assert.equal(h.supervisor.status().reason, 'unexpected-helper-response', kind);
+  }
+
+  // 4. Racing owner resume() + helper unsolicited desktop-unlocked settles cleanly on the matched resume ACK.
+  {
+    const h = await setup(t, { multiSource: true, blockedCommand: 'resume' });
+    await h.supervisor.start(inputPolicy);
+    const lockedStamp = { ...h.stamp, captureEpoch: h.stamp.captureEpoch + 1 };
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: lockedStamp,
+      reason: 'screen-locked',
+    });
+    const resuming = h.supervisor.resume();
+    assert.equal(h.blockedReplies, 1);
+    const unlockedStamp = { ...lockedStamp, captureEpoch: lockedStamp.captureEpoch + 1 };
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: unlockedStamp,
+      reason: 'desktop-unlocked',
+    });
+    // Still gated until matched resume ACK (with higher captureEpoch than desktop-unlocked) completes.
+    h.text({ stamp: unlockedStamp });
+    await turn();
+    assert.equal(h.accepted.length, 0);
+    h.releaseReplies((reply) =>
+      reply.type === 'state'
+        ? { ...reply, stamp: { ...unlockedStamp, captureEpoch: unlockedStamp.captureEpoch + 1 } }
+        : reply,
+    );
+    const resumed = await resuming;
+    assert.equal(resumed.state, 'running');
+    assert.equal(resumed.reason, '');
+    assert.equal(h.terminated, 0);
+  }
+
+  // 5. Same-batch resume running ACK followed immediately by screen-locked clears prior owner pause,
+  //    allowing a later genuine desktop-unlocked to auto-resume cleanly.
+  {
+    const h = await setup(t, { multiSource: true, pauseAfterCommand: 'resume' });
+    await h.supervisor.start(inputPolicy);
+    await h.supervisor.pause();
+    await assert.rejects(h.supervisor.resume(), /resume-failed/);
+    assert.equal(h.supervisor.status().state, 'paused');
+    assert.equal(h.supervisor.status().reason, 'screen-locked');
+
+    const unlockedStamp = { ...h.stamp, captureEpoch: h.stamp.captureEpoch + 1 };
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: unlockedStamp,
+      reason: 'desktop-unlocked',
+    });
+    assert.equal(h.supervisor.status().state, 'running');
+    assert.equal(h.supervisor.status().reason, '');
+    assert.equal(h.terminated, 0);
+  }
+
+  // 6. Matched control reply (heartbeat) reporting paused/permission-denied from either running or
+  //    transient-desktop upgrades pauseOrigin to latched-fault so subsequent lock/unlock fails closed.
+  for (const preLocked of [false, true]) {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    try {
+      const h = await setup(t, {
+        multiSource: true,
+        heartbeatPauseReason: 'permission-denied',
+        requestTimeoutMs: 500,
+        leaseDurationMs: 1_500,
+      });
+      await h.supervisor.start(inputPolicy);
+      let nextEpoch = h.stamp.captureEpoch + 1;
+      if (preLocked) {
+        h.send({
+          protocolVersion: 1,
+          type: 'state',
+          requestId: 'desktop',
+          instanceId: h.instance,
+          state: 'paused',
+          stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+          reason: 'screen-locked',
+        });
+        assert.equal(h.supervisor.status().reason, 'screen-locked');
+      }
+      // Trigger the matched heartbeat control reply carrying `paused / permission-denied`.
+      t.mock.timers.tick(500);
+      await turn();
+      await turn();
+      assert.equal(h.supervisor.status().state, 'paused', `preLocked=${preLocked}`);
+      assert.equal(h.supervisor.status().reason, 'permission-denied', `preLocked=${preLocked}`);
+
+      const relockEpoch = Math.max(nextEpoch, h.stamp.captureEpoch + 1);
+      h.send({
+        protocolVersion: 1,
+        type: 'state',
+        requestId: 'desktop',
+        instanceId: h.instance,
+        state: 'paused',
+        stamp: { ...h.stamp, captureEpoch: relockEpoch },
+        reason: 'screen-locked',
+      });
+      h.send({
+        protocolVersion: 1,
+        type: 'state',
+        requestId: 'desktop',
+        instanceId: h.instance,
+        state: 'running',
+        stamp: { ...h.stamp, captureEpoch: relockEpoch + 1 },
+        reason: 'desktop-unlocked',
+      });
+      assert.equal(h.supervisor.status().state, 'failed', `preLocked=${preLocked}`);
+      assert.equal(h.supervisor.status().reason, 'unexpected-helper-response', `preLocked=${preLocked}`);
+    } finally {
+      t.mock.timers.reset();
+    }
+  }
+
+  // 7. Rejected matched `resume` reply returning `paused/screen-locked` after an intervening
+  //    lock upgrade latches pauseOrigin so subsequent `desktop-unlocked` fails closed.
+  {
+    const h = await setup(t, { multiSource: true, blockedCommand: 'resume' });
+    await h.supervisor.start(inputPolicy);
+    const transStamp = { ...h.stamp, captureEpoch: h.stamp.captureEpoch + 1 };
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: transStamp,
+      reason: 'desktop-lock-transition',
+    });
+    const resuming = h.supervisor.resume();
+    assert.equal(h.blockedReplies, 1);
+    const lockUpgradeStamp = { ...transStamp, captureEpoch: transStamp.captureEpoch + 1 };
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: lockUpgradeStamp,
+      reason: 'screen-locked',
+    });
+    const resumeRejectedStamp = { ...lockUpgradeStamp, captureEpoch: lockUpgradeStamp.captureEpoch + 1 };
+    h.releaseReplies((reply) =>
+      reply.type === 'state'
+        ? { ...reply, state: 'paused', reason: 'screen-locked', stamp: resumeRejectedStamp }
+        : reply,
+    );
+    await assert.rejects(resuming, /resume-failed/);
+    assert.equal(h.supervisor.status().state, 'paused');
+    assert.equal(h.supervisor.status().reason, 'screen-locked');
+
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: { ...resumeRejectedStamp, captureEpoch: resumeRejectedStamp.captureEpoch + 1 },
+      reason: 'desktop-unlocked',
+    });
+    assert.equal(h.supervisor.status().state, 'failed');
+    assert.equal(h.supervisor.status().reason, 'unexpected-helper-response');
+  }
+
+  // 8. Pre-ACK secure-input-suppressed (either after absorbing desktop-unlocked or directly from
+  //    secure-input-suppressed) followed by a matched `resume` running ACK settles cleanly as running.
+  {
+    const h = await setup(t, { multiSource: true, blockedCommand: 'resume' });
+    await h.supervisor.start(inputPolicy);
+    const lockedStamp = { ...h.stamp, captureEpoch: h.stamp.captureEpoch + 1 };
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: lockedStamp,
+      reason: 'screen-locked',
+    });
+    const resuming = h.supervisor.resume();
+    assert.equal(h.blockedReplies, 1);
+    const unlockedStamp = { ...lockedStamp, captureEpoch: lockedStamp.captureEpoch + 1 };
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: unlockedStamp,
+      reason: 'desktop-unlocked',
+    });
+    const secureStamp = { ...unlockedStamp, captureEpoch: unlockedStamp.captureEpoch + 1 };
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'secure-input',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: secureStamp,
+      reason: 'secure-input-suppressed',
+    });
+    const resumeRunningStamp = { ...secureStamp, captureEpoch: secureStamp.captureEpoch + 1 };
+    h.releaseReplies((reply) =>
+      reply.type === 'state'
+        ? { ...reply, state: 'running', reason: 'started', stamp: resumeRunningStamp }
+        : reply,
+    );
+    const resumed = await resuming;
+    assert.equal(resumed.state, 'running');
+    assert.equal(resumed.reason, '');
+    const ctxStamp = { ...resumeRunningStamp, focusGeneration: resumeRunningStamp.focusGeneration + 1 };
+    h.text({ stamp: ctxStamp, payload: { kind: 'context.changed', reason: 'focus' } });
+    h.text({ stamp: ctxStamp });
+    await turn();
+    assert.equal(h.supervisor.status().accepted.text, 1);
+  }
+
+  // 9. Accepted `resume` reply (`paused/secure-input-suppressed`) from owner pause or latched-fault
+  //    followed in the same pipe batch by `screen-locked` transitions to transient-desktop and
+  //    auto-resumes cleanly on `desktop-unlocked`.
+  for (const prior of ['owner', 'latched-fault'] as const) {
+    const h = await setup(t, { multiSource: true, blockedCommand: 'resume' });
+    await h.supervisor.start(inputPolicy);
+    let nextEpoch = h.stamp.captureEpoch + 1;
+    if (prior === 'owner') {
+      await h.supervisor.pause();
+      nextEpoch = h.stamp.captureEpoch + 1;
+    } else {
+      h.send({
+        protocolVersion: 1,
+        type: 'state',
+        requestId: 'desktop',
+        instanceId: h.instance,
+        state: 'paused',
+        stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+        reason: 'permission-denied',
+      });
+    }
+    const resuming = h.supervisor.resume();
+    assert.equal(h.blockedReplies, 1);
+    const secureAckStamp = { ...h.stamp, captureEpoch: nextEpoch++ };
+    const lockAfterSecureStamp = { ...h.stamp, captureEpoch: nextEpoch++ };
+    h.releaseReplies((reply) =>
+      reply.type === 'state'
+        ? { ...reply, state: 'paused', reason: 'secure-input-suppressed', stamp: secureAckStamp }
+        : reply,
+    );
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: lockAfterSecureStamp,
+      reason: 'screen-locked',
+    });
+    await assert.rejects(resuming, /resume-failed/);
+    assert.equal(h.supervisor.status().state, 'paused', prior);
+    assert.equal(h.supervisor.status().reason, 'screen-locked', prior);
+
+    const unlockedStamp = { ...h.stamp, captureEpoch: nextEpoch++ };
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: unlockedStamp,
+      reason: 'desktop-unlocked',
+    });
+    assert.equal(h.supervisor.status().state, 'running', prior);
+    assert.equal(h.supervisor.status().reason, '', prior);
+    assert.equal(h.terminated, 0, prior);
+  }
+
+  // 10. Pre-ACK `secure-input-cleared` followed by matched `resume` ACK `paused/secure-input-suppressed`
+  //     must NOT poison `activation.cleared` into falsely opening running/dispatchEnabled.
+  {
+    const h = await setup(t, { multiSource: true, blockedCommand: 'resume' });
+    await h.supervisor.start(inputPolicy);
+    let nextEpoch = h.stamp.captureEpoch + 1;
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'secure-input',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+      reason: 'secure-input-suppressed',
+    });
+    const resuming = h.supervisor.resume();
+    assert.equal(h.blockedReplies, 1);
+    // Pre-ACK clear arrives before helper processes `resume`.
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'secure-input',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+      reason: 'secure-input-cleared',
+    });
+    // Helper re-enters Secure Input on `resume` and replies `paused/secure-input-suppressed`.
+    const reSuppressedStamp = { ...h.stamp, captureEpoch: nextEpoch++ };
+    h.releaseReplies((reply) =>
+      reply.type === 'state'
+        ? { ...reply, state: 'paused', reason: 'secure-input-suppressed', stamp: reSuppressedStamp }
+        : reply,
+    );
+    const resumed = await resuming;
+    assert.equal(resumed.state, 'paused');
+    assert.equal(resumed.reason, 'secure-input-suppressed');
+    h.text({ stamp: reSuppressedStamp });
+    await turn();
+    assert.equal(h.accepted.length, 0);
+
+    // Later genuine secure-input-cleared transitions cleanly to running without failing.
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'secure-input',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+      reason: 'secure-input-cleared',
+    });
+    assert.equal(h.supervisor.status().state, 'running');
+    assert.equal(h.terminated, 0);
+  }
+
+  // 11. Owner `pause()` racing helper auto-resume (`desktop-unlocked` or `secure-input-cleared`)
+  //     absorbs the single in-flight auto-resume without faulting while keeping ingress fenced.
+  for (const raceKind of ['transient-desktop', 'secure-input'] as const) {
+    const h = await setup(t, { multiSource: true, blockedCommand: 'pause' });
+    await h.supervisor.start(inputPolicy);
+    let nextEpoch = h.stamp.captureEpoch + 1;
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: raceKind === 'transient-desktop' ? 'desktop' : 'secure-input',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+      reason: raceKind === 'transient-desktop' ? 'screen-locked' : 'secure-input-suppressed',
+    });
+    const pausing = h.supervisor.pause();
+    assert.equal(h.blockedReplies, 1);
+    const autoResumeStamp = { ...h.stamp, captureEpoch: nextEpoch++ };
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: raceKind === 'transient-desktop' ? 'desktop' : 'secure-input',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: autoResumeStamp,
+      reason: raceKind === 'transient-desktop' ? 'desktop-unlocked' : 'secure-input-cleared',
+    });
+    // Ingress must remain fenced despite the absorbed racing frame.
+    h.text({ stamp: autoResumeStamp });
+    await turn();
+    assert.equal(h.accepted.length, 0, raceKind);
+
+    const pauseAckStamp = { ...h.stamp, captureEpoch: nextEpoch++ };
+    h.releaseReplies((reply) =>
+      reply.type === 'state'
+        ? { ...reply, state: 'paused', reason: 'user-paused', stamp: pauseAckStamp }
+        : reply,
+    );
+    const paused = await pausing;
+    assert.equal(paused.state, 'paused', raceKind);
+    assert.equal(paused.reason, 'user-paused', raceKind);
+    assert.equal(h.terminated, 0, raceKind);
+
+    // After owner pause completes, any forged auto-resume MUST still fail closed.
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: raceKind === 'transient-desktop' ? 'desktop' : 'secure-input',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+      reason: raceKind === 'transient-desktop' ? 'desktop-unlocked' : 'secure-input-cleared',
+    });
+    assert.equal(h.supervisor.status().state, 'failed', raceKind);
+    assert.equal(h.supervisor.status().reason, 'unexpected-helper-response', raceKind);
+  }
+
+  // 12. Pre-ACK unsolicited `paused` during in-flight `resume()` must NOT prematurely bump
+  //     controlEpoch or clear controlBusy; subsequent matched `resume` ACK (`running/started`
+  //     or `paused/secure-input-suppressed`) settles cleanly in lockstep with the helper.
+  for (const mode of ['running-ack', 'secure-ack'] as const) {
+    const h = await setup(t, { multiSource: true, blockedCommand: 'resume' });
+    await h.supervisor.start(inputPolicy);
+    let nextEpoch = h.stamp.captureEpoch + 1;
+    if (mode === 'secure-ack') {
+      await h.supervisor.pause();
+      nextEpoch = h.stamp.captureEpoch + 1;
+    } else {
+      h.send({
+        protocolVersion: 1,
+        type: 'state',
+        requestId: 'desktop',
+        instanceId: h.instance,
+        state: 'paused',
+        stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+        reason: 'desktop-lock-transition',
+      });
+    }
+    const resuming = h.supervisor.resume();
+    assert.equal(h.blockedReplies, 1);
+    // Pre-ACK lock notification arrives before helper reads `resume`.
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+      reason: 'screen-locked',
+    });
+    // Overlapping control must still be refused (`controlBusy` intact).
+    await assert.rejects(h.supervisor.resume(), /resume-unavailable/);
+
+    const ackStamp = { ...h.stamp, captureEpoch: nextEpoch++ };
+    h.releaseReplies((reply) =>
+      reply.type === 'state'
+        ? {
+            ...reply,
+            state: mode === 'running-ack' ? 'running' : 'paused',
+            reason: mode === 'running-ack' ? 'started' : 'secure-input-suppressed',
+            stamp: ackStamp,
+          }
+        : reply,
+    );
+    const settled = await resuming;
+    if (mode === 'running-ack') {
+      assert.equal(settled.state, 'running');
+      assert.equal(settled.reason, '');
+      const ctxStamp = { ...ackStamp, focusGeneration: ackStamp.focusGeneration + 1 };
+      h.text({ stamp: ctxStamp, payload: { kind: 'context.changed', reason: 'focus' } });
+      h.text({ stamp: ctxStamp });
+      await turn();
+      assert.equal(h.supervisor.status().accepted.text, 1);
+    } else {
+      assert.equal(settled.state, 'paused');
+      assert.equal(settled.reason, 'secure-input-suppressed');
+      h.send({
+        protocolVersion: 1,
+        type: 'state',
+        requestId: 'secure-input',
+        instanceId: h.instance,
+        state: 'running',
+        stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+        reason: 'secure-input-cleared',
+      });
+      assert.equal(h.supervisor.status().state, 'running');
+    }
+    assert.equal(h.terminated, 0, mode);
+  }
+
+  // 13. Forged post-ACK `paused` with wrong requestId (`input` instead of `secure-input`)
+  //     and `secure-input-suppressed` must NOT downgrade latched-fault into secure-input.
+  {
+    const h = await setup(t, { multiSource: true, blockedCommand: 'resume' });
+    await h.supervisor.start(inputPolicy);
+    await h.supervisor.pause();
+    const resuming = h.supervisor.resume();
+    assert.equal(h.blockedReplies, 1);
+    let nextEpoch = h.stamp.captureEpoch + 2;
+    h.releaseReplies((reply) =>
+      reply.type === 'state'
+        ? { ...reply, state: 'running', reason: 'started', stamp: { ...h.stamp, captureEpoch: nextEpoch++ } }
+        : reply,
+    );
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'input',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+      reason: 'secure-input-suppressed',
+    });
+    await assert.rejects(resuming, /resume-failed/);
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'secure-input',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: { ...h.stamp, captureEpoch: nextEpoch++ },
+      reason: 'secure-input-cleared',
+    });
+    assert.equal(h.supervisor.status().state, 'failed');
+    assert.equal(h.supervisor.status().reason, 'unexpected-helper-response');
+  }
+
+  // 14. `pause()` from `running` racing `secure-input -> cleared` and `pause()` from `secure-input`
+  //     racing `screen-locked -> desktop-unlocked` both settle cleanly, while a direct forged
+  //     `running` frame during `pause()` from `running` still fails closed.
+  {
+    const h1 = await setup(t, { multiSource: true, blockedCommand: 'pause' });
+    await h1.supervisor.start(inputPolicy);
+    let nextEpoch = h1.stamp.captureEpoch + 1;
+    const pausing1 = h1.supervisor.pause();
+    h1.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'secure-input',
+      instanceId: h1.instance,
+      state: 'paused',
+      stamp: { ...h1.stamp, captureEpoch: nextEpoch++ },
+      reason: 'secure-input-suppressed',
+    });
+    h1.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'secure-input',
+      instanceId: h1.instance,
+      state: 'running',
+      stamp: { ...h1.stamp, captureEpoch: nextEpoch++ },
+      reason: 'secure-input-cleared',
+    });
+    h1.releaseReplies((reply) =>
+      reply.type === 'state'
+        ? { ...reply, state: 'paused', reason: 'user-paused', stamp: { ...h1.stamp, captureEpoch: nextEpoch++ } }
+        : reply,
+    );
+    assert.equal((await pausing1).reason, 'user-paused');
+    assert.equal(h1.terminated, 0);
+
+    const h2 = await setup(t, { multiSource: true, blockedCommand: 'pause' });
+    await h2.supervisor.start(inputPolicy);
+    nextEpoch = h2.stamp.captureEpoch + 1;
+    h2.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'secure-input',
+      instanceId: h2.instance,
+      state: 'paused',
+      stamp: { ...h2.stamp, captureEpoch: nextEpoch++ },
+      reason: 'secure-input-suppressed',
+    });
+    const pausing2 = h2.supervisor.pause();
+    h2.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h2.instance,
+      state: 'paused',
+      stamp: { ...h2.stamp, captureEpoch: nextEpoch++ },
+      reason: 'screen-locked',
+    });
+    h2.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h2.instance,
+      state: 'running',
+      stamp: { ...h2.stamp, captureEpoch: nextEpoch++ },
+      reason: 'desktop-unlocked',
+    });
+    h2.releaseReplies((reply) =>
+      reply.type === 'state'
+        ? { ...reply, state: 'paused', reason: 'user-paused', stamp: { ...h2.stamp, captureEpoch: nextEpoch++ } }
+        : reply,
+    );
+    assert.equal((await pausing2).reason, 'user-paused');
+    assert.equal(h2.terminated, 0);
+
+    const h3 = await setup(t, { multiSource: true, blockedCommand: 'pause' });
+    await h3.supervisor.start(inputPolicy);
+    const pausing3 = assert.rejects(h3.supervisor.pause(), /pause-failed/);
+    h3.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h3.instance,
+      state: 'running',
+      stamp: { ...h3.stamp, captureEpoch: h3.stamp.captureEpoch + 1 },
+      reason: 'desktop-unlocked',
+    });
+    await pausing3;
+    assert.equal(h3.supervisor.status().state, 'failed');
+    assert.equal(h3.supervisor.status().reason, 'unexpected-helper-response');
+  }
+
+  // 15. Illegal downgrade from `transient-desktop` to `secure-input-suppressed` (either unmatched
+  //     or via a matched `heartbeat` reply) at the same `captureEpoch` latches as `latched-fault`
+  //     (`pauseAutoResumable: false`) so `secure-input-cleared` cannot bypass the strict epoch fence.
+  //     Also verify `status().pauseAutoResumable` distinguishes transient vs latched pauses accurately.
+  {
+    // 15a. Unmatched `secure-input-suppressed` while in `transient-desktop`.
+    const h1 = await setup(t, { multiSource: true });
+    assert.equal((await h1.supervisor.start(inputPolicy)).pauseAutoResumable, false);
+    const lockEpoch = h1.stamp.captureEpoch + 1;
+    h1.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h1.instance,
+      state: 'paused',
+      stamp: { ...h1.stamp, captureEpoch: lockEpoch },
+      reason: 'screen-locked',
+    });
+    assert.equal(h1.supervisor.status().state, 'paused');
+    assert.equal(h1.supervisor.status().pauseAutoResumable, true);
+    h1.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'secure-input',
+      instanceId: h1.instance,
+      state: 'paused',
+      stamp: { ...h1.stamp, captureEpoch: lockEpoch },
+      reason: 'secure-input-suppressed',
+    });
+    assert.equal(h1.supervisor.status().state, 'paused');
+    assert.equal(h1.supervisor.status().pauseAutoResumable, false);
+    h1.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'secure-input',
+      instanceId: h1.instance,
+      state: 'running',
+      stamp: { ...h1.stamp, captureEpoch: lockEpoch },
+      reason: 'secure-input-cleared',
+    });
+    h1.send({
+      ...observation(),
+      instanceId: h1.instance,
+      eventId: `${h1.instance}:forged-ctx`,
+      seq: 901,
+      stamp: { ...h1.stamp, captureEpoch: lockEpoch, focusGeneration: h1.stamp.focusGeneration + 1 },
+      payload: { kind: 'context.changed', reason: 'focus' },
+    });
+    h1.text({ stamp: { ...h1.stamp, captureEpoch: lockEpoch, focusGeneration: h1.stamp.focusGeneration + 1 } });
+    await turn();
+    assert.equal(h1.supervisor.status().state, 'failed');
+    assert.equal(h1.supervisor.status().reason, 'unexpected-helper-response');
+    assert.equal(h1.supervisor.status().pauseAutoResumable, false);
+    assert.equal(h1.supervisor.status().accepted.text, 0);
+
+    // 15b. Matched `heartbeat` reply carrying `secure-input-suppressed` while in `transient-desktop`.
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    try {
+      const h2 = await setup(t, {
+        multiSource: true,
+        leaseDurationMs: 1_500,
+        requestTimeoutMs: 500,
+        heartbeatPauseReason: 'secure-input-suppressed',
+      });
+      await h2.supervisor.start(inputPolicy);
+      const lockEpoch2 = h2.stamp.captureEpoch + 1;
+      h2.send({
+        protocolVersion: 1,
+        type: 'state',
+        requestId: 'desktop',
+        instanceId: h2.instance,
+        state: 'paused',
+        stamp: { ...h2.stamp, captureEpoch: lockEpoch2 },
+        reason: 'screen-locked',
+      });
+      assert.equal(h2.supervisor.status().pauseAutoResumable, true);
+      t.mock.timers.tick(500);
+      await turn();
+      await turn();
+      assert.equal(h2.supervisor.status().state, 'paused');
+      assert.equal(h2.supervisor.status().reason, 'secure-input-suppressed');
+      assert.equal(h2.supervisor.status().pauseAutoResumable, false);
+      const latchedEpoch = Math.max(lockEpoch2, h2.stamp.captureEpoch);
+      h2.send({
+        protocolVersion: 1,
+        type: 'state',
+        requestId: 'secure-input',
+        instanceId: h2.instance,
+        state: 'running',
+        stamp: { ...h2.stamp, captureEpoch: latchedEpoch },
+        reason: 'secure-input-cleared',
+      });
+      assert.equal(h2.supervisor.status().state, 'failed');
+      assert.equal(h2.supervisor.status().reason, 'unexpected-helper-response');
+    } finally {
+      t.mock.timers.reset();
+    }
+
+    // 15c. Read-timeout recovery (`pauseAutoResumable: true`) interrupted by `screen-locked`
+    //      latches (`pauseAutoResumable: false`), while owner pause is also `pauseAutoResumable: false`.
+    const h3 = await setup(t, { multiSource: true });
+    await h3.supervisor.start(inputPolicy);
+    const recoveringStamp = { ...h3.stamp, captureEpoch: h3.stamp.captureEpoch + 1 };
+    h3.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'read-recovery',
+      instanceId: h3.instance,
+      state: 'paused',
+      stamp: recoveringStamp,
+      reason: 'read-timeout-recovering',
+    });
+    assert.equal(h3.supervisor.status().pauseAutoResumable, true);
+    h3.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h3.instance,
+      state: 'paused',
+      stamp: { ...recoveringStamp, captureEpoch: recoveringStamp.captureEpoch + 1 },
+      reason: 'screen-locked',
+    });
+    assert.equal(h3.supervisor.status().state, 'paused');
+    assert.equal(h3.supervisor.status().reason, 'screen-locked');
+    assert.equal(h3.supervisor.status().pauseAutoResumable, false);
+
+    const h4 = await setup(t, { multiSource: true });
+    await h4.supervisor.start(inputPolicy);
+    const pausedByOwner = await h4.supervisor.pause();
+    assert.equal(pausedByOwner.state, 'paused');
+    assert.equal(pausedByOwner.reason, 'user-paused');
+    assert.equal(pausedByOwner.pauseAutoResumable, false);
+  }
+
+  // 16. Same-batch `start ACK (running) -> screen-locked -> desktop-unlocked` must fail closed
+  //     and terminate the child instead of leaking a running heartbeat-less helper process.
+  {
+    const h = await setup(t, { multiSource: true, blockedCommand: 'start' });
+    const starting = h.supervisor.start(inputPolicy);
+    while (h.blockedReplies === 0) await turn();
+    const lockEpoch = h.stamp.captureEpoch + 1;
+    const unlockEpoch = lockEpoch + 1;
+    h.releaseReplies();
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'paused',
+      stamp: { ...h.stamp, captureEpoch: lockEpoch },
+      reason: 'screen-locked',
+    });
+    h.send({
+      protocolVersion: 1,
+      type: 'state',
+      requestId: 'desktop',
+      instanceId: h.instance,
+      state: 'running',
+      stamp: { ...h.stamp, captureEpoch: unlockEpoch },
+      reason: 'desktop-unlocked',
+    });
+    h.send({
+      ...observation(),
+      instanceId: h.instance,
+      eventId: `${h.instance}:same-batch-ctx`,
+      seq: 902,
+      stamp: { ...h.stamp, captureEpoch: unlockEpoch, focusGeneration: h.stamp.focusGeneration + 1 },
+      payload: { kind: 'context.changed', reason: 'focus' },
+    });
+    h.text({
+      stamp: { ...h.stamp, captureEpoch: unlockEpoch, focusGeneration: h.stamp.focusGeneration + 1 },
+    });
+    await assert.rejects(starting);
+    assert.equal(h.terminated, 1);
+    assert.equal(h.supervisor.status().state, 'failed');
+    assert.equal(h.supervisor.status().accepted.text, 0);
+  }
 });

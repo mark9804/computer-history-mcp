@@ -7,8 +7,10 @@ enum PauseMode: Equatable {
     /// Explicit owner pause, listener/policy fault, or exhausted recovery.
     /// Only an explicit owner `resume` (or `configure`) can leave this state.
     case latched(primaryReason: String?)
-    /// Transient desktop/AX pause when neither `inputActivity` nor `inputText`
-    /// is active; automatically resumes on unlock with Accessibility granted.
+    /// Temporary OS desktop/session lock boundary (`screen-locked`,
+    /// `desktop-lock-transition`, `console-unavailable`, etc.); tears down
+    /// listeners on lock and automatically rebuilds them on verified unlock
+    /// with Accessibility and Input Monitoring still granted.
     case transientDesktop(primaryReason: String?)
     /// Privacy interval while Secure Input is active; automatically resumes
     /// once Secure Input clears and any worker retirement finishes.
@@ -25,6 +27,11 @@ enum PauseMode: Equatable {
 
     var isLatched: Bool {
         if case .latched = self { return true }
+        return false
+    }
+
+    var isTransientDesktop: Bool {
+        if case .transientDesktop = self { return true }
         return false
     }
 
@@ -93,6 +100,10 @@ enum EngineLifecycle: Equatable {
 
     var isLatchedPause: Bool {
         pauseMode?.isLatched == true
+    }
+
+    var isTransientDesktopPaused: Bool {
+        pauseMode?.isTransientDesktop == true
     }
 
     var isSecureInputPaused: Bool {
